@@ -1,0 +1,950 @@
+"""MĒDU Party: see and control every device a user is playing on.
+
+Built on Jellyfin's own session remote control. Clients announce themselves with
+`/Sessions/Capabilities/Full` and receive commands over `/socket`; this module adds
+what Jellyfin lacks: devices that went offline keep their last queue and position,
+playback can move between devices in one call, and (optionally) only one device
+plays at a time.
+"""
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import time
+from datetime import datetime, timezone
+from urllib.parse import quote, unquote
+
+from fastapi import HTTPException, WebSocketDisconnect
+
+from .jellyfin import ITEM_ID, key
+
+logger = logging.getLogger(__name__)
+# One line per Party event (reports that change a device's state, pauses sent by exclusive
+# playback, transfers, commands, active-device changes), so a misbehaving device can be traced
+# afterwards. Configured with timestamps in `__main__`.
+party = logging.getLogger("medu_server.party")
+
+AUTH_PARAM = re.compile(r'(\w+)="([^"]*)"')
+TICKS = 10_000_000
+QUEUE_LIMIT = 1000      # stored per device
+SEND_LIMIT = 200        # item IDs per PlayNow: they travel in the query string
+SEND_HISTORY = 10       # already-played tracks kept before the current one
+HIDDEN_DEVICES = {"medu-indexer"}
+REMEMBER_SECONDS = 30 * 86400
+ACTIVE_PAUSED_SECONDS = 30 * 60   # a paused device stays the active one this long
+EXTRA_COLUMNS = {"volume": "REAL", "muted": "INTEGER", "started": "REAL", "played": "REAL",
+                 "shuffle": "INTEGER", "repeat": "TEXT"}
+QUEUE_HISTORY = 10      # tracks before the current one in GET /devices/{id}/queue
+REPEAT = {"RepeatNone": "off", "RepeatAll": "all", "RepeatOne": "one"}
+TRUST_REPORT_SECONDS = 30         # our report counts unless Jellyfin saw one this much newer
+LAST_STATE_SECONDS = 7 * 86400    # `last_state` and offline devices in the list: this recent
+
+PLAYSTATE = {"play_pause": "PlayPause", "pause": "Pause", "resume": "Unpause",
+             "next": "NextTrack", "previous": "PreviousTrack", "stop": "Stop", "seek": "Seek"}
+GENERAL = {"mute": "Mute", "unmute": "Unmute", "toggle_mute": "ToggleMute"}
+REPEAT_COMMAND = {mode: name for name, mode in REPEAT.items()}
+PLAY = {"play": "PlayNow", "play_next": "PlayNext", "play_last": "PlayLast"}
+
+
+def short(value):
+    """A device or item id, shortened for the log."""
+    return str(value)[:8] if value else "-"
+
+
+def described(session):
+    """A Jellyfin session as the log shows it: name (id prefix)."""
+    return f"{session.get('DeviceName') or '?'} ({short(session.get('DeviceId'))})"
+
+
+def client_info(headers):
+    """Device fields from a MediaBrowser authorization header; {} when absent."""
+    for name in ("authorization", "x-emby-authorization"):
+        value = headers.get(name) or ""
+        if value.split(" ", 1)[0].lower() in {"mediabrowser", "emby"}:
+            fields = {k: unquote(v) for k, v in AUTH_PARAM.findall(value)}
+            if fields.get("DeviceId"):
+                return {"device_id": fields["DeviceId"][:256],
+                        "name": fields.get("Device", "")[:128],
+                        "client": fields.get("Client", "")[:128]}
+    return {}
+
+
+def jellyfin_time(value):
+    """Epoch seconds from Jellyfin's 7-digit-fraction ISO dates; None when unparsable."""
+    if not isinstance(value, str) or not value:
+        return None
+    text = re.sub(r"(\.\d{6})\d+", r"\1", value.replace("Z", "+00:00"))
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
+
+
+def ticks(value):
+    try:
+        return max(0.0, float(value or 0) / TICKS)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def queue_ids(entries):
+    ids = []
+    for entry in entries if isinstance(entries, list) else []:
+        value = entry.get("Id") if isinstance(entry, dict) else None
+        if isinstance(value, str) and ITEM_ID.fullmatch(value):
+            ids.append(value)
+    return ids[:QUEUE_LIMIT]
+
+
+def queue_index(entries, ids, item_id, playlist_item_id):
+    if playlist_item_id and isinstance(entries, list):
+        for index, entry in enumerate(entries[:len(ids)]):
+            if isinstance(entry, dict) and entry.get("PlaylistItemId") == playlist_item_id:
+                return index
+    return next((i for i, value in enumerate(ids) if key(value) == key(item_id)), None)
+
+
+def follow(ids, previous, item_id):
+    """Where `item_id` is in a known queue: the previous place or the next one if it is
+    there (a queue may hold a track twice), else its first occurrence."""
+    if isinstance(previous, int):
+        for index in (previous, previous + 1):
+            if 0 <= index < len(ids) and key(ids[index]) == key(item_id):
+                return index
+    return next((i for i, value in enumerate(ids) if key(value) == key(item_id)), 0)
+
+
+def window_of(ids, index):
+    """The slice of a queue sent in one PlayNow: up to 10 played tracks, then the rest."""
+    start = max(0, index - SEND_HISTORY)
+    return start, ids[start:start + SEND_LIMIT]
+
+
+def volume_level(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if 0 <= value <= 100 else None
+
+
+def shuffle_mode(data):
+    """Shuffle on/off from a report or PlayState: `ShuffleMode` or newer `PlaybackOrder`."""
+    for name in ("ShuffleMode", "PlaybackOrder"):
+        value = data.get(name)
+        if value in {"Shuffle", "Sorted", "Default"}:
+            return value == "Shuffle"
+    return None
+
+
+def repeat_mode(data):
+    return REPEAT.get(data.get("RepeatMode"))
+
+
+def image_id(item):
+    """The item whose Primary image shows this track: its own cover, else its album's."""
+    if (item.get("ImageTags") or {}).get("Primary"):
+        return item.get("Id")
+    if item.get("AlbumPrimaryImageTag") and item.get("AlbumId"):
+        return item.get("AlbumId")
+    return item.get("Id")
+
+
+def image_tag(item):
+    """The tag of the image `image_id` names (clients put it in the URL so a changed cover refreshes)."""
+    own = (item.get("ImageTags") or {}).get("Primary")
+    if own:
+        return own
+    if item.get("AlbumPrimaryImageTag") and item.get("AlbumId"):
+        return item.get("AlbumPrimaryImageTag")
+    return None
+
+
+def track(item):
+    return {"id": item.get("Id"), "name": item.get("Name"),
+            "artists": item.get("Artists") or ([item["AlbumArtist"]] if item.get("AlbumArtist")
+                                               else []),
+            "album": item.get("Album"), "album_id": item.get("AlbumId"),
+            "image_id": image_id(item), "image_tag": image_tag(item),
+            "duration_seconds": ticks(item.get("RunTimeTicks")) or None}
+
+
+class Devices:
+    def __init__(self, settings, jellyfin, catalogue):
+        self.settings, self.jellyfin, self.catalogue = settings, jellyfin, catalogue
+        with self.catalogue.db() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS devices (
+                    user_id TEXT, device_id TEXT, name TEXT, client TEXT, item_id TEXT,
+                    position REAL, paused INTEGER, queue TEXT NOT NULL, queue_index INTEGER,
+                    updated REAL NOT NULL, PRIMARY KEY(user_id, device_id)
+                );
+            """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(devices)")}
+            for name, kind in EXTRA_COLUMNS.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE devices ADD COLUMN {name} {kind}")
+        # Per user, per device: when it last started and last played, whether it is
+        # playing, and its last known volume. Seeded from the table after a restart.
+        self.memory = {}
+        self.active_seen = {}   # user -> active device id last computed, for the log
+        self.hub = DeviceHub(self)
+        self.prune()
+
+    def prune(self):
+        with self.catalogue.db() as db:
+            db.execute("DELETE FROM devices WHERE updated < ?", (time.time() - REMEMBER_SECONDS,))
+
+    def forget(self, user_id):
+        with self.catalogue.db() as db:
+            db.execute("DELETE FROM devices WHERE user_id=?", (user_id,))
+        self.memory.pop(key(user_id), None)
+        self.hub.changed(user_id)
+
+    def stored(self, user_id):
+        with self.catalogue.db() as db:
+            rows = db.execute("SELECT * FROM devices WHERE user_id=?", (user_id,)).fetchall()
+        return {row["device_id"]: {**dict(row), "queue": json.loads(row["queue"])} for row in rows}
+
+    def recall(self, user_id, device_id, row=None):
+        devices = self.memory.setdefault(key(user_id), {})
+        if device_id not in devices:
+            row = dict(row) if row is not None else {}
+            devices[device_id] = {"playing": False, "started": row.get("started"),
+                                  "played": row.get("played"), "volume": row.get("volume"),
+                                  "muted": None if row.get("muted") is None
+                                  else bool(row["muted"]),
+                                  "shuffle": None if row.get("shuffle") is None
+                                  else bool(row["shuffle"]),
+                                  "repeat": row.get("repeat")}
+        return devices[device_id]
+
+    # ------------------------------------------------------------------ reports
+
+    async def observe(self, identity, device, payload, kind):
+        """Remember a playback report; pause the user's other devices when this one starts."""
+        item_id = payload.get("ItemId")
+        if not device or not isinstance(item_id, str) or not ITEM_ID.fullmatch(item_id):
+            return
+        entries = payload.get("NowPlayingQueue")
+        ids = queue_ids(entries)
+        paused = kind == "stop" or bool(payload.get("IsPaused"))
+        now = time.time()
+        volume = volume_level(payload.get("VolumeLevel"))
+        muted = payload.get("IsMuted") if isinstance(payload.get("IsMuted"), bool) else None
+        shuffle, repeat = shuffle_mode(payload), repeat_mode(payload)
+        with self.catalogue.db() as db:
+            previous = db.execute("SELECT * FROM devices WHERE user_id=? AND device_id=?",
+                                  (identity.user_id, device["device_id"])).fetchone()
+            started = kind == "start" or (previous is not None and bool(previous["paused"]))
+            memory = self.recall(identity.user_id, device["device_id"], previous)
+            if not paused and (started or not memory["playing"] or not memory["started"]):
+                memory["started"] = now
+            if not paused or memory["playing"]:
+                memory["played"] = now
+            was_playing = memory["playing"]
+            memory["playing"] = not paused
+            if kind != "progress" or was_playing != (not paused):
+                party.info("report %s from %s (%s): %s item %s at %.0fs", kind, device["name"] or "?",
+                           short(device["device_id"]), "paused" if paused else "playing",
+                           short(item_id), ticks(payload.get("PositionTicks")))
+            if volume is not None:
+                memory["volume"] = volume
+            if muted is not None:
+                memory["muted"] = muted
+            if shuffle is not None:
+                memory["shuffle"] = shuffle
+            if repeat is not None:
+                memory["repeat"] = repeat
+            index = None
+            window = memory.get("window")
+            if ids and window:
+                if [key(i) for i in ids] == [key(i) for i in window["ids"]]:
+                    # We sent this device a window of a longer queue (queue_jump, transfer):
+                    # keep the whole queue and place the report inside it.
+                    local = queue_index(entries, ids, item_id, payload.get("PlaylistItemId"))
+                    if local is not None:
+                        ids, index = list(window["queue"]), window["start"] + local
+                else:
+                    memory["window"] = None   # Something else was played since.
+            if index is None:
+                if not ids and previous:
+                    # Most progress reports omit the queue: keep the last one if it still fits.
+                    kept = json.loads(previous["queue"])
+                    if any(key(i) == key(item_id) for i in kept):
+                        ids, index = kept, follow(kept, previous["queue_index"], item_id)
+                ids = ids or [item_id]
+                if index is None:
+                    index = queue_index(entries, ids, item_id, payload.get("PlaylistItemId"))
+                if index is None:
+                    ids, index = [item_id], 0
+            db.execute(
+                "INSERT INTO devices (user_id, device_id, name, client, item_id, position, "
+                "paused, queue, queue_index, updated, volume, muted, started, played, shuffle, "
+                "repeat) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(user_id, device_id) DO UPDATE SET name=excluded.name, "
+                "client=excluded.client, item_id=excluded.item_id, position=excluded.position, "
+                "paused=excluded.paused, queue=excluded.queue, queue_index=excluded.queue_index, "
+                "updated=excluded.updated, volume=excluded.volume, muted=excluded.muted, "
+                "started=excluded.started, played=excluded.played, shuffle=excluded.shuffle, "
+                "repeat=excluded.repeat",
+                (identity.user_id, device["device_id"], device["name"], device["client"], item_id,
+                 min(86400.0, ticks(payload.get("PositionTicks"))), int(paused), json.dumps(ids),
+                 index, now, memory["volume"],
+                 None if memory["muted"] is None else int(memory["muted"]),
+                 memory["started"], memory["played"],
+                 None if memory["shuffle"] is None else int(memory["shuffle"]), memory["repeat"]),
+            )
+        if self.settings.exclusive_playback and not paused and started:
+            await self.pause_others(identity, device["device_id"])
+        self.hub.changed(identity.user_id)
+
+    async def pause_others(self, identity, device_id):
+        try:
+            sessions = await self.sessions(identity)
+        except HTTPException:
+            return
+        for session in sessions:
+            if (session["DeviceId"] != device_id and session.get("NowPlayingItem")
+                    and session.get("SupportsRemoteControl")
+                    and not (session.get("PlayState") or {}).get("IsPaused")):
+                try:
+                    await self.send(identity, session, "Pause")
+                    party.info("exclusive playback: paused %s because %s started",
+                               described(session), short(device_id))
+                except HTTPException:
+                    party.warning("exclusive playback: could not pause %s", described(session))
+
+    # ------------------------------------------------------------------ Jellyfin
+
+    async def sessions(self, identity):
+        data = await self.jellyfin.request("GET", "/Sessions", identity,
+                                           params={"activeWithinSeconds": 960})
+        # Administrators see every user's sessions; Party is about your own devices.
+        return [s for s in data if isinstance(s, dict) and isinstance(s.get("DeviceId"), str)
+                and s.get("Id") and key(s.get("UserId", "")) == key(identity.user_id)
+                and s["DeviceId"] not in HIDDEN_DEVICES] if isinstance(data, list) else []
+
+    async def send(self, identity, session, command, **params):
+        await self.jellyfin.request(
+            "POST", f"/Sessions/{quote(session['Id'], safe='')}/Playing/{command}", identity,
+            params=params or None)
+
+    async def play(self, identity, session, ids, start_index=0, position=0.0, command="PlayNow"):
+        params = {"playCommand": command, "itemIds": ",".join(ids)}
+        if command == "PlayNow":
+            params |= {"startIndex": start_index,
+                       "startPositionTicks": int(max(0.0, position) * TICKS)}
+        await self.jellyfin.request(
+            "POST", f"/Sessions/{quote(session['Id'], safe='')}/Playing", identity, params=params)
+
+    async def general(self, identity, session, name, arguments=None):
+        await self.jellyfin.request(
+            "POST", f"/Sessions/{quote(session['Id'], safe='')}/Command", identity,
+            json={"Name": name, "Arguments": arguments or {}})
+
+    # ------------------------------------------------------------------ API
+
+    async def overview(self, identity, current=None):
+        return self.arrange(await self.snapshot(identity), current)
+
+    @staticmethod
+    def arrange(snapshot, current=None):
+        """One listener's view of a snapshot: its own device marked, the active one first."""
+        active = snapshot["active_device_id"]
+        devices = [{**d, "current": d["device_id"] == current} for d in snapshot["devices"]]
+        devices.sort(key=lambda d: (d["device_id"] != active, not d["current"],
+                                    not d["now_playing"], not d["online"],
+                                    -(d["last_seen"] or 0)))
+        return {**{k: v for k, v in snapshot.items() if not k.startswith("_")},
+                "devices": devices}
+
+    async def snapshot(self, identity, sessions=None):
+        """Every device of this user, with the active one picked (see plans/one-player.md)."""
+        sessions = await self.sessions(identity) if sessions is None else sessions
+        stored = self.stored(identity.user_id)
+        now = time.time()
+        devices, wanted, times = [], set(), {}
+        for session in sessions:
+            device_id = session["DeviceId"]
+            controllable = bool(session.get("SupportsRemoteControl"))
+            item = session.get("NowPlayingItem")
+            state = session.get("PlayState") or {}
+            memory = self.recall(identity.user_id, device_id, stored.get(device_id))
+            playing = isinstance(item, dict) and bool(item.get("Id")) and not state.get("IsPaused")
+            if playing:
+                # Started outside the gateway (or before a restart): first seen playing now.
+                if not memory["playing"] or not memory["started"]:
+                    memory["started"] = now
+                memory["played"] = now
+            memory["playing"] = playing
+            volume = volume_level(state.get("VolumeLevel"))
+            if volume is not None:
+                # Jellyfin keeps volume in PlayState only while something plays.
+                memory["volume"] = volume
+                memory["muted"] = bool(state.get("IsMuted"))
+            if shuffle_mode(state) is not None:
+                memory["shuffle"] = shuffle_mode(state)
+            if repeat_mode(state) is not None:
+                memory["repeat"] = repeat_mode(state)
+            if not controllable and not isinstance(item, dict):
+                continue  # Idle non-player sessions (dashboards, scripts) are noise.
+            times[device_id] = memory
+            entry = {
+                "device_id": device_id, "session_id": session["Id"],
+                "name": session.get("DeviceName") or device_id, "client": session.get("Client"),
+                "online": True, "controllable": controllable, "current": False, "active": False,
+                "last_seen": jellyfin_time(session.get("LastActivityDate")),
+                "now_playing": None, "resume": None,
+                "volume": volume if volume is not None else memory["volume"],
+                "muted": bool(state.get("IsMuted")) if volume is not None
+                else bool(memory["muted"]),
+                "shuffle": bool(memory["shuffle"]), "repeat": memory["repeat"] or "off",
+            }
+            if isinstance(item, dict) and item.get("Id"):
+                paused, position = self.clock(session, stored.get(device_id), now)
+                entry["now_playing"] = {
+                    "track": track(item), "paused": paused, "position_seconds": position,
+                    "queue_length": max(len(queue_ids(session.get("NowPlayingQueue"))),
+                                        self.recorded_length(stored.get(device_id), item["Id"]))
+                    or None,
+                }
+            elif device_id in stored:
+                wanted.add(stored[device_id]["item_id"])
+            devices.append(entry)
+        online = {d["device_id"] for d in devices} | {s["DeviceId"] for s in sessions}
+        for device_id, memory in self.memory.get(key(identity.user_id), {}).items():
+            if device_id not in online:
+                memory["playing"] = False
+        offline = [row for device_id, row in stored.items() if device_id not in online]
+        wanted.update(row["item_id"] for row in offline)
+        items = {key(i["Id"]): i for i in await self.jellyfin.hydrate(identity, list(wanted))}
+        for entry in devices:
+            row = stored.get(entry["device_id"])
+            if entry["now_playing"] is None and row:
+                entry["resume"] = self.resume(row, items)
+        for row in offline:
+            resume = self.resume(row, items)
+            if resume is None or row["updated"] < now - LAST_STATE_SECONDS:
+                continue  # Nothing (recent) to offer: the device is gone for our purposes.
+            memory = self.recall(identity.user_id, row["device_id"], row)
+            devices.append({
+                "device_id": row["device_id"], "session_id": None,
+                "name": row["name"] or row["device_id"], "client": row["client"],
+                "online": False, "controllable": False, "current": False, "active": False,
+                "last_seen": row["updated"], "now_playing": None, "resume": resume,
+                "volume": None, "muted": False,
+                "shuffle": bool(memory["shuffle"]), "repeat": memory["repeat"] or "off",
+            })
+        active = self.pick_active(devices, times, now)
+        user = key(identity.user_id)
+        if self.active_seen.get(user, "unset") != active:
+            if user in self.active_seen:
+                name = next((d["name"] for d in devices if d["device_id"] == active), None)
+                party.info("active device %s -> %s%s", short(self.active_seen[user]), short(active),
+                           f" ({name})" if name else "")
+            self.active_seen[user] = active
+        for entry in devices:
+            entry["active"] = entry["device_id"] == active
+        # Not sent; part of the push signature so a reordered queue is a change too.
+        queues = {d: hashlib.sha256(json.dumps([r["queue"], r["queue_index"]]).encode())
+                  .hexdigest()[:16] for d, r in stored.items()}
+        return {"devices": devices, "active_device_id": active,
+                "last_state": self.last_state(devices, stored, active, now),
+                "exclusive_playback": self.settings.exclusive_playback, "_queues": queues}
+
+    @staticmethod
+    def last_state(devices, stored, active, now):
+        """The account's one player state: the active device's, else the most recently
+        updated state any device remembers (playing elsewhere, paused, stopped or offline)
+        within 7 days, else None. `POST /devices/transfer` without `from` resumes this."""
+        candidates = []
+        for entry in devices:
+            row = stored.get(entry["device_id"])
+            playing, resume = entry["now_playing"], entry["resume"]
+            if playing:
+                updated = row["updated"] if row else (entry["last_seen"] or now)
+                state = (playing, bool(playing["paused"]), updated)
+            elif resume:
+                state = (resume, True, resume["updated"])
+            else:
+                continue
+            if entry["device_id"] == active:
+                candidates = [(entry, state)]
+                break
+            if state[2] >= now - LAST_STATE_SECONDS:
+                candidates.append((entry, state))
+        if not candidates:
+            return None
+        entry, (data, paused, updated) = max(candidates, key=lambda c: c[1][2])
+        return {"device_id": entry["device_id"], "device_name": entry["name"],
+                "track": data["track"], "position_seconds": data["position_seconds"],
+                "paused": paused, "queue_length": data["queue_length"],
+                "shuffle": entry["shuffle"], "repeat": entry["repeat"], "updated": updated}
+
+    @staticmethod
+    def recorded_length(row, item_id):
+        if row and any(key(i) == key(item_id) for i in row["queue"]):
+            return len(row["queue"])
+        return 0
+
+    @staticmethod
+    def pick_active(devices, times, now):
+        """The online device that is playing (latest start wins); else the one that most
+        recently played and is still paused on something, within 30 minutes; else None."""
+        online = [d for d in devices if d["online"] and d["now_playing"]]
+        playing = [d for d in online if not d["now_playing"]["paused"]]
+        if playing:
+            return max(playing, key=lambda d: (times[d["device_id"]]["started"] or 0,
+                                               d["last_seen"] or 0))["device_id"]
+        paused = [d for d in online if (times[d["device_id"]]["played"] or 0)
+                  >= now - ACTIVE_PAUSED_SECONDS]
+        if paused:
+            return max(paused, key=lambda d: times[d["device_id"]]["played"])["device_id"]
+        return None
+
+    @staticmethod
+    def resume(row, items):
+        item = items.get(key(row["item_id"]))
+        if item is None:
+            return None
+        return {"track": track(item), "position_seconds": row["position"],
+                "queue_length": len(row["queue"]), "updated": row["updated"]}
+
+    @staticmethod
+    def clock(session, row, now=None):
+        """(paused, position) of what a session is playing, from one clock per device.
+
+        The latest report through the gateway wins: its position, plus the time since that
+        report *arrived here* while playing. Jellyfin's PlayState and LastPlaybackCheckIn
+        only count when no report of ours is as recent (the device reports elsewhere);
+        mixing the two gave two position lines seconds apart.
+        """
+        now = time.time() if now is None else now
+        item = session.get("NowPlayingItem") or {}
+        checked = jellyfin_time(session.get("LastPlaybackCheckIn"))
+        if (row and isinstance(item.get("Id"), str) and key(row["item_id"]) == key(item["Id"])
+                and (checked is None or row["updated"] >= checked - TRUST_REPORT_SECONDS)):
+            paused = bool(row["paused"])
+            position = row["position"] + (0.0 if paused else max(0.0, now - row["updated"]))
+            duration = ticks(item.get("RunTimeTicks"))
+            return paused, min(position, duration) if duration else position
+        return bool((session.get("PlayState") or {}).get("IsPaused")), Devices.position(session)
+
+    @staticmethod
+    def position(session):
+        state = session.get("PlayState") or {}
+        position = ticks(state.get("PositionTicks"))
+        checked = jellyfin_time(session.get("LastPlaybackCheckIn"))
+        if not state.get("IsPaused") and checked:
+            # Reports arrive every ~10 s; move the clock forward, but never by much.
+            position += min(30.0, max(0.0, time.time() - checked))
+        duration = ticks((session.get("NowPlayingItem") or {}).get("RunTimeTicks"))
+        return min(position, duration) if duration else position
+
+    async def target(self, identity, device_id, sessions=None):
+        sessions = await self.sessions(identity) if sessions is None else sessions
+        session = next((s for s in sessions if s["DeviceId"] == device_id), None)
+        if session is None:
+            raise HTTPException(404, "That device is offline")
+        if not session.get("SupportsRemoteControl"):
+            raise HTTPException(409, "That device can't be controlled remotely")
+        return session
+
+    async def transfer(self, identity, to, source=None, current=None):
+        """Move what is playing (or was last playing) to another device."""
+        requested = source
+        sessions = await self.sessions(identity)
+        target = await self.target(identity, to, sessions)
+        by_device = {s["DeviceId"]: s for s in sessions}
+        if source is not None and source == to:
+            raise HTTPException(409, "Music is already on that device")
+        last = None
+        if source is None:
+            # The account's state, exactly as GET /devices shows it in `last_state`.
+            snapshot = await self.snapshot(identity, sessions)
+            last = snapshot["last_state"]
+            if last and last["device_id"] == to and snapshot["active_device_id"] == to:
+                raise HTTPException(409, "Music is already on that device")
+            if last:
+                source = last["device_id"]   # May be `to` itself: it resumes its own state.
+        stored = self.stored(identity.user_id)
+        if source is None:
+            playing = [s for s in sessions if s.get("NowPlayingItem") and s["DeviceId"] != to]
+            playing.sort(key=lambda s: bool((s.get("PlayState") or {}).get("IsPaused")))
+            if playing:
+                source = playing[0]["DeviceId"]
+            else:
+                rows = [r for d, r in stored.items() if d != to]
+                if not rows:
+                    raise HTTPException(409, "Nothing is playing to move")
+                source = max(rows, key=lambda r: r["updated"])["device_id"]
+        state = self.source_state(by_device.get(source), stored.get(source))
+        if state is None:
+            raise HTTPException(409, "Nothing is playing on that device")
+        ids, index, position = state
+        start, window = window_of(ids, index)
+        modes = self.recall(identity.user_id, source, stored.get(source))
+        shuffle, repeat = modes["shuffle"], modes["repeat"]
+        party.info("transfer %s -> %s (requested from %s, by %s): item %s at %.0fs, %d of %d queued",
+                   short(source), described(target), short(requested), short(current),
+                   short(ids[index]), position, len(window), len(ids))
+        await self.play(identity, target, window, index - start, position)
+        self.remember_window(identity, to, ids, start, window)
+        # Carry the modes over; the defaults (off) are what PlayNow starts with anyway.
+        for wanted, name, arguments in (
+                (shuffle is True, "SetShuffleQueue", {"ShuffleMode": "Shuffle"}),
+                (repeat in {"all", "one"}, "SetRepeatMode",
+                 {"RepeatMode": REPEAT_COMMAND.get(repeat)})):
+            if wanted:
+                try:
+                    await self.general(identity, target, name, arguments)
+                except HTTPException:
+                    party.warning("transfer: moved playback but could not set %s", name)
+        session = by_device.get(source)
+        if source != to and session and session.get("NowPlayingItem") and session.get(
+                "SupportsRemoteControl"):
+            try:
+                await self.send(identity, session, "Stop")
+                party.info("transfer: stopped %s", described(session))
+            except HTTPException:
+                party.warning("transfer: moved playback but could not stop %s", described(session))
+        self.hub.changed(identity.user_id)
+        return {"from": source, "to": to, "item_id": ids[index],
+                "position_seconds": round(position, 1), "queue_length": len(window)}
+
+    def source_state(self, session, row):
+        item = (session or {}).get("NowPlayingItem")
+        if isinstance(item, dict) and isinstance(item.get("Id"), str):
+            entries = session.get("NowPlayingQueue")
+            ids = queue_ids(entries)
+            index = queue_index(entries, ids, item["Id"], session.get("PlaylistItemId"))
+            if row and any(key(i) == key(item["Id"]) for i in row["queue"]) and (
+                    index is None or len(row["queue"]) > len(ids)):
+                # The stored queue is the longer, fuller copy of the same queue.
+                ids = row["queue"]
+                index = queue_index(None, ids, item["Id"], None)
+            if index is None:
+                ids, index = [item["Id"]], 0
+            return ids, index, self.clock(session, row)[1]
+        if row and row["queue"]:
+            index = min(max(0, row["queue_index"] or 0), len(row["queue"]) - 1)
+            return row["queue"], index, row["position"]
+        return None
+
+    def remember_window(self, identity, device_id, ids, start, window):
+        """Keep the whole queue when the device reports back just the window we sent."""
+        memory = self.recall(identity.user_id, device_id, self.stored(identity.user_id)
+                             .get(device_id))
+        memory["window"] = ({"queue": list(ids), "start": start, "ids": list(window)}
+                            if len(window) < len(ids) else None)
+
+    @staticmethod
+    def recorded(row, session):
+        """A device's queue and current index: the recorded one, else its now-playing item."""
+        if row and row["queue"]:
+            return row["queue"], min(max(0, row["queue_index"] or 0), len(row["queue"]) - 1)
+        item = (session or {}).get("NowPlayingItem")
+        if isinstance(item, dict) and isinstance(item.get("Id"), str):
+            return [item["Id"]], 0
+        return None
+
+    async def queue(self, identity, device_id, limit=100):
+        """The queue recorded for a device, from 10 tracks before the current one.
+
+        `start` is the queue index of `items[0]` and `indexes[i]` the queue index of
+        `items[i]` (tracks the user can't see are skipped, so prefer `indexes`); `current`
+        is the current track's queue index. `queue_jump` takes these queue indexes.
+        """
+        row = self.stored(identity.user_id).get(device_id)
+        session = None
+        if not row or not row["queue"]:
+            session = next((s for s in await self.sessions(identity)
+                            if s["DeviceId"] == device_id), None)
+        recorded = self.recorded(row, session)
+        if recorded is None:
+            raise HTTPException(404, "No queue is known for that device")
+        ids, current = recorded
+        start = max(0, current - QUEUE_HISTORY)
+        window = ids[start:start + limit]
+        found = {key(i["Id"]): i for i in await self.jellyfin.hydrate(identity, window)}
+        items, indexes, index = [], [], None
+        for position, item_id in enumerate(window, start):
+            if position == current and key(item_id) in found:
+                index = len(items)
+            if key(item_id) in found:
+                items.append(found[key(item_id)])
+                indexes.append(position)
+        return {"device_id": device_id, "index": index, "items": items,
+                "start": indexes[0] if indexes else start, "indexes": indexes,
+                "current": current, "total": len(ids)}
+
+    async def queue_jump(self, identity, session, device_id, index):
+        """Play a device's recorded queue from queue index `index`."""
+        row = self.stored(identity.user_id).get(device_id)
+        recorded = self.recorded(row, session)
+        if recorded is None:
+            raise HTTPException(404, "No queue is known for that device")
+        ids = recorded[0]
+        if index is None or not 0 <= index < len(ids):
+            raise HTTPException(422, "index is outside the device's queue")
+        start, window = window_of(ids, index)
+        await self.play(identity, session, window, index - start, 0.0)
+        self.remember_window(identity, device_id, ids, start, window)
+        if row:
+            with self.catalogue.db() as db:
+                db.execute("UPDATE devices SET item_id=?, queue_index=?, position=0, updated=? "
+                           "WHERE user_id=? AND device_id=?",
+                           (ids[index], index, time.time(), identity.user_id, device_id))
+
+    async def remove(self, identity, device_id):
+        """Forget a remembered device. Only offline devices: an online one would come back."""
+        if any(s["DeviceId"] == device_id for s in await self.sessions(identity)):
+            raise HTTPException(409, "That device is online")
+        with self.catalogue.db() as db:
+            removed = db.execute("DELETE FROM devices WHERE user_id=? AND device_id=?",
+                                 (identity.user_id, device_id)).rowcount
+        if not removed:
+            raise HTTPException(404, "No such device")
+        party.info("forgot device %s", short(device_id))
+        self.memory.get(key(identity.user_id), {}).pop(device_id, None)
+        self.hub.changed(identity.user_id)
+
+    async def command(self, identity, device_id, action, *, position=None, volume=None,
+                      item_ids=None, start_index=0, on=None, mode=None, index=None, current=None):
+        session = await self.target(identity, device_id)
+        detail = {"position": position, "volume": volume, "on": on, "mode": mode, "index": index,
+                  "items": len(item_ids) if item_ids else None}
+        party.info("command %s -> %s (by %s)%s", action, described(session), short(current),
+                   "".join(f" {k}={v}" for k, v in detail.items() if v is not None))
+        if action in PLAYSTATE:
+            if action == "seek":
+                if position is None:
+                    raise HTTPException(422, "seek needs position_seconds")
+                await self.send(identity, session, "Seek", seekPositionTicks=int(position * TICKS))
+            else:
+                await self.send(identity, session, PLAYSTATE[action])
+        elif action == "volume":
+            if volume is None:
+                raise HTTPException(422, "volume needs a volume from 0 to 100")
+            await self.general(identity, session, "SetVolume", {"Volume": str(int(volume))})
+        elif action == "shuffle":
+            if on is None:
+                raise HTTPException(422, "shuffle needs on: true or false")
+            await self.general(identity, session, "SetShuffleQueue",
+                               {"ShuffleMode": "Shuffle" if on else "Sorted"})
+        elif action == "repeat":
+            if mode not in REPEAT_COMMAND:
+                raise HTTPException(422, "repeat needs mode: off, all or one")
+            await self.general(identity, session, "SetRepeatMode",
+                               {"RepeatMode": REPEAT_COMMAND[mode]})
+        elif action in GENERAL:
+            await self.general(identity, session, GENERAL[action])
+        elif action == "queue_jump":
+            await self.queue_jump(identity, session, device_id, index)
+        elif action in PLAY:
+            if not item_ids:
+                raise HTTPException(422, f"{action} needs item_ids")
+            if not 0 <= start_index < len(item_ids):
+                raise HTTPException(422, "start_index is outside item_ids")
+            await self.play(identity, session, item_ids, start_index, position or 0.0,
+                            PLAY[action])
+        else:
+            raise HTTPException(422, "Unknown action")
+        self.hub.changed(identity.user_id)
+        return {"sent": True, "device_id": device_id, "action": action}
+
+
+# ---------------------------------------------------------------------- push
+
+def signature(snapshot):
+    """What a listener must be told about: everything except time moving forward."""
+    devices = []
+    for device in sorted(snapshot["devices"], key=lambda d: d["device_id"]):
+        device = {k: v for k, v in device.items() if k not in {"last_seen", "current"}}
+        if device["now_playing"]:
+            device["now_playing"] = {k: v for k, v in device["now_playing"].items()
+                                     if k != "position_seconds"}
+        devices.append(device)
+    last = snapshot.get("last_state")
+    if last:
+        # The active device's position and report time move on their own; seeks are
+        # caught through its now_playing, and a stopped device's resume carries both.
+        last = {k: v for k, v in last.items() if k not in {"position_seconds", "updated"}}
+    return json.dumps({**snapshot, "devices": devices, "last_state": last}, sort_keys=True,
+                      default=str)
+
+
+def positions(snapshot):
+    return {d["device_id"]: (d["now_playing"]["track"]["id"], d["now_playing"]["paused"],
+                             d["now_playing"]["position_seconds"])
+            for d in snapshot["devices"] if d["now_playing"]}
+
+
+class Listener:
+    def __init__(self, websocket, identity, current):
+        self.websocket, self.identity, self.current = websocket, identity, current
+        self.lock = asyncio.Lock()
+        self.signature = None
+        self.positions = {}
+        self.sent_at = 0.0
+        self.closed = False
+
+    def stale(self, snapshot, signed, now):
+        if signed != self.signature:
+            return True
+        elapsed = now - self.sent_at
+        for device_id, (item, paused, position) in positions(snapshot).items():
+            old = self.positions.get(device_id)
+            if old and old[0] == item:
+                expected = old[2] + (0 if old[1] else elapsed)
+                if abs(position - expected) > DeviceHub.seek_tolerance:
+                    return True  # A seek, or the clock was wrong: not just time passing.
+        return False
+
+    async def send(self, message):
+        if self.closed:
+            return False
+        async with self.lock:
+            try:
+                await asyncio.wait_for(self.websocket.send_text(json.dumps(message)), 10)
+                return True
+            except Exception:
+                self.closed = True
+                return False
+
+    async def deliver(self, snapshot, signed, now):
+        body = Devices.arrange(snapshot, self.current)
+        if await self.send({"type": "devices", **body}):
+            self.signature, self.positions, self.sent_at = signed, positions(snapshot), now
+
+    async def close(self, code):
+        self.closed = True
+        try:
+            await self.websocket.close(code=code)
+        except Exception:
+            pass
+
+
+class Channel:
+    """All of one user's listeners, and the task that keeps them current."""
+
+    def __init__(self):
+        self.listeners = []
+        self.wake = asyncio.Event()
+        self.task = None
+
+
+class DeviceHub:
+    """`WS /backend/v1/devices/socket`: push the device list whenever it changes."""
+
+    debounce = 0.25
+    poll_interval = 2.0
+    ping_interval = 25.0
+    seek_tolerance = 5.0
+
+    def __init__(self, devices):
+        self.devices = devices
+        self.channels = {}
+
+    @property
+    def listening(self):
+        return bool(self.channels)
+
+    def changed(self, user_id):
+        channel = self.channels.get(key(user_id))
+        if channel:
+            channel.wake.set()
+
+    async def serve(self, websocket, identity, current):
+        """Run one accepted socket until it disconnects."""
+        listener = Listener(websocket, identity, current)
+        user = key(identity.user_id)
+        channel = self.channels.get(user)
+        if channel is None:
+            channel = self.channels[user] = Channel()
+            channel.task = asyncio.create_task(self.run(user, channel))
+        channel.listeners.append(listener)
+        channel.wake.set()
+
+        async def ping():
+            while not listener.closed:
+                await asyncio.sleep(self.ping_interval)
+                await listener.send({"type": "ping"})
+
+        pinger = asyncio.create_task(ping())
+        try:
+            while not listener.closed:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+                try:
+                    incoming = json.loads(message.get("text") or "null")
+                except ValueError:
+                    incoming = None
+                if isinstance(incoming, dict) and incoming.get("type") == "ping":
+                    await listener.send({"type": "pong"})
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            listener.closed = True
+            pinger.cancel()
+            await self.leave(user, channel, listener)
+
+    async def leave(self, user, channel, listener):
+        if listener in channel.listeners:
+            channel.listeners.remove(listener)
+        if not channel.listeners and self.channels.get(user) is channel:
+            del self.channels[user]
+            if channel.task and channel.task is not asyncio.current_task():
+                channel.task.cancel()
+
+    async def run(self, user, channel):
+        while channel.listeners:
+            try:
+                await asyncio.wait_for(channel.wake.wait(), self.poll_interval)
+                if all(item.signature is not None for item in channel.listeners):
+                    await asyncio.sleep(self.debounce)  # Let a burst of changes settle.
+            except asyncio.TimeoutError:
+                pass
+            channel.wake.clear()
+            try:
+                await self.refresh(user, channel)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Device list could not be pushed", exc_info=True)
+
+    async def refresh(self, user, channel):
+        for listener in [item for item in channel.listeners if item.closed]:
+            await self.leave(user, channel, listener)
+        while channel.listeners:
+            # Any listener's credentials will do: they all belong to the same user.
+            listener = channel.listeners[-1]
+            try:
+                snapshot = await self.devices.snapshot(listener.identity)
+                break
+            except HTTPException as error:
+                if error.status_code not in {401, 403}:
+                    return  # Jellyfin is unavailable: try again at the next poll.
+                await listener.close(4401)  # Signed out: the client must authenticate again.
+                await self.leave(user, channel, listener)
+        else:
+            return
+        now = time.time()
+        signed = signature(snapshot)
+        waiting = [item for item in channel.listeners
+                   if item.signature is None or item.stale(snapshot, signed, now)]
+        await asyncio.gather(*(item.deliver(snapshot, signed, now) for item in waiting))
+
+    async def close(self):
+        channels, self.channels = list(self.channels.values()), {}
+        for channel in channels:
+            if channel.task:
+                channel.task.cancel()
+            for listener in channel.listeners:
+                await listener.close(1001)
+        await asyncio.gather(*(c.task for c in channels if c.task), return_exceptions=True)

@@ -1,0 +1,837 @@
+import json
+import logging
+import time
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from medu_server.app import create_app
+from medu_server.config import Settings
+from medu_server.devices import client_info, jellyfin_time
+
+TICKS = 10_000_000
+TOKENS = {"alice-token": "alice", "bob-token": "bob"}
+
+
+def auth(device, token="alice-token", name="Desk"):
+    return {"Authorization": f'MediaBrowser Client="MEDU", Device="{name}", '
+                             f'DeviceId="{device}", Version="1", Token="{token}"'}
+
+
+def session(sid, device, user="alice", item=None, paused=False, remote=True, queue=None,
+            position=0):
+    data = {"Id": sid, "DeviceId": device, "DeviceName": device.title(), "Client": "MEDU",
+            "UserId": user, "SupportsRemoteControl": remote,
+            "PlayState": {"IsPaused": paused, "PositionTicks": position * 10_000_000,
+                          "VolumeLevel": 70}}
+    if item:
+        data["NowPlayingItem"] = {"Id": item, "Name": item.title(), "Artists": ["Band"],
+                                  "RunTimeTicks": 300 * 10_000_000}
+        data["NowPlayingQueue"] = [{"Id": i, "PlaylistItemId": f"p{n}"}
+                                   for n, i in enumerate(queue or [item])]
+    return data
+
+
+class World:
+    def __init__(self):
+        self.sessions = []
+        self.commands = []
+        self.failing = ()       # path suffixes that answer 500
+
+    async def handle(self, request):
+        user = TOKENS.get(request.headers.get("x-emby-token", ""))
+        header = request.headers.get("authorization", "")
+        for token, name in TOKENS.items():
+            if f'Token="{token}"' in header:
+                user = name
+        if user is None:
+            return httpx.Response(401)
+        path = request.url.path
+        if self.failing and path.endswith(self.failing):
+            return httpx.Response(500)
+        if path == "/Users/Me":
+            return httpx.Response(200, json={"Id": user, "Policy": {"IsAdministrator": False}})
+        if path == "/Sessions" and request.method == "GET":
+            return httpx.Response(200, json=self.sessions)
+        if path.startswith("/Sessions/Playing"):
+            return httpx.Response(204, stream=httpx.ByteStream(b""))
+        if path.startswith("/Sessions/") and request.method == "POST":
+            body = await request.aread()
+            self.commands.append((path, dict(request.url.params),
+                                  json.loads(body) if body else None))
+            return httpx.Response(204)
+        if path == f"/Users/{user}/Items":
+            ids = request.url.params["Ids"].split(",")
+            return httpx.Response(200, json={"Items": [
+                {"Id": i, "Name": i.title(), "Artists": ["Band"]} for i in ids if i != "hidden"]})
+        if path.startswith(f"/Users/{user}/Items/"):
+            return httpx.Response(200, json={"Id": path.rsplit("/", 1)[1], "Type": "Audio"})
+        raise AssertionError(f"Unexpected request: {request.method} {path}")
+
+
+@asynccontextmanager
+async def world_client(tmp_path, **overrides):
+    world = World()
+    config = Settings(jellyfin_url="http://jellyfin.test",
+                      database_path=tmp_path / "catalogue.sqlite3", **overrides)
+    app = create_app(config, transport=httpx.MockTransport(world.handle))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gateway.test") as client:
+            yield world, app, client
+
+
+def test_client_info_and_jellyfin_dates():
+    info = client_info({"authorization": 'MediaBrowser Client="MEDU", Device="Bon%C3%AF PC", '
+                                         'DeviceId="abc-1", Token="t"'})
+    assert info == {"device_id": "abc-1", "name": "Bonï PC", "client": "MEDU"}
+    assert client_info({"x-emby-token": "t"}) == {}
+    expected = datetime(2026, 11, 19, 10, tzinfo=timezone.utc).timestamp() + 0.123456
+    assert abs(jellyfin_time("2026-11-19T10:00:00.1234567Z") - expected) < 1e-6
+    assert jellyfin_time("garbage") is None
+
+
+async def test_reports_are_remembered_and_offline_devices_offer_resume(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        report = {"ItemId": "two", "PositionTicks": 42 * 10_000_000, "PlaySessionId": "s",
+                  "PlaylistItemId": "p1",
+                  "NowPlayingQueue": [{"Id": i, "PlaylistItemId": f"p{n}"}
+                                      for n, i in enumerate(["one", "two", "three"])]}
+        assert (await client.post("/Sessions/Playing", json=report,
+                                  headers=auth("laptop"))).status_code == 204
+        # A later progress report without a queue keeps the stored one.
+        report = {"ItemId": "two", "PositionTicks": 50 * 10_000_000, "IsPaused": True}
+        await client.post("/Sessions/Playing/Progress", json=report, headers=auth("laptop"))
+        world.sessions = [
+            session("s-desk", "desk", item="song", queue=["song", "next"]),
+            session("s-web", "dashboard", remote=False),          # idle, not a player
+            session("s-bob", "bobphone", user="bob", item="x"),   # someone else's
+        ]
+        data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
+        assert [d["device_id"] for d in data["devices"]] == ["desk", "laptop"]
+        desk, laptop = data["devices"]
+        assert desk["current"] and desk["online"] and desk["volume"] == 70
+        assert desk["now_playing"]["track"]["name"] == "Song"
+        assert desk["now_playing"]["queue_length"] == 2
+        assert not laptop["online"] and not laptop["controllable"]
+        assert laptop["resume"]["track"]["id"] == "two"
+        assert laptop["resume"]["position_seconds"] == 50
+        assert laptop["resume"]["queue_length"] == 3
+
+
+async def test_starting_on_one_device_pauses_the_others(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [
+            session("s-desk", "desk"),
+            session("s-phone", "phone", item="a"),
+            session("s-tv", "tv", item="b", paused=True),
+            session("s-bob", "bobphone", user="bob", item="c"),
+        ]
+        await client.post("/Sessions/Playing", json={"ItemId": "one"}, headers=auth("desk"))
+        assert world.commands == [("/Sessions/s-phone/Playing/Pause", {}, None)]
+        # Ordinary progress does not pause anything again …
+        world.commands.clear()
+        progress = {"ItemId": "one", "PositionTicks": 10_000_000}
+        await client.post("/Sessions/Playing/Progress", json=progress, headers=auth("desk"))
+        assert world.commands == []
+        # … but resuming after a pause does.
+        await client.post("/Sessions/Playing/Progress", json={**progress, "IsPaused": True},
+                          headers=auth("desk"))
+        await client.post("/Sessions/Playing/Progress", json=progress, headers=auth("desk"))
+        assert world.commands == [("/Sessions/s-phone/Playing/Pause", {}, None)]
+
+
+async def test_exclusive_playback_can_be_turned_off(tmp_path):
+    async with world_client(tmp_path, exclusive_playback=False) as (world, _, client):
+        world.sessions = [session("s-phone", "phone", item="a")]
+        await client.post("/Sessions/Playing", json={"ItemId": "one"}, headers=auth("desk"))
+        assert world.commands == []
+
+
+async def test_transfer_moves_queue_and_position_then_stops_the_source(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        queue = [f"t{i}" for i in range(300)]
+        world.sessions = [
+            session("s-phone", "phone", item="t50", queue=queue, position=90),
+            session("s-desk", "desk"),
+        ]
+        response = await client.post("/backend/v1/devices/transfer", json={"to": "desk"},
+                                     headers=auth("desk"))
+        assert response.status_code == 200, response.text
+        assert response.json()["from"] == "phone" and response.json()["item_id"] == "t50"
+        (play_path, params, _), (stop_path, _, _) = world.commands
+        assert play_path == "/Sessions/s-desk/Playing"
+        assert stop_path == "/Sessions/s-phone/Playing/Stop"
+        ids = params["itemIds"].split(",")
+        assert len(ids) == 200 and ids[0] == "t40"           # 10 tracks of history kept
+        assert ids[int(params["startIndex"])] == "t50"
+        assert params["playCommand"] == "PlayNow" and params["startPositionTicks"] == "900000000"
+
+
+async def test_transfer_resumes_an_offline_device_and_rejects_bad_targets(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        report = {"ItemId": "b", "PositionTicks": 30 * 10_000_000, "PlaylistItemId": "p1",
+                  "NowPlayingQueue": [{"Id": "a", "PlaylistItemId": "p0"},
+                                      {"Id": "b", "PlaylistItemId": "p1"}]}
+        await client.post("/Sessions/Playing/Stopped", json=report, headers=auth("laptop"))
+        world.sessions = [session("s-desk", "desk"), session("s-web", "web", remote=False)]
+        body = (await client.post("/backend/v1/devices/transfer", json={"to": "desk"},
+                                  headers=auth("desk"))).json()
+        assert body["from"] == "laptop" and body["position_seconds"] == 30
+        path, params, _ = world.commands[0]
+        assert params["itemIds"] == "a,b" and params["startIndex"] == "1"
+        assert len(world.commands) == 1                      # nothing online to stop
+        for target, status in (("gone", 404), ("web", 409), ("laptop", 404)):
+            response = await client.post("/backend/v1/devices/transfer",
+                                         json={"to": target}, headers=auth("desk"))
+            assert response.status_code == status, target
+        response = await client.post("/backend/v1/devices/transfer",
+                                     json={"to": "desk", "from": "desk"}, headers=auth("desk"))
+        assert response.status_code == 409
+
+
+async def test_commands_map_to_jellyfin_remote_control(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk", item="a")]
+        for body in ({"action": "seek", "position_seconds": 12.5},
+                     {"action": "volume", "volume": 40},
+                     {"action": "next"},
+                     {"action": "play", "item_ids": ["x", "y"], "start_index": 1}):
+            response = await client.post("/backend/v1/devices/command",
+                                         json={"device_id": "desk", **body},
+                                         headers=auth("phone"))
+            assert response.status_code == 200, response.text
+        seek, volume, skip, play = world.commands
+        assert seek[:2] == ("/Sessions/s-desk/Playing/Seek", {"seekPositionTicks": "125000000"})
+        assert volume[0] == "/Sessions/s-desk/Command"
+        assert volume[2] == {"Name": "SetVolume", "Arguments": {"Volume": "40"}}
+        assert skip[0] == "/Sessions/s-desk/Playing/NextTrack"
+        assert play[1] == {"playCommand": "PlayNow", "itemIds": "x,y", "startIndex": "1",
+                           "startPositionTicks": "0"}
+        for body, status in (({"action": "seek"}, 422), ({"action": "explode"}, 422),
+                             ({"action": "play", "item_ids": ["x"], "start_index": 3}, 422)):
+            response = await client.post("/backend/v1/devices/command",
+                                         json={"device_id": "desk", **body},
+                                         headers=auth("phone"))
+            assert response.status_code == status, body
+        response = await client.post("/backend/v1/devices/command",
+                                     json={"device_id": "nope", "action": "pause"},
+                                     headers=auth("phone"))
+        assert response.status_code == 404
+
+
+async def test_forgetting_history_forgets_devices(tmp_path):
+    async with world_client(tmp_path) as (world, app, client):
+        await client.post("/Sessions/Playing", json={"ItemId": "a"}, headers=auth("laptop"))
+        assert app.state.devices.stored("alice")
+        assert (await client.delete("/backend/v1/me/history",
+                                    headers=auth("laptop"))).status_code == 204
+        assert app.state.devices.stored("alice") == {}
+
+
+# ------------------------------------------------------------------ one player per account
+
+def playing(sid, device, item, paused=False, volume=None, muted=False):
+    data = session(sid, device, item=item, paused=paused)
+    data["PlayState"].pop("VolumeLevel")
+    if volume is not None:
+        data["PlayState"] |= {"VolumeLevel": volume, "IsMuted": muted}
+    return data
+
+
+async def listing(client, device="desk"):
+    return (await client.get("/backend/v1/devices", headers=auth(device))).json()
+
+
+async def test_the_playing_device_is_active_and_listed_first(tmp_path):
+    async with world_client(tmp_path, exclusive_playback=False) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), playing("s-tv", "tv", "b", paused=True),
+                          playing("s-phone", "phone", "a")]
+        data = await listing(client)
+        assert data["active_device_id"] == "phone"
+        assert [d["device_id"] for d in data["devices"]][:2] == ["phone", "desk"]
+        assert [d["active"] for d in data["devices"]] == [True, False, False]
+        assert data["devices"][1]["current"]                  # existing fields unchanged
+        # Playing beats paused even when the paused device reported more recently.
+        await client.post("/Sessions/Playing/Progress", json={"ItemId": "b", "IsPaused": True},
+                          headers=auth("tv"))
+        assert (await listing(client))["active_device_id"] == "phone"
+
+
+async def test_the_most_recent_start_wins(tmp_path):
+    async with world_client(tmp_path, exclusive_playback=False) as (world, _, client):
+        # Seen by polling: the tv started after the phone.
+        world.sessions = [playing("s-phone", "phone", "a")]
+        assert (await listing(client))["active_device_id"] == "phone"
+        world.sessions.append(playing("s-tv", "tv", "b"))
+        assert (await listing(client))["active_device_id"] == "tv"
+        # Reported through the gateway: the phone starts again, so it wins.
+        await client.post("/Sessions/Playing", json={"ItemId": "c"}, headers=auth("phone"))
+        world.sessions[0] = playing("s-phone", "phone", "c")
+        assert (await listing(client))["active_device_id"] == "phone"
+        # Plain progress from the tv is not a new start.
+        await client.post("/Sessions/Playing/Progress", json={"ItemId": "b"}, headers=auth("tv"))
+        assert (await listing(client))["active_device_id"] == "phone"
+
+
+async def test_a_paused_device_stays_active_for_thirty_minutes(tmp_path):
+    async with world_client(tmp_path) as (world, app, client):
+        world.sessions = [session("s-desk", "desk"), playing("s-tv", "tv", "b")]
+        await client.post("/Sessions/Playing", json={"ItemId": "b"}, headers=auth("tv"))
+        world.sessions[1] = playing("s-tv", "tv", "b", paused=True)
+        await client.post("/Sessions/Playing/Progress", json={"ItemId": "b", "IsPaused": True},
+                          headers=auth("tv"))
+        data = await listing(client)
+        assert data["active_device_id"] == "tv" and data["devices"][0]["active"]
+        # Paused progress reports keep coming but are not "playing".
+        app.state.devices.memory["alice"]["tv"]["played"] -= 29 * 60
+        await client.post("/Sessions/Playing/Progress", json={"ItemId": "b", "IsPaused": True},
+                          headers=auth("tv"))
+        assert (await listing(client))["active_device_id"] == "tv"
+        app.state.devices.memory["alice"]["tv"]["played"] -= 2 * 60
+        data = await listing(client)
+        assert data["active_device_id"] is None
+        assert not any(d["active"] for d in data["devices"])
+        # A paused device we never saw playing is not active either.
+        world.sessions.append(playing("s-pc", "pc", "c", paused=True))
+        assert (await listing(client))["active_device_id"] is None
+
+
+async def test_offline_or_stopped_devices_are_not_active(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [playing("s-tv", "tv", "b")]
+        assert (await listing(client))["active_device_id"] == "tv"
+        world.sessions = [session("s-desk", "desk")]             # tv went offline
+        await client.post("/Sessions/Playing/Stopped", json={"ItemId": "b"}, headers=auth("tv"))
+        data = await listing(client)
+        assert data["active_device_id"] is None
+        assert {d["device_id"]: d["online"] for d in data["devices"]} == {"desk": True,
+                                                                          "tv": False}
+        world.sessions.append(session("s-tv", "tv"))            # back, but idle
+        assert (await listing(client))["active_device_id"] is None
+        world.sessions = []
+        assert (await listing(client))["active_device_id"] is None
+
+
+async def test_volume_is_remembered_across_pause_and_stop(tmp_path):
+    async with world_client(tmp_path) as (world, app, client):
+        report = {"ItemId": "a", "VolumeLevel": 35, "IsMuted": True}
+        await client.post("/Sessions/Playing", json=report, headers=auth("desk"))
+        world.sessions = [playing("s-desk", "desk", "a", paused=True)]   # no VolumeLevel
+        desk = (await listing(client))["devices"][0]
+        assert (desk["volume"], desk["muted"]) == (35, True)
+        await client.post("/Sessions/Playing/Stopped", json={"ItemId": "a"}, headers=auth("desk"))
+        world.sessions = [playing("s-desk", "desk", None)]
+        desk = (await listing(client))["devices"][0]
+        assert desk["now_playing"] is None and (desk["volume"], desk["muted"]) == (35, True)
+        # Survives a restart (memory is rebuilt from the table) …
+        app.state.devices.memory.clear()
+        assert (await listing(client))["devices"][0]["volume"] == 35
+        # … and Jellyfin's own PlayState wins while something plays.
+        world.sessions = [playing("s-desk", "desk", "a", volume=80)]
+        assert (await listing(client))["devices"][0]["volume"] == 80
+        world.sessions = [playing("s-desk", "desk", None)]
+        desk = (await listing(client))["devices"][0]
+        assert (desk["volume"], desk["muted"]) == (80, False)
+
+
+# ------------------------------------------------------------------ push socket
+
+@contextmanager
+def socket_world(tmp_path, **overrides):
+    world = World()
+    config = Settings(jellyfin_url="http://jellyfin.test",
+                      database_path=tmp_path / "catalogue.sqlite3", **overrides)
+    app = create_app(config, transport=httpx.MockTransport(world.handle))
+    with TestClient(app) as client:
+        hub = app.state.devices.hub
+        hub.poll_interval, hub.debounce, hub.ping_interval = 0.2, 0.5, 1.5
+        yield world, app, client
+
+
+def test_socket_sends_a_snapshot_then_pushes_changes_debounced(tmp_path):
+    with socket_world(tmp_path) as (world, app, client):
+        world.sessions = [session("s-desk", "desk"), session("s-phone", "phone")]
+        with client.websocket_connect("/backend/v1/devices/socket",
+                                      headers=auth("phone")) as ws:
+            first = ws.receive_json()
+            assert first["type"] == "devices" and first["active_device_id"] is None
+            get = client.get("/backend/v1/devices", headers=auth("phone")).json()
+            assert {k: v for k, v in first.items() if k != "type"} == get
+            # Two reports in a burst give one push with the final state.
+            world.sessions[0] = playing("s-desk", "desk", "a", volume=50)
+            client.post("/Sessions/Playing", json={"ItemId": "a", "VolumeLevel": 50},
+                        headers=auth("desk"))
+            world.sessions[0] = playing("s-desk", "desk", "a", volume=20)
+            client.post("/Sessions/Playing/Progress", json={"ItemId": "a", "VolumeLevel": 20},
+                        headers=auth("desk"))
+            push = ws.receive_json()
+            assert push["type"] == "devices" and push["active_device_id"] == "desk"
+            assert push["devices"][0]["device_id"] == "desk"
+            assert push["devices"][0]["volume"] == 20
+            assert next(d for d in push["devices"] if d["device_id"] == "phone")["current"]
+            # Nothing changed since (polling continues): the next message is a ping.
+            assert ws.receive_json() == {"type": "ping"}
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
+            # Sessions appearing outside the gateway are caught by polling.
+            world.sessions.append(session("s-tv", "tv"))
+            push = ws.receive_json()
+            assert "tv" in [d["device_id"] for d in push["devices"]]
+            # A seek is a change; time passing is not.
+            world.sessions[0] = playing("s-desk", "desk", "a", volume=20)
+            world.sessions[0]["PlayState"]["PositionTicks"] = 120 * 10_000_000
+            client.post("/Sessions/Playing/Progress",
+                        json={"ItemId": "a", "VolumeLevel": 20, "PositionTicks": 120 * 10_000_000},
+                        headers=auth("desk"))
+            push = ws.receive_json()
+            assert 120 <= push["devices"][0]["now_playing"]["position_seconds"] < 121
+        assert not app.state.devices.hub.listening
+
+
+def test_socket_requires_auth_and_only_shows_your_devices(tmp_path):
+    with socket_world(tmp_path) as (world, _, client):
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/backend/v1/devices/socket") as ws:
+                ws.receive_json()
+        world.sessions = [session("s-desk", "desk"), session("s-bob", "bobphone", user="bob")]
+        with client.websocket_connect("/backend/v1/devices/socket",
+                                      headers=auth("bobphone", "bob-token")) as ws:
+            assert [d["device_id"] for d in ws.receive_json()["devices"]] == ["bobphone"]
+            world.sessions[0] = playing("s-desk", "desk", "a")
+            client.post("/Sessions/Playing", json={"ItemId": "a"}, headers=auth("desk"))
+            assert ws.receive_json() == {"type": "ping"}      # alice's change is not bob's
+
+
+async def test_shuffle_and_repeat_commands_and_remembered_modes(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [playing("s-desk", "desk", "a")]
+        for body in ({"action": "shuffle", "on": True}, {"action": "shuffle", "on": False},
+                     {"action": "repeat", "mode": "one"}, {"action": "repeat", "mode": "off"}):
+            response = await client.post("/backend/v1/devices/command",
+                                         json={"device_id": "desk", **body},
+                                         headers=auth("phone"))
+            assert response.status_code == 200, response.text
+        assert [c[2] for c in world.commands] == [
+            {"Name": "SetShuffleQueue", "Arguments": {"ShuffleMode": "Shuffle"}},
+            {"Name": "SetShuffleQueue", "Arguments": {"ShuffleMode": "Sorted"}},
+            {"Name": "SetRepeatMode", "Arguments": {"RepeatMode": "RepeatOne"}},
+            {"Name": "SetRepeatMode", "Arguments": {"RepeatMode": "RepeatNone"}}]
+        for body in ({"action": "shuffle"}, {"action": "repeat"},
+                     {"action": "repeat", "mode": "sometimes"}):
+            response = await client.post("/backend/v1/devices/command",
+                                         json={"device_id": "desk", **body},
+                                         headers=auth("phone"))
+            assert response.status_code == 422, body
+        desk = (await listing(client))["devices"][0]
+        assert (desk["shuffle"], desk["repeat"]) == (False, "off")     # unknown yet
+        report = {"ItemId": "a", "ShuffleMode": "Shuffle", "RepeatMode": "RepeatAll"}
+        await client.post("/Sessions/Playing/Progress", json=report, headers=auth("desk"))
+        await client.post("/Sessions/Playing/Stopped", json={"ItemId": "a"}, headers=auth("desk"))
+        world.sessions = [playing("s-desk", "desk", None)]
+        desk = (await listing(client))["devices"][0]
+        assert (desk["shuffle"], desk["repeat"]) == (True, "all")
+        # Newer Jellyfin reports PlaybackOrder instead of ShuffleMode.
+        await client.post("/Sessions/Playing/Progress",
+                          json={"ItemId": "a", "PlaybackOrder": "Default"}, headers=auth("desk"))
+        assert (await listing(client))["devices"][0]["shuffle"] is False
+
+
+async def test_device_queue_comes_from_the_recorded_queue(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        queue = [f"t{i}" for i in range(40)] + ["hidden", "t40", "t3"]
+        report = {"ItemId": "t25", "PlaylistItemId": "p25",
+                  "NowPlayingQueue": [{"Id": i, "PlaylistItemId": f"p{n}"}
+                                      for n, i in enumerate(queue)]}
+        await client.post("/Sessions/Playing", json=report, headers=auth("desk"))
+        world.sessions = [playing("s-desk", "desk", "t25")]
+        # The device list knows the queue length even though Jellyfin drops the queue.
+        assert (await listing(client))["devices"][0]["now_playing"]["queue_length"] == 43
+        body = (await client.get("/backend/v1/devices/desk/queue",
+                                 headers=auth("phone"))).json()
+        assert body["device_id"] == "desk" and body["index"] == 10
+        ids = [i["Id"] for i in body["items"]]
+        assert ids[0] == "t15" and ids[10] == "t25"
+        assert ids[-3:] == ["t39", "t40", "t3"]                 # order kept, missing skipped
+        body = (await client.get("/backend/v1/devices/desk/queue?limit=5",
+                                 headers=auth("phone"))).json()
+        assert [i["Id"] for i in body["items"]] == ["t15", "t16", "t17", "t18", "t19"]
+        assert body["index"] is None                            # current is outside the window
+        # Near the start there is less history.
+        await client.post("/Sessions/Playing", json={"ItemId": "t2", "PlaylistItemId": "p2"},
+                          headers=auth("desk"))
+        body = (await client.get("/backend/v1/devices/desk/queue",
+                                 headers=auth("phone"))).json()
+        assert body["index"] == 2 and body["items"][2]["Id"] == "t2"
+        # A device without a recorded queue: its now-playing item, or 404.
+        world.sessions.append(playing("s-tv", "tv", "x"))
+        body = (await client.get("/backend/v1/devices/tv/queue", headers=auth("phone"))).json()
+        assert body == {"device_id": "tv", "index": 0,
+                        "items": [{"Id": "x", "Name": "X", "Artists": ["Band"]}],
+                        "start": 0, "indexes": [0], "current": 0, "total": 1}
+        response = await client.get("/backend/v1/devices/nope/queue", headers=auth("phone"))
+        assert response.status_code == 404
+        response = await client.get("/backend/v1/devices/bobphone/queue",
+                                    headers=auth("bobphone", "bob-token"))
+        assert response.status_code == 404                     # alice's rows are not bob's
+
+
+def test_a_queue_change_is_pushed(tmp_path):
+    with socket_world(tmp_path) as (world, _, client):
+        def report(queue):
+            return {"ItemId": "a", "PlaylistItemId": "p0",
+                    "NowPlayingQueue": [{"Id": i, "PlaylistItemId": f"p{n}"}
+                                        for n, i in enumerate(queue)]}
+        client.post("/Sessions/Playing", json=report(["a", "b", "c"]), headers=auth("desk"))
+        world.sessions = [playing("s-desk", "desk", "a")]
+        with client.websocket_connect("/backend/v1/devices/socket",
+                                      headers=auth("phone")) as ws:
+            first = ws.receive_json()
+            assert "_queues" not in first
+            client.post("/Sessions/Playing/Progress", json=report(["a", "c", "b"]),
+                        headers=auth("desk"))                      # same length, reordered
+            push = ws.receive_json()
+            assert push["type"] == "devices" and push["devices"][0]["device_id"] == "desk"
+
+
+def test_track_art_prefers_the_tracks_own_cover():
+    from medu_server.devices import image_id
+    own = {"Id": "t", "AlbumId": "a", "ImageTags": {"Primary": "x"}, "AlbumPrimaryImageTag": "y"}
+    assert image_id(own) == "t"
+    assert image_id({"Id": "t", "AlbumId": "a", "ImageTags": {}, "AlbumPrimaryImageTag": "y"}) == "a"
+    assert image_id({"Id": "t", "AlbumId": "a"}) == "t"
+
+
+def test_image_tag_matches_image_id():
+    from medu_server.devices import image_tag
+    assert image_tag({"Id": "t", "AlbumId": "a", "ImageTags": {"Primary": "x"}, "AlbumPrimaryImageTag": "y"}) == "x"
+    assert image_tag({"Id": "t", "AlbumId": "a", "ImageTags": {}, "AlbumPrimaryImageTag": "y"}) == "y"
+    assert image_tag({"Id": "t", "AlbumId": "a"}) is None
+
+
+# ------------------------------------------------------------------ account state (C+)
+
+def queued(item, queue, **extra):
+    index = queue.index(item)
+    return {"ItemId": item, "PlaylistItemId": f"p{index}",
+            "NowPlayingQueue": [{"Id": i, "PlaylistItemId": f"p{n}"}
+                                for n, i in enumerate(queue)], **extra}
+
+
+async def test_last_state_is_the_active_device_else_the_latest_remembered(tmp_path):
+    async with world_client(tmp_path) as (world, app, client):
+        assert (await listing(client))["last_state"] is None
+        # The laptop played and went offline.
+        await client.post("/Sessions/Playing/Stopped",
+                          json=queued("b", ["a", "b", "c"], PositionTicks=30 * 10_000_000,
+                                      ShuffleMode="Shuffle", RepeatMode="RepeatAll"),
+                          headers=auth("laptop", name="Laptop"))
+        world.sessions = [session("s-desk", "desk")]
+        last = (await listing(client))["last_state"]
+        updated = last.pop("updated")
+        assert isinstance(updated, float)
+        assert last == {"device_id": "laptop", "device_name": "Laptop",
+                        "track": {"id": "b", "name": "B", "artists": ["Band"], "album": None,
+                                  "album_id": None, "image_id": "b", "image_tag": None,
+                                  "duration_seconds": None},
+                        "position_seconds": 30, "paused": True, "queue_length": 3,
+                        "shuffle": True, "repeat": "all"}
+        # The tv plays: it is active, so it is the account's state.
+        world.sessions.append(playing("s-tv", "tv", "x"))
+        data = await listing(client)
+        assert data["active_device_id"] == "tv"
+        last = data["last_state"]
+        assert (last["device_id"], last["track"]["id"], last["paused"]) == ("tv", "x", False)
+        assert last["track"] == next(d for d in data["devices"]
+                                     if d["device_id"] == "tv")["now_playing"]["track"]
+        # The desk then stops while online: its remembered state is now the latest.
+        world.sessions = [session("s-desk", "desk"), session("s-tv", "tv")]
+        await client.post("/Sessions/Playing/Stopped",
+                          json=queued("q", ["p", "q"], PositionTicks=12 * 10_000_000),
+                          headers=auth("desk"))
+        data = await listing(client)
+        assert data["active_device_id"] is None
+        last = data["last_state"]
+        assert (last["device_id"], last["track"]["id"], last["position_seconds"],
+                last["paused"], last["queue_length"]) == ("desk", "q", 12, True, 2)
+        # Older than 7 days: not the account's state, and offline ones leave the list.
+        with app.state.catalogue.db() as db:
+            db.execute("UPDATE devices SET updated = updated - 8 * 86400")
+        data = await listing(client)
+        assert data["last_state"] is None
+        assert "laptop" not in [d["device_id"] for d in data["devices"]]
+
+
+async def test_transfer_without_from_resumes_last_state_even_from_a_stopped_device(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        queue = [f"t{i}" for i in range(5)]
+        await client.post("/Sessions/Playing/Stopped",
+                          json=queued("t3", queue, PositionTicks=40 * 10_000_000),
+                          headers=auth("desk"))
+        # An older offline state elsewhere must not win.
+        await client.post("/Sessions/Playing/Stopped", json=queued("z", ["z"]),
+                          headers=auth("laptop"))
+        await client.post("/Sessions/Playing/Stopped",
+                          json=queued("t3", queue, PositionTicks=40 * 10_000_000),
+                          headers=auth("desk"))
+        world.sessions = [session("s-desk", "desk"), session("s-phone", "phone")]
+        last = (await listing(client, "phone"))["last_state"]
+        assert last["device_id"] == "desk" and last["track"]["id"] == "t3"
+        body = (await client.post("/backend/v1/devices/transfer", json={"to": "phone"},
+                                  headers=auth("phone"))).json()
+        assert (body["from"], body["item_id"], body["position_seconds"]) == ("desk", "t3", 40)
+        assert len(world.commands) == 1                      # the desk isn't playing: no Stop
+        path, params, _ = world.commands[0]
+        assert path == "/Sessions/s-phone/Playing"
+        assert params["itemIds"] == ",".join(queue) and params["startIndex"] == "3"
+        assert params["startPositionTicks"] == "400000000"
+        # Pressing play on the stopped device itself resumes its own state there.
+        world.commands.clear()
+        body = (await client.post("/backend/v1/devices/transfer", json={"to": "desk"},
+                                  headers=auth("desk"))).json()
+        assert body["from"] == "desk" and body["item_id"] == "t3"
+        assert [c[0] for c in world.commands] == ["/Sessions/s-desk/Playing"]
+        # But not while it is the active device already.
+        world.sessions[0] = playing("s-desk", "desk", "t3")
+        response = await client.post("/backend/v1/devices/transfer", json={"to": "desk"},
+                                     headers=auth("desk"))
+        assert response.status_code == 409
+
+
+async def test_transfer_carries_shuffle_and_repeat(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        await client.post("/Sessions/Playing",
+                          json=queued("a", ["a", "b"], ShuffleMode="Shuffle",
+                                      RepeatMode="RepeatOne"), headers=auth("phone"))
+        world.sessions = [playing("s-phone", "phone", "a"), session("s-desk", "desk")]
+        world.commands.clear()
+        response = await client.post("/backend/v1/devices/transfer", json={"to": "desk"},
+                                     headers=auth("desk"))
+        assert response.status_code == 200, response.text
+        assert [(c[0], c[2]) for c in world.commands] == [
+            ("/Sessions/s-desk/Playing", None),
+            ("/Sessions/s-desk/Command",
+             {"Name": "SetShuffleQueue", "Arguments": {"ShuffleMode": "Shuffle"}}),
+            ("/Sessions/s-desk/Command",
+             {"Name": "SetRepeatMode", "Arguments": {"RepeatMode": "RepeatOne"}}),
+            ("/Sessions/s-phone/Playing/Stop", None)]
+        # Default modes send nothing extra.
+        await client.post("/Sessions/Playing/Progress",
+                          json={"ItemId": "a", "ShuffleMode": "Sorted",
+                                "RepeatMode": "RepeatNone"}, headers=auth("phone"))
+        world.commands.clear()
+        await client.post("/backend/v1/devices/transfer", json={"to": "desk", "from": "phone"},
+                          headers=auth("desk"))
+        assert [c[0] for c in world.commands] == ["/Sessions/s-desk/Playing",
+                                                  "/Sessions/s-phone/Playing/Stop"]
+
+
+async def test_transfer_survives_failing_mode_commands(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        await client.post("/Sessions/Playing", json=queued("a", ["a"], RepeatMode="RepeatAll"),
+                          headers=auth("phone"))
+        world.sessions = [playing("s-phone", "phone", "a"), session("s-desk", "desk")]
+        world.failing = ("/Command",)
+        response = await client.post("/backend/v1/devices/transfer", json={"to": "desk"},
+                                     headers=auth("desk"))
+        assert response.status_code == 200, response.text
+        assert [c[0] for c in world.commands] == ["/Sessions/s-desk/Playing",
+                                                  "/Sessions/s-phone/Playing/Stop"]
+
+
+async def test_queue_jump_plays_the_recorded_queue_and_keeps_all_of_it(tmp_path):
+    async with world_client(tmp_path) as (world, app, client):
+        queue = [f"t{i}" for i in range(500)]
+        await client.post("/Sessions/Playing", json=queued("t5", queue), headers=auth("desk"))
+        world.sessions = [playing("s-desk", "desk", "t5")]
+        body = (await client.get("/backend/v1/devices/desk/queue?limit=20",
+                                 headers=auth("phone"))).json()
+        assert (body["start"], body["current"], body["total"]) == (0, 5, 500)
+        assert body["indexes"] == list(range(20))
+        response = await client.post("/backend/v1/devices/command",
+                                     json={"device_id": "desk", "action": "queue_jump",
+                                           "index": 300}, headers=auth("phone"))
+        assert response.status_code == 200, response.text
+        path, params, _ = world.commands[-1]
+        assert path == "/Sessions/s-desk/Playing" and params["playCommand"] == "PlayNow"
+        ids = params["itemIds"].split(",")
+        assert ids == queue[290:490] and ids[int(params["startIndex"])] == "t300"
+        assert params["startPositionTicks"] == "0"
+        # Right away the queue endpoint shows the jump …
+        body = (await client.get("/backend/v1/devices/desk/queue?limit=20",
+                                 headers=auth("phone"))).json()
+        assert (body["start"], body["current"], body["total"]) == (290, 300, 500)
+        assert body["items"][body["index"]]["Id"] == "t300"
+        # … and when the device reports the 200-track window, the 500 are kept.
+        await client.post("/Sessions/Playing", json=queued("t300", ids), headers=auth("desk"))
+        row = app.state.devices.stored("alice")["desk"]
+        assert row["queue"] == queue and row["queue_index"] == 300
+        await client.post("/Sessions/Playing/Progress", json={"ItemId": "t301"},
+                          headers=auth("desk"))
+        row = app.state.devices.stored("alice")["desk"]
+        assert row["queue"] == queue and row["queue_index"] == 301
+        # Something else played: that queue replaces it.
+        await client.post("/Sessions/Playing", json=queued("n", ["m", "n"]), headers=auth("desk"))
+        assert app.state.devices.stored("alice")["desk"]["queue"] == ["m", "n"]
+        for index in (2, 99, None):
+            response = await client.post("/backend/v1/devices/command",
+                                         json={"device_id": "desk", "action": "queue_jump",
+                                               **({} if index is None else {"index": index})},
+                                         headers=auth("phone"))
+            assert response.status_code == 422, index
+        response = await client.post("/backend/v1/devices/command",
+                                     json={"device_id": "desk", "action": "queue_jump",
+                                           "index": -1}, headers=auth("phone"))
+        assert response.status_code == 422
+
+
+async def test_queue_follows_a_repeated_track_in_order(tmp_path):
+    async with world_client(tmp_path) as (world, app, client):
+        queue = ["a", "b", "a", "c"]
+        await client.post("/Sessions/Playing", json={**queued("a", queue), "PlaylistItemId": "p2"},
+                          headers=auth("desk"))
+        await client.post("/Sessions/Playing/Progress", json={"ItemId": "a"}, headers=auth("desk"))
+        assert app.state.devices.stored("alice")["desk"]["queue_index"] == 2
+
+
+async def test_forgetting_one_device(tmp_path):
+    async with world_client(tmp_path) as (world, app, client):
+        await client.post("/Sessions/Playing/Stopped", json={"ItemId": "a"},
+                          headers=auth("laptop"))
+        await client.post("/Sessions/Playing/Stopped", json={"ItemId": "b"}, headers=auth("desk"))
+        world.sessions = [session("s-desk", "desk")]
+        assert (await client.delete("/backend/v1/devices/desk",
+                                    headers=auth("desk"))).status_code == 409
+        assert (await client.delete("/backend/v1/devices/nope",
+                                    headers=auth("desk"))).status_code == 404
+        assert (await client.delete("/backend/v1/devices/laptop",
+                                    headers=auth("bobphone", "bob-token"))).status_code == 404
+        assert "laptop" in [d["device_id"] for d in (await listing(client))["devices"]]
+        assert (await client.delete("/backend/v1/devices/laptop",
+                                    headers=auth("desk"))).status_code == 204
+        assert "laptop" not in app.state.devices.stored("alice")
+        assert [d["device_id"] for d in (await listing(client))["devices"]] == ["desk"]
+        assert (await client.delete("/backend/v1/devices/laptop",
+                                    headers=auth("desk"))).status_code == 404
+
+
+def test_socket_pushes_last_state_and_its_change_when_the_device_stops(tmp_path):
+    with socket_world(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), session("s-phone", "phone")]
+        with client.websocket_connect("/backend/v1/devices/socket",
+                                      headers=auth("phone")) as ws:
+            assert ws.receive_json()["last_state"] is None
+            world.sessions[0] = playing("s-desk", "desk", "a")
+            client.post("/Sessions/Playing", json=queued("a", ["a", "b"]), headers=auth("desk"))
+            push = ws.receive_json()
+            assert push["last_state"]["device_id"] == "desk"
+            assert (push["last_state"]["track"]["id"], push["last_state"]["paused"]) == ("a", False)
+            # Progress while playing is not a change.
+            client.post("/Sessions/Playing/Progress",
+                        json={"ItemId": "a", "PositionTicks": 20_000_000}, headers=auth("desk"))
+            assert ws.receive_json() == {"type": "ping"}
+            # The last device stops: nothing is active, but the account state remains.
+            world.sessions[0] = session("s-desk", "desk")
+            client.post("/Sessions/Playing/Stopped",
+                        json={"ItemId": "a", "PositionTicks": 70 * 10_000_000},
+                        headers=auth("desk"))
+            push = ws.receive_json()
+            assert push["active_device_id"] is None
+            last = push["last_state"]
+            assert (last["device_id"], last["track"]["id"], last["paused"],
+                    last["position_seconds"], last["queue_length"]) == ("desk", "a", True, 70, 2)
+
+
+def checked_in(data, seconds_ago):
+    moment = datetime.fromtimestamp(time.time() - seconds_ago, timezone.utc)
+    data["LastPlaybackCheckIn"] = moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return data
+
+
+async def test_position_is_one_clock_from_the_latest_report(tmp_path, monkeypatch):
+    import medu_server.devices as devices_module
+    clock = [1_000_000.0]
+    monkeypatch.setattr(devices_module.time, "time", lambda: clock[0])
+    async with world_client(tmp_path) as (world, _, client):
+        seen = []
+
+        async def poll():
+            data = await listing(client)
+            seen.append(data["devices"][0]["now_playing"]["position_seconds"])
+            assert data["last_state"]["position_seconds"] == seen[-1]
+
+        await client.post("/Sessions/Playing", json={"ItemId": "a", "PositionTicks": 80 * TICKS},
+                          headers=auth("desk"))
+        for step in range(6):
+            # Jellyfin's view lags and its check-in time is off by seconds (as seen live):
+            # its own extrapolation would step back and forth around ours.
+            lagging = playing("s-desk", "desk", "a")
+            lagging["PlayState"]["PositionTicks"] = int((80 + step * 4 - 6) * TICKS)
+            world.sessions = [checked_in(lagging, -3 if step % 2 else 4)]
+            clock[0] += 1.6
+            await poll()
+            clock[0] += 2.4
+            await client.post("/Sessions/Playing/Progress",
+                              json={"ItemId": "a", "PositionTicks": int((80 + (step + 1) * 4)
+                                                                        * TICKS)},
+                              headers=auth("desk"))
+            await poll()
+        assert seen == sorted(seen) and len(set(seen)) == len(seen)
+        assert all(b - a < 5 for a, b in zip(seen, seen[1:]))
+        # Paused: the clock stops.
+        await client.post("/Sessions/Playing/Progress",
+                          json={"ItemId": "a", "PositionTicks": 110 * TICKS, "IsPaused": True},
+                          headers=auth("desk"))
+        clock[0] += 20
+        await poll()
+        assert seen[-1] == 110
+        # Only Jellyfin knows newer playback (reported elsewhere, 60 s later): it counts.
+        clock[0] += 60
+        world.sessions = [checked_in(playing("s-desk", "desk", "a", ), 0)]
+        world.sessions[0]["PlayState"]["PositionTicks"] = 200 * TICKS
+        await poll()
+        assert seen[-1] == 200
+
+
+def test_time_passing_on_the_report_clock_never_pushes(tmp_path):
+    with socket_world(tmp_path) as (world, _, client):
+        world.sessions = [checked_in(playing("s-desk", "desk", "a"), 0)]
+        client.post("/Sessions/Playing", json={"ItemId": "a", "PositionTicks": 80 * TICKS},
+                    headers=auth("desk"))
+        with client.websocket_connect("/backend/v1/devices/socket",
+                                      headers=auth("phone")) as ws:
+            ws.receive_json()
+            # Polls keep seeing a Jellyfin position 6 s behind, with a skewed check-in.
+            world.sessions[0]["PlayState"]["PositionTicks"] = 74 * TICKS
+            checked_in(world.sessions[0], -5)
+            assert ws.receive_json() == {"type": "ping"}
+
+
+async def test_party_events_are_logged_for_tracing_a_device_later(tmp_path, caplog):
+    """Reports that change a state, exclusive pauses, transfers, commands and active-device
+    changes each leave one `medu_server.party` line (the 2026-11-20 play/stop loop left none)."""
+    caplog.set_level(logging.INFO, logger="medu_server.party")
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), session("s-phone", "phone", item="a")]
+        await client.get("/backend/v1/devices", headers=auth("desk"))
+        await client.post("/Sessions/Playing", json={"ItemId": "one"}, headers=auth("desk"))
+        progress = {"ItemId": "one", "PositionTicks": 10_000_000}
+        await client.post("/Sessions/Playing/Progress", json=progress, headers=auth("desk"))
+        await client.post("/backend/v1/devices/command", json={"device_id": "phone", "action": "pause"},
+                          headers=auth("desk"))
+        await client.post("/backend/v1/devices/transfer", json={"to": "desk", "from": "phone"},
+                          headers=auth("desk"))
+        world.sessions = [session("s-desk", "desk", item="one")]
+        await client.get("/backend/v1/devices", headers=auth("desk"))
+    lines = [r.getMessage() for r in caplog.records if r.name == "medu_server.party"]
+    text = "\n".join(lines)
+    assert "report start from" in text and "playing item one" in text
+    assert not any(line.startswith("report progress") for line in lines)   # nothing changed
+    assert "exclusive playback: paused" in text and "(phone)" in text
+    assert "command pause ->" in text and "(by desk)" in text
+    assert "transfer phone ->" in text and "transfer: stopped" in text
+    assert any(line.startswith("active device") and "desk" in line for line in lines)

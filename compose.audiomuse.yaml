@@ -1,0 +1,63 @@
+# Optional full neural stack:
+# docker compose -f compose.yaml -f compose.audiomuse.yaml up --build -d
+services:
+  backend:
+    environment:
+      AUDIOMUSE_URL: http://audiomuse:8000
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-audiomuse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: audiomusedb
+      TZ: ${TZ:-UTC}
+    volumes:
+      - audiomuse-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d audiomusedb"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  audiomuse:
+    image: ${AUDIOMUSE_IMAGE:-ghcr.io/neptunehub/audiomuse-ai:latest}
+    environment: &audiomuse-environment
+      SERVICE_TYPE: flask
+      POSTGRES_USER: ${POSTGRES_USER:-audiomuse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: audiomusedb
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      TZ: ${TZ:-UTC}
+      TEMP_DIR: /app/temp_audio
+    ports:
+      - "${AUDIOMUSE_BIND:-127.0.0.1}:8000:8000"
+    volumes:
+      - audiomuse-temp-web:/app/temp_audio
+      - audiomuse-plugins-web:/app/plugin/installed
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  audiomuse-worker:
+    image: ${AUDIOMUSE_IMAGE:-ghcr.io/neptunehub/audiomuse-ai:latest}
+    environment:
+      <<: *audiomuse-environment
+      SERVICE_TYPE: worker
+    volumes:
+      - audiomuse-temp-worker:/app/temp_audio
+      - audiomuse-plugins-worker:/app/plugin/installed
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  audiomuse-db:
+  audiomuse-temp-web:
+  audiomuse-temp-worker:
+  audiomuse-plugins-web:
+  audiomuse-plugins-worker:

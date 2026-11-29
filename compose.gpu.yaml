@@ -1,0 +1,15 @@
+# Add LAST, alongside compose.yaml and compose.audiomuse.yaml.
+# Only the analysis worker gets the NVIDIA GPU; API serving stays CPU-only.
+services:
+  audiomuse-worker:
+    image: ${AUDIOMUSE_GPU_IMAGE:-ghcr.io/neptunehub/audiomuse-ai:latest-nvidia}
+    environment:
+      USE_GPU_CLUSTERING: "false"
+      PER_SONG_MODEL_RELOAD: "true"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

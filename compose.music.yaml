@@ -1,0 +1,7 @@
+# Optional direct-file acoustic analysis. The container only reads this mount.
+# Set MUSIC_PATH_MAP in .env to match the original Jellyfin path, for example:
+# MUSIC_PATH_MAP='{"/srv/music":"/music"}'
+services:
+  backend:
+    volumes:
+      - ${MUSIC_DIRECTORY:?Set MUSIC_DIRECTORY to the host music folder}:/music:ro

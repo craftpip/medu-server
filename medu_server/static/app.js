@@ -1,0 +1,1091 @@
+"use strict";
+const $ = id => document.getElementById(id);
+let token = "", user = null, items = [], radio = null, polling = null, devicePolling = null;
+let noticeTimer;
+// Current Jellyfin scheme; newer servers reject the legacy X-Emby-Token header.
+const CLIENT = 'MediaBrowser Client="MEDU Server", Device="Browser", DeviceId="medu-server-dashboard", Version="0.2.0"';
+function authorization() { return token ? `${CLIENT}, Token="${token}"` : CLIENT; }
+// The token survives a page refresh but not closing the tab. Never store the password.
+const SESSION_KEY = "medu-session";
+let knownAdmin = false; // from the saved session, until /me answers
+function remember(name) {
+  try { sessionStorage.setItem(SESSION_KEY, JSON.stringify({ token, name, admin: Boolean(user?.administrator) })); } catch {}
+}
+const isAdmin = () => (user ? Boolean(user.administrator) : knownAdmin);
+function recall() {
+  try { return JSON.parse(sessionStorage.getItem(SESSION_KEY) || "null"); } catch { return null; }
+}
+function forgetSession() { try { sessionStorage.removeItem(SESSION_KEY); } catch {} }
+function notice(message, error = false) {
+  if (error) failLoading();
+  $("notice").textContent = message;
+  $("notice").classList.toggle("error", error);
+  $("notice").hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { $("notice").hidden = true; }, 6500);
+}
+let inflight = 0;
+function busyBar(delta) { inflight = Math.max(0, inflight + delta); document.body.classList.toggle("loading", inflight > 0); }
+async function api(path, options = {}) {
+  busyBar(+1);
+  try { return await request(path, options); } finally { busyBar(-1); }
+}
+async function request(path, options) {
+  const response = await fetch(path, {
+    ...options, headers: { "Content-Type": "application/json", Authorization: authorization(), ...options.headers }
+  });
+  const text = await response.text();
+  let data;
+  try { data = text ? JSON.parse(text) : {}; } catch { throw new Error("The server returned an unexpected response."); }
+  if (!response.ok) {
+    if (response.status === 401 && token) signout();
+    throw new Error(typeof data.detail === "string" ? data.detail : `Request failed (${response.status}).`);
+  }
+  return data;
+}
+function library() { return $("library").value; }
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#i-${name}`); svg.append(use); return svg;
+}
+// A cover from Jellyfin: the item's own Primary image, else its album's.
+function coverUrl(id, size = 96) { return id ? `/Items/${encodeURIComponent(id)}/Images/Primary?fillHeight=${size}&fillWidth=${size}&quality=88` : ""; }
+function cover(id, size) {
+  if (!id) { const ph = document.createElement("span"); ph.className = "cover none"; ph.append(icon("music")); return ph; }
+  const img = document.createElement("img"); img.className = "cover"; img.loading = "lazy"; img.alt = "";
+  img.src = coverUrl(id, size);
+  img.addEventListener("error", () => img.replaceWith(cover(null)));
+  return img;
+}
+function trackImage(item) { return item.ImageTags?.Primary ? item.Id : (item.AlbumId || null); }
+function loading(title) {
+  $("result-title").textContent = title;
+  $("result-source").replaceChildren(el("span", "spinner"), " Finding songs…");
+  emptyText(""); $("save-playlist").hidden = true; $("next-radio").hidden = true; $("vibe-radio").hidden = true;
+  $("results").replaceChildren(...Array.from({ length: 8 }, () => {
+    const li = el("li", "song skeleton"); li.append(el("span", "cover"), el("div", "song-info sk-lines")); return li;
+  }));
+  $("results").setAttribute("aria-busy", "true");
+}
+function failLoading() {
+  if (!$("results").querySelector(".skeleton")) return;
+  $("results").replaceChildren(); $("results").removeAttribute("aria-busy");
+  $("result-source").textContent = "";
+  emptyText("That didn't work. Try again in a moment.");
+}
+function emptyText(text) { $("empty").querySelector("p").textContent = text; $("empty").hidden = !text; }
+
+// ------------------------------------------------------------ Views (sidebar)
+const VIEWS = ["status", "discover", "devices", "data"];
+// Pages only administrators see; everyone else is sent to Discover.
+const ADMIN_VIEWS = ["status", "devices"];
+// Each page has a real URL (/backend/status, /backend/discover…). Old #hash links still work.
+const LEGACY = { server: "status", discover: "discover", devices: "devices", data: "data" };
+function requested() {
+  const hash = location.hash.slice(1);
+  if (LEGACY[hash]) { history.replaceState(null, "", `/backend/${LEGACY[hash]}`); }
+  const page = location.pathname.replace(/^\/backend\/?/, "").replace(/\/$/, "");
+  return VIEWS.includes(page) ? page : "";
+}
+function showView() {
+  let view = requested();
+  // Until /me answers, trust the saved role, or the address itself, so a reload never flashes
+  // another page first. A non-admin still ends up on Discover once /me answers.
+  const admin = user ? Boolean(user.administrator) : (knownAdmin || ADMIN_VIEWS.includes(view));
+  if (!view) view = admin ? "status" : "discover";
+  if (ADMIN_VIEWS.includes(view) && !admin) view = "discover";
+  for (const link of document.querySelectorAll(".nav a[data-view]")) link.hidden = ADMIN_VIEWS.includes(link.dataset.view) && !admin;
+  for (const section of document.querySelectorAll(".view")) section.hidden = section.dataset.view !== view;
+  for (const link of document.querySelectorAll(".nav a")) {
+    if (link.dataset.view === view) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
+  }
+  if (location.pathname !== `/backend/${view}`) history.replaceState(null, "", `/backend/${view}`);
+}
+document.addEventListener("click", event => {
+  const link = event.target.closest('a[href^="/backend/"]');
+  if (!link || event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+  const page = link.getAttribute("href").replace(/^\/backend\/?/, "");
+  if (page && !VIEWS.includes(page)) return; // e.g. /backend/docs: a real page
+  event.preventDefault();
+  if (location.pathname !== link.getAttribute("href")) history.pushState(null, "", link.getAttribute("href"));
+  showView(); scrollTo(0, 0);
+});
+addEventListener("popstate", showView);
+function greeting(name) {
+  const h = new Date().getHours();
+  return `${h < 5 ? "Good night" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening"}${name ? ", " + name : ""}`;
+}
+function scope() { return library() ? { library_id: library() } : {}; }
+async function action(button, work) {
+  button.disabled = true; button.classList.add("busy"); button.setAttribute("aria-busy", "true");
+  try { await work(); } catch (error) { notice(error.message, true); }
+  finally { button.disabled = false; button.classList.remove("busy"); button.removeAttribute("aria-busy"); }
+}
+function signout() {
+  closePlayer();
+  token = ""; user = null; radio = null; items = []; forgetSession();
+  clearTimeout(polling); polling = null; clearTimeout(devicePolling); devicePolling = null;
+  $("workspace").hidden = true; $("login-panel").hidden = false;
+  $("identity").textContent = "";
+  $("results").replaceChildren(); $("password").value = "";
+}
+$("login-form").addEventListener("submit", event => {
+  event.preventDefault();
+  action($("signin"), async () => {
+    const login = await api("/Users/AuthenticateByName", { method: "POST", body: JSON.stringify({ Username: $("username").value, Pw: $("password").value }) });
+    token = login.AccessToken;
+    if (!token) throw new Error("Jellyfin did not issue a login token.");
+    $("password").value = "";
+    // A fresh sign-in always opens Server status (non-admins fall back to Discover in showView).
+    // Without this, the page picked before /me answers (Discover) stuck in the address bar.
+    history.replaceState(null, "", "/backend/status");
+    await enter($("username").value);
+  });
+});
+function showWorkspace(name) {
+  $("identity").textContent = name || "You";
+  $("avatar").textContent = (name || "?").trim().charAt(0).toUpperCase();
+  $("greeting").textContent = greeting(name);
+  $("workspace").hidden = false; $("login-panel").hidden = true;
+  showView();
+}
+async function enter(name) {
+  // Show the workspace before the session check so a refresh doesn't blank the page.
+  showWorkspace(name);
+  try { user = await api("/backend/v1/me"); } catch (error) { signout(); throw error; }
+  remember(name);
+  $("role").textContent = user.administrator ? "Administrator" : "Listener";
+  showView();
+  try {
+    const views = await api(`/Users/${encodeURIComponent(user.user_id)}/Views`);
+    $("library").replaceChildren(new Option("All my music", ""));
+    for (const view of views.Items || []) {
+      if (view.CollectionType === "music") $("library").append(new Option(view.Name, view.Id));
+    }
+  } catch { notice("Signed in. Library selection is unavailable; using your music access."); }
+  pollDevices();
+  loadOptions().then(loadTaste);
+  if (user.administrator) {
+    await poll();
+  }
+}
+// The login panel starts hidden so a restored session doesn't flash it on refresh.
+const saved = recall();
+if (saved?.token) {
+  token = saved.token; knownAdmin = Boolean(saved.admin);
+  enter(saved.name || "").catch(() => notice("Your session expired. Please sign in again.", true));
+} else {
+  $("login-panel").hidden = false;
+}
+$("logout").addEventListener("click", async () => {
+  try { await api("/Sessions/Logout", { method: "POST" }); } finally { signout(); }
+});
+const ACTIVE_TASK = new Set(["NEW", "PENDING", "QUEUED", "STARTED", "PROGRESS", "RUNNING"]);
+// percent: number for a determinate bar, null for an indeterminate one, undefined to hide.
+function meter(id, percent) {
+  const node = $(id);
+  node.hidden = percent === undefined;
+  node.classList.toggle("indeterminate", percent === null);
+  node.firstElementChild.style.width = percent == null ? "" : `${Math.max(0, Math.min(100, percent))}%`;
+}
+function duration(seconds) {
+  if (!Number.isFinite(seconds)) return "";
+  const d = Math.floor(seconds / 86400), h = Math.floor(seconds % 86400 / 3600);
+  const m = Math.floor(seconds % 3600 / 60);
+  if (d) return `${d}d ${h}h`;
+  return h ? `${h}h ${m}m` : `${m}m ${Math.floor(seconds % 60)}s`;
+}
+// ETAs are computed by the backend (eta_seconds); null means "still estimating".
+function eta(seconds) {
+  return Number.isFinite(seconds) ? `~${duration(seconds)} left` : "estimating…";
+}
+function since(iso) {
+  const t = Date.parse(iso); if (!Number.isFinite(t)) return "";
+  return ago(t / 1000);
+}
+function span(startIso, endIso) {
+  const a = Date.parse(startIso), b = endIso ? Date.parse(endIso) : Date.now();
+  return Number.isFinite(a) && Number.isFinite(b) ? duration((b - a) / 1000) : "";
+}
+function facts(id, rows) {
+  $(id).replaceChildren(...rows.filter(([, v]) => v !== "" && v != null).flatMap(([k, v]) => [el("dt", "", k), el("dd", "", String(v))]));
+}
+function stateBadge(id, text, tone) { const n = $(id); n.textContent = text; n.className = `pill-state ${tone || ""}`; }
+const n = v => Number.isFinite(v) ? v.toLocaleString() : "—";
+const pct = (a, b) => b ? Math.round(a / b * 1000) / 10 : 0;
+const MODELS = {
+  clap: ["CLAP", "Text-to-music: powers vibe search and steering"],
+  musicnn: ["MusiCNN", "Genre and mood tags: powers taste and similar songs"],
+  lyrics: ["Lyrics", "Words in the songs"],
+  "neural-fingerprint": ["Neural fingerprint", "Finds duplicate recordings"],
+};
+let capabilities = null, health = null, ready = null, lastDevices = [], updatedAt = 0;
+async function loadServerFacts() {
+  [capabilities, health, ready] = await Promise.all([
+    api("/backend/v1/capabilities").catch(() => null),
+    api("/backend/v1/health").catch(() => null),
+    api("/backend/v1/ready").catch(() => null),
+  ]);
+}
+async function refresh() {
+  if (!capabilities) await loadServerFacts();
+  else [health, ready] = await Promise.all([api("/backend/v1/health").catch(() => null), api("/backend/v1/ready").catch(() => null)]);
+  const status = await api("/backend/v1/admin/status");
+  updatedAt = Date.now();
+  const tracks = status.catalogue.tracks;
+  const sync = status.catalogue.last_run;
+  const syncing = sync?.state === "running";
+
+  // Catalogue
+  $("catalogue-count").textContent = n(tracks);
+  // Jellyfin's own count from the server's check every 5 minutes: new downloads show here
+  // before the sync that adds them has run.
+  const upstream = status.catalogue.upstream?.tracks, waiting = !syncing && Number.isFinite(upstream) ? upstream - tracks : 0;
+  const waitingText = waiting > 0 ? `Jellyfin has ${n(waiting)} new songs · syncing within 5 minutes`
+    : waiting < 0 ? `${n(-waiting)} songs were removed in Jellyfin · syncing within 5 minutes` : "";
+  $("catalogue-state").textContent = waitingText || (sync ? (syncing ? `Syncing · ${n(sync.count)} songs read${tracks ? " · " + eta(sync.eta_seconds) : ""}` : `Last sync ${sync.state} ${since(sync.finished)}`) : "No sync yet");
+  const syncTotal = sync?.total || tracks;
+  meter("catalogue-meter", syncing ? (syncTotal ? (sync.count / syncTotal) * 100 : null) : undefined);
+  facts("catalogue-facts", sync ? [["Started", new Date(sync.started).toLocaleString()], ["Took", span(sync.started, sync.finished)], ["Songs read", n(sync.count)], ["Error", sync.error || ""]] : []);
+
+  // Local acoustic
+  const run = status.acoustic.last_run;
+  const analysing = run?.state === "running";
+  const done = run ? run.processed + run.skipped + run.failed : 0;
+  $("acoustic-count").textContent = n(status.acoustic.analyzed);
+  $("acoustic-state").textContent = run
+    ? (analysing ? `Analysing · ${n(done)} / ${n(tracks)} checked · ${eta(run.eta_seconds)}` : `Last run ${run.state} ${since(run.finished)}`)
+    : status.acoustic.available ? "Ready · acoustic baseline, not neural" : "Configure mounts and FFmpeg";
+  const total = run?.total || tracks;
+  meter("acoustic-meter", analysing ? (total ? (done / total) * 100 : null) : undefined);
+  facts("acoustic-facts", [
+    ["Available", status.acoustic.available ? "Yes" : "No (mounts or FFmpeg missing)"],
+    ["Method", status.acoustic.version || ""],
+    ["Folder mappings", status.path_mapping_count ?? ""],
+    ...(run ? [["New", n(run.processed)], ["Unchanged", n(run.skipped)], ["Failed", n(run.failed)], ["Took", span(run.started, run.finished)], ["Error", run.error || ""]] : []),
+  ]);
+
+  // AudioMuse
+  const muse = status.audiomuse, task = muse.task, models = muse.models?.models || {};
+  const clap = models.clap?.local;
+  stateBadge("provider-state", muse.reachable ? "Connected" : muse.configured ? "Unreachable" : "Not configured", muse.reachable ? "ok" : muse.configured ? "bad" : "");
+  // Coverage = library tracks AudioMuse knows. Its unique-song total is lower whenever the same
+  // song sits in several playlist folders (analysed once), so it must not be read as progress.
+  // Exact coverage: MĒDU asks AudioMuse about every track (its own totals don't match the
+  // library). Until every track has been checked once, say so instead of showing a number.
+  const cov = muse.coverage || null, songsIn = task?.songs_analyzed;
+  const covered = cov?.complete ? cov.known : null;
+  const notYet = cov?.complete ? cov.missing_count : 0;
+  $("provider-detail").textContent = muse.reachable
+    ? [covered != null ? `AudioMuse has analysed ${n(covered)} of your ${n(tracks)} tracks.`
+        : cov ? `Checking which tracks AudioMuse has analysed: ${n(cov.checked)} of ${n(cov.tracks)} checked so far.` : "Connected.",
+       notYet ? `${n(notYet)} haven't been analysed yet, so vibe search, taste and smart mixes don't know them.` : "",
+       clap && clap.count === 0 && clap.total > 0 ? `The vibe search index isn't built yet (${n(clap.total)} songs waiting).` : ""].filter(Boolean).join(" ")
+    : muse.error || "Add AUDIOMUSE_URL to enable neural features.";
+  const museBusy = Boolean(task && ACTIVE_TASK.has(task.status.toUpperCase()));
+  const musePercent = covered != null && tracks
+    ? Math.min(100, covered / tracks * 100)
+    : Number.isFinite(task?.progress) ? task.progress : null;
+  $("ai-task").hidden = !task;
+  if (task) {
+    $("ai-task-title").textContent = museBusy ? "Analysis running" : "Last analysis run";
+    stateBadge("ai-task-status", task.status.charAt(0) + task.status.slice(1).toLowerCase(), museBusy ? "busy" : task.status.toUpperCase() === "SUCCESS" ? "ok" : "bad");
+    meter("provider-meter", museBusy ? musePercent : undefined);
+    // AudioMuse reports progress in albums ("Albums 95/95"); say it in songs instead.
+    const albumsOnly = /^Albums \d+\/\d+$/.test(task.message || "");
+    const runSongs = Number.isFinite(task.tracks_analyzed) ? task.tracks_analyzed : null;
+    const message = !albumsOnly ? task.message
+      : museBusy ? (runSongs != null ? `${n(runSongs)} new songs analysed so far` : "Analysing")
+      : runSongs != null ? (runSongs ? `Analysed ${n(runSongs)} new songs` : notYet ? `Finished without analysing anything, but ${n(notYet)} songs are still missing (MĒDU retries once by itself)` : "Nothing new to analyse — every song was already done") : "";
+    $("provider-task").textContent = [message,
+      !museBusy && notYet && runSongs !== 0 ? `${n(notYet)} songs in your library still aren't analysed.` : "",
+      ...(task.failed_reasons || [])].filter(Boolean).join(" · ");
+    facts("ai-task-facts", [
+      ["Type", (task.task_type || "").replaceAll("_", " ")],
+      ["Tracks analysed", covered != null ? `${n(covered)} of ${n(tracks)}` : cov ? "checking…" : ""],
+      ["Unique songs", Number.isFinite(task.songs_analyzed) ? n(task.songs_analyzed) : ""],
+      ["Tracks this run", Number.isFinite(task.tracks_analyzed) ? n(task.tracks_analyzed) : ""],
+      ["Running time", Number.isFinite(task.running_seconds) ? duration(task.running_seconds) : ""],
+      ["Time left", museBusy ? eta(task.eta_seconds) : ""],
+    ]);
+  }
+  $("ai-models").replaceChildren(...Object.entries(models).map(([key, m]) => {
+    const [name, what] = MODELS[key] || [key, ""];
+    const local = m.local || {}, p = Number.isFinite(local.percentage) ? local.percentage : null;
+    const row = el("div", "model" + (m.enabled ? "" : " off"));
+    const head = el("div", "model-head");
+    head.append(el("b", "", name), el("span", `pill-state ${m.enabled ? (p >= 99.9 ? "ok" : "busy") : ""}`, m.enabled ? (p == null ? "On" : `${p}%`) : "Off"));
+    const bar = el("div", "meter on"); const fill = el("span"); fill.style.width = `${p ?? 0}%`; bar.append(fill);
+    row.append(head, el("p", "dim small", what),
+      el("p", "faint small model-count", m.enabled && Number.isFinite(local.count) ? `${n(local.count)} of ${n(local.total)} unique songs` : m.enabled ? "" : "Turned off in AudioMuse"), bar);
+    return row;
+  }));
+  $("ai-server").textContent = muse.models?.server_id ? `AudioMuse server ${muse.models.server_id}` : "";
+
+  // Headline numbers
+  const coverage = status.audiomuse.coverage;
+  const analysed = coverage?.complete ? coverage.known : null;
+  $("st-tracks").textContent = n(tracks);
+  $("st-tracks-sub").textContent = waiting > 0 ? `+${n(waiting)} new in Jellyfin, syncing soon` : sync?.finished ? `synced ${since(sync.finished)}` : "";
+  const exactPct = v => { const p = tracks ? (v / tracks) * 100 : 0; return p >= 99.95 && v < tracks ? "99.9" : p.toFixed(p < 100 && p >= 99 ? 1 : 0); };
+  $("st-ai").textContent = Number.isFinite(analysed) ? `${exactPct(analysed)}%` : coverage ? "Checking…" : "—";
+  $("st-ai-sub").textContent = Number.isFinite(analysed)
+    ? `${n(analysed)} of ${n(tracks)} tracks` + (tracks - analysed > 0 ? ` · ${n(tracks - analysed)} not analysed` : " · nothing waiting")
+    : coverage ? `${n(coverage.checked)} of ${n(coverage.tracks)} tracks checked` : muse.reachable ? "" : "AudioMuse not connected";
+  $("st-ai-bar").style.width = `${Number.isFinite(analysed) && tracks ? (analysed / tracks) * 100 : 0}%`;
+  renderMuseMissing(coverage);
+  $("st-clap").textContent = clap ? n(clap.count) : "—";
+  // CLAP counts unique songs (a song kept in several playlist folders counts once).
+  $("st-clap-sub").textContent = !clap ? "needs AudioMuse CLAP"
+    : Number.isFinite(analysed) ? `unique songs · ${n(analysed)} of ${n(tracks)} tracks searchable` : "unique songs searchable by description";
+  renderDeviceStat();
+
+  // Health
+  const checks = [
+    ["MĒDU Server", health?.status === "ok", health?.version ? `v${health.version}` : "not answering"],
+    ["Jellyfin", ready?.status === "ready", ready?.status === "ready" ? "reachable" : "not reachable"],
+    ["AudioMuse AI", muse.reachable, muse.reachable ? "connected" : muse.configured ? "unreachable" : "not configured"],
+    ["Catalogue", sync?.state === "completed" || syncing, syncing ? "syncing" : sync ? sync.state : "never synced"],
+    ["Indexing account", status.indexing_configured, status.indexing_configured ? "set" : "missing"],
+  ];
+  $("checks").replaceChildren(...checks.map(([name, good, text]) => {
+    const c = el("div", "check " + (good ? "ok" : "bad")); c.append(el("i"), el("b", "", name), el("span", "", text)); return c;
+  }));
+  const bad = checks.filter(c => !c[1]).map(c => c[0]);
+  const busy = syncing || analysing || museBusy;
+  $("health").className = "health " + (bad.length ? "bad" : busy ? "busy" : notYet ? "warn" : "ok");
+  $("health-title").textContent = bad.length ? `Needs attention: ${bad.join(", ")}` : busy ? "Working"
+    : notYet ? `Running · ${n(notYet)} songs not analysed by AudioMuse yet` : "Everything is running";
+  $("health-detail").textContent = busy
+    ? [syncing && "syncing the catalogue", analysing && "analysing local files", museBusy && "AudioMuse is analysing"].filter(Boolean).join(" · ")
+    : bad.length ? "" : `${n(tracks)} songs · vibe search ready for ${clap ? n(clap.count) : 0}`;
+
+  // Features
+  const cap = capabilities || {};
+  const FEATURES = [["jellyfin_gateway", "Jellyfin gateway"], ["per_user_login", "Sign in per user"], ["vibe_search", "Vibe search"], ["vibe_steering", "Vibe steering"],
+    ["taste_profile", "Taste pills"], ["personal_recommendations", "Personal suggestions"], ["smart_mix", "Smart Instant Mix"], ["radio", "Radio"], ["radio_sync", "Radio sync"],
+    ["devices", "MĒDU Party"], ["exclusive_playback", "One device at a time"], ["live_audio", "MĒDU Echo"], ["local_acoustic", "Local acoustic"], ["catalogue_sync", "Catalogue sync"]];
+  $("features").replaceChildren(...FEATURES.map(([key, label]) => {
+    const v = cap[key], on = Boolean(v);
+    const f = el("div", "feat" + (on ? " on" : ""));
+    f.append(el("i"), el("span", "", label));
+    if (key === "live_audio" && v && typeof v === "object") f.title = `UDP ${v.udp ? "on" : "off"} · relay ${v.relay ? "on" : "off"} · ${(v.codecs || []).join(", ")}`;
+    return f;
+  }));
+
+  lastStatus = status; renderSchedule(status.schedule || {}); renderHistory();
+  $("diagnostics").textContent = JSON.stringify({ status, capabilities, health, ready }, null, 2);
+  $("sync").disabled = !status.indexing_configured || syncing;
+  $("analyze-local").disabled = !status.acoustic.available || analysing;
+  $("analyze-ai").disabled = !muse.reachable || museBusy;
+  $("server-badge").hidden = !busy;
+  tickUpdated();
+  return busy;
+}
+let lastStatus = null, histTab = "audiomuse";
+function inHours(seconds) {
+  if (!Number.isFinite(seconds)) return "";
+  return seconds < 90 ? "in a moment" : `in ${duration(seconds).replace(/ \d+s$/, "")}`;
+}
+function renderSchedule(sch) {
+  $("sch-sync").textContent = sch.sync_interval_hours ? `Every ${sch.sync_interval_hours} hours, and within 5 minutes whenever songs are added or removed in Jellyfin` : "Within 5 minutes whenever songs are added or removed in Jellyfin (no timed full sync: set SYNC_INTERVAL_HOURS)";
+  stateBadge("sch-sync-next", sch.sync_interval_hours ? `Next ${inHours(sch.next_sync_seconds)}` : "Manual", sch.sync_interval_hours ? "ok" : "");
+  stateBadge("sch-acoustic", sch.acoustic_after_sync ? "On" : "Off", sch.acoustic_after_sync ? "ok" : "");
+  $("sch-ai").checked = Boolean(sch.audiomuse_after_sync);
+  const last = sch.audiomuse_auto_last;
+  $("sch-ai-last").textContent = last ? last.reason === "retry" ? `Last started automatically ${since(last.at)}, to retry ${n(last.added)} songs AudioMuse had skipped` : `Last started automatically ${since(last.at)}, for ${n(last.added)} new songs` : "";
+}
+$("sch-ai").addEventListener("change", async event => {
+  const box = event.currentTarget, on = box.checked;
+  box.disabled = true;
+  try {
+    renderSchedule(await api("/backend/v1/admin/settings", { method: "PUT", body: JSON.stringify({ audiomuse_after_sync: on }) }));
+    notice(on ? "AudioMuse will analyse new songs whenever a sync finds the library changed." : "Automatic AudioMuse analysis is off.");
+  } catch (error) { box.checked = !on; notice(error.message, true); }
+  finally { box.disabled = false; }
+});
+for (const tab of document.querySelectorAll("#hist-tabs .tab")) tab.addEventListener("click", () => {
+  histTab = tab.dataset.hist;
+  for (const t of document.querySelectorAll("#hist-tabs .tab")) t.setAttribute("aria-selected", t === tab);
+  renderHistory();
+});
+function when(iso) {
+  const t = Date.parse(iso); if (!Number.isFinite(t)) return "";
+  return new Date(t).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+function renderHistory() {
+  if (!lastStatus) return;
+  const table = $("hist-table"), cell = (tag, text, cls) => el(tag, cls || "", text ?? "");
+  let head = [], rows = [], note = "";
+  const tone = state => /complet|success/i.test(state) ? "ok" : /run|start|progress|pend|queue/i.test(state) ? "busy" : "bad";
+  const badge = state => { const b = el("span", `pill-state ${tone(state || "")}`, (state || "").toLowerCase()); return b; };
+  if (histTab === "catalogue") {
+    head = ["Started", "Took", "Result", "New songs found", "Removed", "Songs in library"];
+    rows = (lastStatus.catalogue.recent || []).map(r => [when(r.started), r.finished ? span(r.started, r.finished) : "running", badge(r.state), r.added == null ? "—" : n(r.added), r.removed == null ? "—" : n(r.removed), n(r.count)]);
+    note = "Each sync reads every song from Jellyfin. New songs found are the ones it hadn't seen before; older runs that didn't count them show —.";
+  } else if (histTab === "acoustic") {
+    head = ["Started", "Took", "Result", "Songs checked", "Needed analysis", "Analysed", "Failed", "Held for retry"];
+    rows = (lastStatus.acoustic.recent || []).map(r => [when(r.started), r.finished ? span(r.started, r.finished) : "running", badge(r.state),
+      n((r.processed || 0) + (r.skipped || 0) + (r.failed || 0) + (r.held || 0)), n((r.processed || 0) + (r.failed || 0)), n(r.processed), n(r.failed), n(r.held || 0)]);
+    note = "Songs checked = every file looked at. Needed analysis = new or changed files; the rest were already analysed and skipped. Held = files that failed before, waiting for Retry in Failed files.";
+  } else {
+    head = ["Started", "Finished", "Ran for", "Result", "Waiting at start", "Analysed", "Still waiting"];
+    const known = v => Number.isFinite(v);
+    rows = (lastStatus.audiomuse.history || []).map(r => {
+      const waiting = known(r.songs_first) && known(r.library_first) ? Math.max(0, r.library_first - r.songs_first) : null;
+      const done = known(r.songs_first) && known(r.songs_last) ? Math.max(0, r.songs_last - r.songs_first) : null;
+      const left = known(r.songs_last) && known(r.library_last) ? Math.max(0, r.library_last - r.songs_last) : null;
+      return [r.started ? when(r.started) : "before " + when(r.first_seen), r.finished ? when(r.finished) : /SUCCESS|FAIL|REVOK/i.test(r.status) ? "before " + when(r.first_seen) : "—",
+        Number.isFinite(r.running_seconds) ? duration(r.running_seconds) : "", badge(r.status), waiting == null ? "—" : n(waiting), done == null ? "—" : n(done), left == null ? "—" : n(left)];
+    });
+    note = "Songs, not albums: waiting = songs in the library AudioMuse hadn't analysed yet. MĒDU Server counts these itself while a run is going, so runs it first saw already finished show —.";
+  }
+  table.replaceChildren(el("thead"), el("tbody"));
+  const tr = el("tr"); head.forEach(h => tr.append(cell("th", h))); table.tHead.append(tr);
+  for (const r of rows) {
+    const row = el("tr");
+    r.forEach(v => { const td = el("td"); if (v instanceof Node) td.append(v); else td.textContent = v; row.append(td); });
+    table.tBodies[0].append(row);
+  }
+  if (!rows.length) { const row = el("tr"); const td = el("td", "faint", "Nothing yet."); td.colSpan = head.length; row.append(td); table.tBodies[0].append(row); }
+  $("hist-note").textContent = note;
+}
+// ------------------------------------------------------------ Analysis progress (line chart)
+// One chart, one axis (songs per hour), a line per job. Failures use the reserved red.
+// Order = the pipeline: a sync adds songs, local analysis runs after it, AudioMuse last.
+const SERIES = [
+  { key: "added", name: "Added to Jellyfin", short: "Added", color: "--s-added" },
+  { key: "local", name: "Analysed locally", short: "Local", color: "--s-local" },
+  { key: "audiomuse", name: "Analysed by AudioMuse", short: "AudioMuse", color: "--s-muse" },
+  { key: "pending", name: "Pending (not fully analysed)", short: "Pending", color: "--s-pending", level: true },
+  { key: "failed", name: "Failed", short: "Failed", color: "--danger" },
+];
+const hiddenSeries = new Set();
+let activityAt = 0, activityData = null, activityDays = 1; // default view: last 24 hours
+for (const tab of document.querySelectorAll("#activity-range .tab")) tab.addEventListener("click", () => {
+  activityDays = Number(tab.dataset.days);
+  for (const t of document.querySelectorAll("#activity-range .tab")) t.setAttribute("aria-selected", String(t === tab));
+  $("activity-sub").textContent = `Songs added, analysed and failed every 15 minutes over the last ${activityDays === 1 ? "24 hours" : activityDays + " days"}`;
+  $("activity-chart").classList.add("stale"); // keep the old chart dimmed while the new range loads
+  loadActivity(true);
+});
+const SVGNS = "http://www.w3.org/2000/svg";
+// "style" goes through CSSOM: the page's CSP blocks inline style attributes.
+function svg(tag, attrs = {}) { const node = document.createElementNS(SVGNS, tag); for (const [k, v] of Object.entries(attrs)) { if (k === "style") node.style.cssText = v; else node.setAttribute(k, v); } return node; }
+const hourLabel = iso => new Date(iso).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const dayKey = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+async function loadActivity(force = false) {
+  if (!force && Date.now() - activityAt < 60000) return;
+  activityAt = Date.now();
+  try {
+    activityData = await api(`/backend/v1/admin/activity?days=${activityDays}`);
+    $("activity-chart").classList.remove("stale");
+    renderActivity();
+  } catch (error) {
+    $("activity-chart").removeAttribute("aria-busy"); $("activity-chart").classList.remove("stale");
+    $("activity-note").textContent = `Couldn't load analysis progress: ${error.message}`;
+  }
+}
+function niceMax(v) {
+  if (v <= 5) return 5;
+  const p = 10 ** Math.floor(Math.log10(v)), m = v / p;
+  return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
+}
+function nowChip(step, label, running, lines, tone = "") {
+  const chip = el("div", `now-chip ${running ? "on" : ""} ${tone}`);
+  const dot = el("span", "now-dot"); dot.setAttribute("aria-hidden", "true");
+  const head = el("b", ""); if (step) head.append(el("span", "now-step", String(step))); head.append(label);
+  chip.append(dot, head);
+  for (const line of lines.filter(Boolean)) chip.append(el("span", "dim", line));
+  return chip;
+}
+const latest = (list, key) => { for (let i = list.length - 1; i >= 0; i--) if (list[i][key] != null) return list[i][key]; return null; };
+function renderActivity() {
+  const data = activityData; if (!data) return;
+  const hours = data.points || [], now = data.now || {};
+  const sum = (key, list) => list.reduce((a, h) => a + (h[key] || 0), 0);
+  const last24 = hours.slice(-96); // 96 × 15 min
+  const failed24 = sum("failed", last24);
+  // Right now: is each job running, and how fast.
+  const speed = v => (v == null ? "" : `${n(v)} songs/h`);
+  const pending = now.pending || {};
+  const state = (job, rate) => job?.running ? `Running · ${speed(rate) || "measuring speed…"}` : "Idle";
+  const waiting = v => (v == null ? null : v ? `${n(v)} waiting` : "Nothing waiting");
+  $("activity-now").replaceChildren(
+    nowChip(1, "Catalogue sync", now.sync?.running, [now.sync?.running ? "Running" : "Idle", `${n(sum("added", last24))} added in 24 h`]),
+    nowChip(2, "Local analysis", now.local?.running, [state(now.local, now.local?.per_hour),
+      waiting(pending.local) + (lastFailures.length ? ` · ${n(lastFailures.length)} failed, held` : "")]),
+    nowChip(3, "AudioMuse", now.audiomuse?.running, [state(now.audiomuse, now.audiomuse?.per_hour), waiting(pending.audiomuse)]),
+    nowChip(null, pending.total == null ? "Pending" : pending.total ? `${n(pending.total)} pending` : "Nothing pending", false,
+      [pending.total ? "not fully analysed yet"
+        : pending.failed ? `${n(pending.failed)} failed file${pending.failed === 1 ? "" : "s"} held — see Failed files`
+        : now.tracks != null ? `all ${n(now.tracks)} tracks analysed` : ""], pending.total ? "warn" : "good"),
+    nowChip(null, failed24 ? `${n(failed24)} failed` : "No failures", false, ["last 24 h"], failed24 ? "bad" : "good"),
+  );
+  // Legend = toggles.
+  $("activity-legend").replaceChildren(...SERIES.map(s => {
+    const b = el("button", "legend-item"); b.type = "button"; b.setAttribute("aria-pressed", String(!hiddenSeries.has(s.key)));
+    const key = el("span", "legend-key"); key.style.background = `var(${s.color})`;
+    const figure = s.level ? (latest(hours, s.key) == null ? "—" : `${n(latest(hours, s.key))} now`) : n(sum(s.key, hours));
+    b.append(key, document.createTextNode(`${s.name} · ${figure}`));
+    b.addEventListener("click", () => { hiddenSeries.has(s.key) ? hiddenSeries.delete(s.key) : hiddenSeries.add(s.key); renderActivity(); });
+    return b;
+  }));
+  drawLines(hours);
+  // Day-by-day table (the values without hovering).
+  const days = new Map();
+  for (const h of hours) {
+    const k = dayKey(new Date(h.at));
+    const d = days.get(k) || { added: 0, audiomuse: null, local: 0, failed: 0, peakLocal: 0, peakMuse: 0, pending: null };
+    if (h.pending != null) d.pending = h.pending; // last value of the day
+    d.added += h.added; d.local += h.local; d.failed += h.failed;
+    if (h.audiomuse != null) { d.audiomuse = (d.audiomuse || 0) + h.audiomuse; d.peakMuse = Math.max(d.peakMuse, h.audiomuse); }
+    d.peakLocal = Math.max(d.peakLocal, h.local); days.set(k, d);
+  }
+  const table = $("activity-table"); table.replaceChildren(el("thead"), el("tbody"));
+  const head = el("tr"); ["Day", "Added", "Locally analysed", "Local top speed", "AudioMuse analysed", "AudioMuse top speed", "Pending at day end", "Failed"].forEach(h => head.append(el("th", "", h))); table.tHead.append(head);
+  for (const [k, d] of [...days].reverse()) {
+    const row = el("tr");
+    [new Date(`${k}T12:00:00`).toLocaleDateString([], { weekday: "long", day: "numeric", month: "short" }), n(d.added), n(d.local), `${n(d.peakLocal * 4)}/h`,
+      d.audiomuse == null ? "—" : n(d.audiomuse), d.audiomuse == null ? "—" : `${n(d.peakMuse * 4)}/h`, d.pending == null ? "—" : n(d.pending), n(d.failed)].forEach(v => row.append(el("td", "", v)));
+    table.tBodies[0].append(row);
+  }
+  const notes = ["Each point is 15 minutes; speeds are that 15 minutes × 4 = songs per hour."];
+  notes.push("Pending is a level, not a rate: library tracks still waiting for local analysis or AudioMuse at that moment. A song kept in several playlist folders is several tracks but one AudioMuse analysis, so it isn't counted as waiting.");
+  notes.push("While AudioMuse runs, the songs it has analysed so far count as done: AudioMuse only confirms them song by song once its run ends.");
+  if (data.pending_since) notes.push(`It is measured every 5 minutes since ${hourLabel(data.pending_since)}.`);
+  else notes.push("Its line starts within a few minutes.");
+  if (data.audiomuse_since) notes.push(`AudioMuse doesn't date its work, so MĒDU Server measures it itself since ${hourLabel(data.audiomuse_since)}; earlier hours have no AudioMuse line.`);
+  if (data.local_estimated_until) notes.push(`Local analysis before ${hourLabel(data.local_estimated_until)} is each run's total spread evenly over its run time.`);
+  else notes.push("Local analysis so far is each run's total spread evenly over its run time; exact hourly counts start with the next run.");
+  $("activity-note").textContent = notes.join(" ");
+  $("activity-updated").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+}
+function drawLines(hours) {
+  const box = $("activity-chart"); box.removeAttribute("aria-busy");
+  const W = Math.max(320, box.clientWidth || 900), H = 320, L = 62, R = 120, T = 22, B = 56;
+  const pw = W - L - R, ph = H - T - B;
+  const shown = SERIES.filter(s => !hiddenSeries.has(s.key));
+  const max = niceMax(Math.max(1, ...hours.flatMap(h => shown.map(s => h[s.key] ?? 0))));
+  const x = i => L + (hours.length < 2 ? 0 : (i / (hours.length - 1)) * pw), y = v => T + ph - (v / max) * ph;
+  const chart = svg("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: "lines", role: "img",
+    "aria-label": "Songs per 15 minutes over the last 7 days: " + SERIES.map(s => s.name).join(", ") });
+  for (let i = 0; i <= 4; i++) {
+    const v = (max / 4) * i, yy = Math.round(y(v)) + .5;
+    chart.append(svg("line", { x1: L, x2: L + pw, y1: yy, y2: yy, class: i ? "grid" : "axis" }));
+    const t = svg("text", { x: L - 6, y: yy + 4, class: "tick", "text-anchor": "end" }); t.textContent = n(v); chart.append(t);
+  }
+  // Axes: a y axis line with its title, an x axis line with 6-hour tick marks and its title.
+  chart.append(svg("line", { x1: L + .5, x2: L + .5, y1: T, y2: T + ph, class: "axis" }));
+  const yTitle = svg("text", { x: 14, y: T + ph / 2, class: "axis-title", "text-anchor": "middle", transform: `rotate(-90 14 ${T + ph / 2})` });
+  yTitle.textContent = "Songs"; chart.append(yTitle);
+  const xTitle = svg("text", { x: L + pw / 2, y: H - 4, class: "axis-title", "text-anchor": "middle" });
+  xTitle.textContent = `Time (last ${activityDays === 1 ? "24 hours" : activityDays + " days"}, 15-minute steps)`; chart.append(xTitle);
+  hours.forEach((h, i) => {
+    const d = new Date(h.at);
+    const every = activityDays === 1 ? 2 : activityDays === 3 ? 3 : 6;
+    if (d.getMinutes() === 0 && d.getHours() % every === 0) {
+      const xx = Math.round(x(i)) + .5, major = d.getHours() === 0;
+      chart.append(svg("line", { x1: xx, x2: xx, y1: T + ph, y2: T + ph + (major ? 8 : 4), class: "axis" }));
+      if (!major && pw / (activityDays * 24 / every) > 30) { const t = svg("text", { x: xx, y: T + ph + 16, class: "tick small-tick", "text-anchor": "middle" }); t.textContent = String(d.getHours()).padStart(2, "0"); chart.append(t); }
+    }
+  });
+  // Day dividers at local midnight, day names between them.
+  hours.forEach((h, i) => {
+    const d = new Date(h.at);
+    if (d.getHours() === 0 && d.getMinutes() === 0 && i > 0) chart.append(svg("line", { x1: Math.round(x(i)) + .5, x2: Math.round(x(i)) + .5, y1: T, y2: T + ph, class: "day" }));
+    if ((d.getHours() === 12 && d.getMinutes() === 0) || (i === hours.length - 1 && d.getHours() < 12)) {
+      const t = svg("text", { x: x(i), y: T + ph + 32, class: "tick day-tick", "text-anchor": "middle" });
+      t.textContent = i >= hours.length - 24 && dayKey(d) === dayKey(new Date()) ? "Today" : d.toLocaleDateString([], { weekday: "short", day: "numeric" });
+      chart.append(t);
+    }
+  });
+  // Lines (gaps where a value is unknown), end labels kept apart.
+  const ends = [];
+  for (const s of shown) {
+    let dpath = "", pen = false;
+    hours.forEach((h, i) => { const v = h[s.key]; if (v == null) { pen = false; return; } dpath += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`; pen = true; });
+    if (!dpath) continue;
+    chart.append(svg("path", { d: dpath, class: "series", style: `stroke: var(${s.color})` }));
+    const lastI = hours.map(h => h[s.key]).findLastIndex(v => v != null);
+    chart.append(svg("circle", { cx: x(lastI), cy: y(hours[lastI][s.key]), r: 4, class: "end-dot", style: `fill: var(${s.color})` }));
+    ends.push({ s, y: y(hours[lastI][s.key]) });
+  }
+  ends.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 15);
+  // Keep the stack inside the plot: push it up from the bottom if it overflows.
+  for (let i = ends.length - 1; i >= 0; i--) ends[i].y = Math.min(ends[i].y, (i === ends.length - 1 ? T + ph : ends[i + 1].y - 15));
+  for (const e of ends) { const t = svg("text", { x: L + pw + 10, y: e.y + 4, class: "end-label" }); t.textContent = e.s.short; chart.append(t); }
+  // Crosshair + one tooltip with every series at that hour.
+  const cross = svg("line", { y1: T, y2: T + ph, class: "cross", visibility: "hidden" });
+  const hit = svg("rect", { x: L, y: T, width: pw, height: ph, class: "hit", tabindex: "0" });
+  chart.append(cross, hit);
+  let at = hours.length - 1;
+  const show = i => {
+    at = Math.max(0, Math.min(hours.length - 1, i)); const h = hours[at], xx = Math.round(x(at)) + .5;
+    cross.setAttribute("x1", xx); cross.setAttribute("x2", xx); cross.setAttribute("visibility", "visible");
+    const end = new Date(new Date(h.at).getTime() + 15 * 60000);
+    const tip = $("activity-tip"); tip.replaceChildren(el("span", "tip-when", `${hourLabel(h.at)} – ${end.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`));
+    for (const s of SERIES) {
+      const row = el("div", "tip-row"); const k = el("span", "tip-key"); k.style.background = `var(${s.color})`;
+      const label = s.level ? (h.pending == null ? s.name : `Pending · local ${n(h.pending_local ?? 0)}, AudioMuse ${n(h.pending_audiomuse ?? 0)}`)
+        : h[s.key] ? `${s.name} · ${n(h[s.key] * 4)}/h` : s.name;
+      row.append(k, el("strong", "", h[s.key] == null ? "—" : n(h[s.key])), el("span", "", label)); tip.append(row);
+    }
+    if (h.failed) tip.append(el("span", "tip-when", `Failed: ${[h.failed_local && `${n(h.failed_local)} local`, h.failed_audiomuse && `${n(h.failed_audiomuse)} AudioMuse`, h.failed_sync && `${n(h.failed_sync)} sync`].filter(Boolean).join(", ")}`));
+    tip.hidden = false;
+    const panel = $("activity").getBoundingClientRect(), r = box.getBoundingClientRect();
+    const px = r.left - panel.left + (xx / W) * r.width;
+    tip.style.top = `${r.top - panel.top + 8}px`;
+    tip.style.left = `${px + 14 + tip.offsetWidth > panel.width - 8 ? px - tip.offsetWidth - 14 : px + 14}px`;
+  };
+  const fromPointer = e => { const r = hit.getBoundingClientRect(); show(Math.round(((e.clientX - r.left) / r.width) * (hours.length - 1))); };
+  hit.addEventListener("pointermove", fromPointer); hit.addEventListener("pointerenter", fromPointer);
+  hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); $("activity-tip").hidden = true; });
+  hit.addEventListener("focus", () => show(at)); hit.addEventListener("blur", () => { cross.setAttribute("visibility", "hidden"); $("activity-tip").hidden = true; });
+  hit.addEventListener("keydown", e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); show(at + (e.key === "ArrowRight" ? 1 : -1)); } });
+  box.replaceChildren(chart);
+}
+// ------------------------------------------------------------ Tracks AudioMuse hasn't analysed
+function renderMuseMissing(cov) {
+  const box = $("muse-missing"); if (!box) return;
+  const list = cov?.complete ? cov.missing || [] : [];
+  box.hidden = !list.length;
+  if (!list.length) return;
+  $("muse-missing-title").textContent = `Not analysed by AudioMuse (${n(cov.missing_count)})`;
+  const ul = $("muse-missing-list"); ul.replaceChildren();
+  for (const m of list) {
+    const li = el("li"); li.append(el("span", "", m.name), el("span", "faint small", ` · ${m.folder}${m.added ? " · added " + new Date(m.added).toLocaleDateString([], { day: "numeric", month: "short" }) : ""}`));
+    ul.append(li);
+  }
+  if (cov.missing_count > list.length) ul.append(el("li", "faint small", `and ${n(cov.missing_count - list.length)} more`));
+}
+// ------------------------------------------------------------ Failed files (held until Retry)
+let failuresAt = 0, lastFailures = [];
+async function loadFailures(force = false) {
+  if (!force && Date.now() - failuresAt < 60000) return;
+  failuresAt = Date.now();
+  try { lastFailures = (await api("/backend/v1/admin/acoustic/failures")).failures || []; renderFailures(); }
+  catch (error) { $("failures-note").textContent = `Couldn't load failed files: ${error.message}`; }
+}
+function fileParts(path) {
+  const parts = String(path || "").split("/").filter(Boolean);
+  return { file: parts.pop() || "", folder: parts.pop() || "" };
+}
+async function retryFiles(ids) {
+  const r = await api("/backend/v1/admin/acoustic/retry", { method: "POST", body: JSON.stringify(ids ? { item_ids: ids } : {}) });
+  notice(r.released ? `Retrying ${n(r.released)} file${r.released === 1 ? "" : "s"} — local analysis started.` : "Nothing to retry.");
+  failuresAt = 0; activityAt = 0; await poll(); await loadFailures(true);
+}
+async function deleteFiles(list) {
+  const names = list.map(f => f.name || fileParts(f.path).file);
+  const what = list.length === 1 ? `“${names[0]}”` : `these ${n(list.length)} files`;
+  if (!confirm(`Delete ${what} from disk?\n\nThis can't be undone. Copycat won't download ${list.length === 1 ? "it" : "them"} again on its normal checks; a full sync of the playlist would.`)) return;
+  const r = await api("/backend/v1/admin/acoustic/failures/delete", { method: "POST", body: JSON.stringify({ item_ids: list.map(f => f.item_id) }) });
+  const outcomes = Object.values(r.results || {});
+  const done = outcomes.filter(o => o === "deleted" || o === "already gone").length;
+  const problems = outcomes.filter(o => o !== "deleted" && o !== "already gone");
+  notice(problems.length ? `Deleted ${n(done)}; ${problems.length} not deleted: ${problems[0]}` : `Deleted ${n(done)} file${done === 1 ? "" : "s"}.`, problems.length > 0);
+  failuresAt = 0; await loadFailures(true);
+}
+function renderFailures() {
+  const table = $("failures-table"); table.replaceChildren(el("thead"), el("tbody"));
+  const head = el("tr"); ["Song", "Folder", "Why it failed", "What ffmpeg said", "Last tried", "Tries", ""].forEach(h => head.append(el("th", "", h)));
+  table.tHead.append(head);
+  for (const f of lastFailures) {
+    const { file, folder } = fileParts(f.path);
+    const row = el("tr");
+    const song = el("td"); song.append(el("div", "", f.name || file)); if (f.name && file) song.append(el("div", "faint small", file));
+    const cell = el("td", "row-actions-cell");
+    const retry = button("Retry", () => retryFiles([f.item_id])); retry.setAttribute("aria-label", `Retry ${f.name || file}`);
+    const del = button("Delete", () => deleteFiles([f])); del.classList.add("danger-ghost"); del.setAttribute("aria-label", `Delete ${f.name || file} from disk`);
+    cell.append(retry, del);
+    row.append(song, el("td", "", folder), el("td", "fail-reason", f.reason), el("td", "faint", f.detail || "—"),
+      el("td", "", when(f.last_failed)), el("td", "", n(f.attempts)), cell);
+    table.tBodies[0].append(row);
+  }
+  if (!lastFailures.length) { const row = el("tr"); const td = el("td", "faint", "No failed files. Everything local analysis tried was read."); td.colSpan = 7; row.append(td); table.tBodies[0].append(row); }
+  $("retry-all").hidden = lastFailures.length < 2;
+  $("delete-all-failed").hidden = lastFailures.length < 2;
+  $("failures-note").textContent = lastFailures.length
+    ? "Files failing now, not a lifetime log: a file leaves this list when a retry works, when you delete it, or when it leaves the library. Usually the file itself is broken (a cut-off download or a silent track)."
+    : "";
+}
+$("retry-all").addEventListener("click", event => action(event.currentTarget, () => retryFiles(null)));
+$("delete-all-failed").addEventListener("click", event => action(event.currentTarget, () => deleteFiles(lastFailures)));
+addEventListener("resize", () => { if (activityData && !$("activity").closest(".view").hidden) drawLines(activityData.points || []); });
+function renderDeviceStat() {
+  if (!$("st-devices")) return;
+  const online = lastDevices.filter(d => d.online), playing = lastDevices.filter(d => d.now_playing && !d.now_playing.paused);
+  $("st-devices").textContent = n(online.length);
+  $("st-devices-sub").textContent = `${n(lastDevices.length)} known · ${n(playing.length)} playing`;
+}
+function tickUpdated() {
+  if (!updatedAt) return;
+  const s = Math.round((Date.now() - updatedAt) / 1000);
+  $("updated").textContent = s < 5 ? "Updated just now" : `Updated ${s} s ago`;
+}
+setInterval(tickUpdated, 1000);
+// Live progress: every 3 s while something runs, every 15 s when idle. Never overlapping.
+async function poll() {
+  clearTimeout(polling);
+  let busy = false;
+  try { busy = await refresh(); $("server-view-loading").hidden = true; loadActivity(); loadFailures(); }
+  catch (error) {
+    $("health").className = "health bad";
+    $("health-title").textContent = "Couldn't load the server status";
+    $("health-detail").textContent = error.message;
+  }
+  if (token && user?.administrator) polling = setTimeout(poll, busy ? 3000 : 15000);
+}
+$("refresh").addEventListener("click", event => action(event.currentTarget, async () => { activityAt = 0; await poll(); }));
+for (const [id, path, body, message] of [
+  ["sync", "/backend/v1/admin/catalogue/sync", {}, "Catalogue sync started."],
+  ["analyze-local", "/backend/v1/admin/acoustic/start", {}, "Local acoustic analysis started."],
+  ["analyze-ai", "/backend/v1/admin/audiomuse/analysis", { recent_albums: 0 }, "AudioMuse analysis queued."],
+  ["cancel-sync", "/backend/v1/admin/catalogue/cancel", {}, "Catalogue cancellation requested."],
+  ["cancel-local", "/backend/v1/admin/acoustic/cancel", {}, "Local analysis will stop after the current file."]
+]) $(id).addEventListener("click", event => action(event.currentTarget, async () => {
+  await api(path, { method: "POST", body: JSON.stringify(body) }); notice(message); await poll();
+}));
+function button(label, work) {
+  const node = document.createElement("button"); node.type = "button"; node.className = "ghost small-btn";
+  node.textContent = label; node.addEventListener("click", () => action(node, work)); return node;
+}
+function act(name, tip, work, extra = "") {
+  const node = document.createElement("button"); node.type = "button"; node.className = `act ${extra}`;
+  node.dataset.tip = tip; node.setAttribute("aria-label", tip); node.append(icon(name));
+  node.addEventListener("click", () => action(node, work)); return node;
+}
+function show(result, title, search = false) {
+  vibe = null; $("refine").hidden = true; $("vibe-radio").hidden = true;
+  items = result.items || result.Items || [];
+  $("result-title").textContent = title;
+  $("result-source").textContent = result.source ? `${result.source.replaceAll("_", " ")} · ${result.reason?.replaceAll("_", " ") || ""}` : "Your library";
+  emptyText(items.length ? "" : "No matching tracks available for your account. Try another seed or finish analysis first.");
+  $("save-playlist").hidden = !items.length || search;
+  $("next-radio").hidden = !radio;
+  $("results").replaceChildren(); $("results").removeAttribute("aria-busy");
+  for (const item of items) {
+    const row = document.createElement("li"); row.className = "song"; row.dataset.id = item.Id;
+    if (playing?.Id === item.Id) row.classList.add("playing");
+    const info = document.createElement("div"); info.className = "song-info";
+    const name = document.createElement("p"); name.className = "song-title"; name.textContent = item.Name || "Untitled";
+    const meta = document.createElement("p"); meta.className = "song-meta";
+    meta.textContent = [item.Artists?.join(", "), item.Album].filter(Boolean).join(" · ");
+    info.append(name, meta);
+    const actions = document.createElement("div"); actions.className = "actions";
+    actions.append(act("play", "Preview", () => preview(item), "play"));
+    actions.append(act("audio-lines", "More like this", async () => {
+      radio = null;
+      const params = new URLSearchParams({ limit: 30, ...scope() });
+      loading(`More like ${item.Name}`);
+      show(await api(`/backend/v1/tracks/${encodeURIComponent(item.Id)}/similar?${params}`), `More like ${item.Name}`);
+    }));
+    actions.append(act("radio", "Start a radio", async () => {
+      const session = await api("/backend/v1/radio/sessions", { method: "POST", body: JSON.stringify({ seed_id: item.Id, ...scope() }) });
+      radio = session.session_id; await nextRadio();
+    }));
+    const like = act("heart", "Like", async () => {
+      await api("/backend/v1/feedback", { method: "POST", body: JSON.stringify({ item_id: item.Id, rating: "like" }) });
+      like.classList.add("liked"); notice("Saved to your taste.");
+      loadTaste();
+    });
+    actions.append(like);
+    actions.append(act("thumbs-down", "Less like this", async () => {
+      await api("/backend/v1/feedback", { method: "POST", body: JSON.stringify({ item_id: item.Id, rating: "dislike" }) });
+      row.style.opacity = .4; notice("Excluded from your future recommendations.");
+      loadTaste();
+    }));
+    row.append(cover(trackImage(item)), info, actions);
+    row.addEventListener("dblclick", () => action(row, () => preview(item)));
+    $("results").append(row);
+  }
+}
+
+// ------------------------------------------------------------ Preview player
+let playing = null;
+const audio = $("preview-player");
+function clock(seconds) {
+  if (!Number.isFinite(seconds)) return "0:00";
+  return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+}
+async function preview(item) {
+  const params = new URLSearchParams({ Static: "true", ApiKey: token });
+  audio.src = `/Audio/${encodeURIComponent(item.Id)}/stream?${params}`;
+  playing = item;
+  $("pb-title").textContent = item.Name || "Untitled";
+  $("pb-artist").textContent = [item.Artists?.join(", "), item.Album].filter(Boolean).join(" · ");
+  const id = trackImage(item);
+  $("pb-art").src = id ? coverUrl(id, 120) : ""; $("pb-art").hidden = !id;
+  $("playerbar").hidden = false;
+  for (const row of $("results").children) row.classList.toggle("playing", row.dataset.id === item.Id);
+  try { await audio.play(); } finally { syncPlayer(); }
+}
+function closePlayer() {
+  audio.pause(); audio.removeAttribute("src"); audio.load(); playing = null;
+  $("playerbar").hidden = true;
+  for (const row of $("results").children) row.classList.remove("playing");
+}
+function syncPlayer() {
+  $("pb-toggle").querySelector("use").setAttribute("href", audio.paused ? "#i-play" : "#i-pause");
+  $("pb-toggle").setAttribute("aria-label", audio.paused ? "Play" : "Pause");
+  $("pb-pos").textContent = clock(audio.currentTime); $("pb-dur").textContent = clock(audio.duration);
+  $("pb-bar").firstElementChild.style.width = audio.duration ? `${audio.currentTime / audio.duration * 100}%` : "0";
+}
+for (const ev of ["play", "pause", "timeupdate", "loadedmetadata", "ended"]) audio.addEventListener(ev, syncPlayer);
+// Volume: 70% to start; the level you pick is remembered in this browser.
+let savedVolume = 70;
+try { const v = Number(localStorage.getItem("medu-preview-volume")); if (localStorage.getItem("medu-preview-volume") !== null && Number.isFinite(v)) savedVolume = Math.min(100, Math.max(0, v)); } catch {}
+function syncVolume() {
+  const v = Number($("pb-volume").value);
+  audio.volume = v / 100;
+  $("pb-volume").style.setProperty("--fill", `${v}%`);
+  const silent = audio.muted || v === 0;
+  $("pb-mute").querySelector("use").setAttribute("href", silent ? "#i-volume-x" : "#i-volume-2");
+  $("pb-mute").setAttribute("aria-label", silent ? "Unmute" : "Mute");
+}
+$("pb-volume").value = savedVolume; syncVolume();
+$("pb-volume").addEventListener("input", () => {
+  audio.muted = false; syncVolume();
+  try { localStorage.setItem("medu-preview-volume", $("pb-volume").value); } catch {}
+});
+$("pb-mute").addEventListener("click", () => { audio.muted = !audio.muted; syncVolume(); });
+$("pb-toggle").addEventListener("click", () => (audio.paused ? audio.play() : audio.pause()));
+$("pb-close").addEventListener("click", closePlayer);
+$("pb-bar").addEventListener("click", event => {
+  const r = event.currentTarget.getBoundingClientRect();
+  if (audio.duration) audio.currentTime = (event.clientX - r.left) / r.width * audio.duration;
+});
+async function nextRadio() {
+  loading("Your radio");
+  const result = await api(`/backend/v1/radio/sessions/${encodeURIComponent(radio)}/next?limit=20`, { method: "POST", body: "{}" });
+  show(result, "Your radio, continued");
+  if (result.exhausted) notice("No more unheard matches in this radio pool. Try another seed.");
+}
+$("next-radio").addEventListener("click", event => action(event.currentTarget, nextRadio));
+$("search-form").addEventListener("submit", event => {
+  event.preventDefault(); const submit = event.currentTarget.querySelector("button");
+  action(submit, async () => {
+    radio = null;
+    const params = new URLSearchParams({ Recursive: true, IncludeItemTypes: "Audio", SearchTerm: $("track-query").value, Limit: 25 });
+    if (library()) params.set("ParentId", library());
+    loading("Pick your starting point");
+    show(await api(`/Users/${encodeURIComponent(user.user_id)}/Items?${params}`), "Pick your starting point", true);
+  });
+});
+// ------------------------------------------------------------ Vibe search
+// vibe: the search on screen ({query, title, steering: Map term -> "more"|"less"}), so the
+// steering panel can re-run it. Cleared by any other kind of result.
+let vibe = null, options = null, refineTimer;
+async function runVibe() {
+  loading(vibe.title);
+  const steering = [...vibe.steering].map(([term, direction]) => ({ term, direction, weight: 3 }));
+  const result = await api("/backend/v1/search/vibe", { method: "POST", body: JSON.stringify({ query: vibe.query, limit: 30, steering, ...scope() }) });
+  const current = vibe;
+  show(result, vibe.title);
+  vibe = current; renderRefine();
+  $("vibe-radio").hidden = !items.length;
+  if (result.weak_match && items.length) {
+    emptyText("Nothing in your music matches that closely. These are the nearest sounds.");
+  }
+}
+function searchVibe(query, title = query, steering = []) {
+  radio = null;
+  vibe = { query, title, steering: new Map(steering.map(t => [t.term, t.direction || "more"])) };
+  return runVibe();
+}
+$("vibe-form").addEventListener("submit", event => {
+  event.preventDefault(); const submit = event.currentTarget.querySelector("button");
+  action(submit, () => searchVibe($("vibe-query").value));
+});
+$("suggestions").addEventListener("click", event => {
+  const node = event.target.closest(".prompt"); if (!node) return;
+  $("vibe-query").value = node.textContent; $("vibe-query").focus();
+});
+function renderSuggestions() {
+  const list = options?.suggestions || [];
+  $("more-suggestions").hidden = list.length <= 3;
+  if (!list.length) return;
+  const picks = [...list].sort(() => Math.random() - .5).slice(0, 3);
+  $("suggestions").replaceChildren(...picks.map(text => {
+    const node = document.createElement("button"); node.type = "button"; node.className = "prompt";
+    node.textContent = text; return node;
+  }));
+}
+$("more-suggestions").addEventListener("click", renderSuggestions);
+async function loadOptions() {
+  try { options = await api("/backend/v1/search/vibe/options"); } catch { options = null; }
+  renderSuggestions();
+}
+function renderRefine() {
+  const groups = options?.concepts?.categories || [];
+  $("refine").hidden = !vibe || !groups.length;
+  if ($("refine").hidden) return;
+  const max = options.concepts.max_terms || 10;
+  $("refine-count").textContent = vibe.steering.size ? `${vibe.steering.size} of ${max}` : "";
+  $("refine-clear").hidden = !vibe.steering.size;
+  $("refine-groups").replaceChildren(...groups.map(group => {
+    const row = document.createElement("div"); row.className = "refine-group";
+    const label = document.createElement("span"); label.className = "label"; label.textContent = group.label || group.category;
+    row.append(label, ...group.terms.map(term => {
+      const node = document.createElement("button"); node.type = "button"; node.className = "term";
+      node.textContent = term; node.dataset.term = term;
+      const dir = vibe.steering.get(term); if (dir) node.dataset.dir = dir;
+      node.setAttribute("aria-label", dir ? `${dir} ${term}` : term);
+      return node;
+    }));
+    return row;
+  }));
+}
+$("refine-groups").addEventListener("click", event => {
+  const node = event.target.closest(".term"); if (!node || !vibe) return;
+  const term = node.dataset.term, now = vibe.steering.get(term);
+  if (!now && vibe.steering.size >= (options.concepts.max_terms || 10)) return notice("That's as many words as one search can take.");
+  if (!now) vibe.steering.set(term, "more");
+  else if (now === "more") vibe.steering.set(term, "less");
+  else vibe.steering.delete(term);
+  renderRefine();
+  // Wait for a short pause in tapping, then search once.
+  clearTimeout(refineTimer);
+  refineTimer = setTimeout(() => runVibe().catch(error => notice(error.message, true)), 450);
+});
+$("refine-clear").addEventListener("click", () => {
+  vibe.steering.clear(); renderRefine(); runVibe().catch(error => notice(error.message, true));
+});
+$("vibe-radio").addEventListener("click", event => action(event.currentTarget, async () => {
+  if (!items.length) return;
+  const session = await api("/backend/v1/radio/sessions", { method: "POST", body: JSON.stringify({ seed_id: items[0].Id, ...scope() }) });
+  radio = session.session_id; await nextRadio();
+}));
+
+// ------------------------------------------------------------ Taste pills
+async function loadTaste(refresh = false) {
+  let taste;
+  try { taste = await api(`/backend/v1/taste?${new URLSearchParams({ ...scope(), ...(refresh ? { refresh: true } : {}) })}`); }
+  catch { $("taste").hidden = true; return; }
+  const pills = taste.pills || [];
+  $("taste").hidden = !pills.length;
+  $("taste-pills").replaceChildren(...pills.map(pill => {
+    const node = document.createElement("button"); node.type = "button";
+    node.className = "pill" + (pill.strength >= .75 ? " strong" : "");
+    node.textContent = pill.label;
+    if (pill.kind === "artist") {
+      const kind = document.createElement("span"); kind.className = "kind"; kind.textContent = "artist"; node.append(kind);
+    }
+    node.addEventListener("click", () => action(node, async () => {
+      for (const other of $("taste-pills").children) other.setAttribute("aria-pressed", String(other === node));
+      await openPill(pill);
+    }));
+    return node;
+  }));
+}
+async function openPill(pill) {
+  const title = `Because you're into ${pill.label}`;
+  if (pill.kind === "vibe") return searchVibe(pill.query, title, pill.steering || []);
+  radio = null;
+  const params = new URLSearchParams({ limit: 30, ...scope() });
+  loading(title);
+  show(await api(`/backend/v1/tracks/${encodeURIComponent(pill.artist_id)}/similar?${params}`), title);
+}
+
+$("personal").addEventListener("click", event => action(event.currentTarget, async () => {
+  radio = null;
+  loading("Made for you");
+  show(await api(`/backend/v1/recommendations/home?${new URLSearchParams({ limit: 30, ...scope() })}`), "Made for you");
+}));
+$("save-playlist").addEventListener("click", event => action(event.currentTarget, async () => {
+  const name = prompt("Playlist name", $("result-title").textContent.slice(0, 120));
+  if (!name?.trim()) return;
+  await api("/backend/v1/playlists", { method: "POST", body: JSON.stringify({ name, item_ids: items.map(i => i.Id) }) });
+  notice("Saved as a private playlist in your Jellyfin account.");
+}));
+$("forget").addEventListener("click", event => action(event.currentTarget, async () => {
+  if (!confirm("Delete your backend listening history, feedback and radio sessions? Jellyfin history is unchanged.")) return;
+  await api("/backend/v1/me/history", { method: "DELETE" }); radio = null; notice("Your backend history has been deleted.");
+}));
+$("library").addEventListener("change", () => { radio = null; show({ items: [] }, "Your next discovery"); loadTaste(); });
+
+// ---------------------------------------------------------------- MĒDU Party
+function ago(epoch) {
+  if (!Number.isFinite(epoch)) return "";
+  const seconds = Math.max(0, Date.now() / 1000 - epoch);
+  return seconds < 90 ? "just now" : `${duration(seconds).split(" ")[0]} ago`;
+}
+function deviceCommand(device, body, message) {
+  return async () => {
+    await api("/backend/v1/devices/command", { method: "POST", body: JSON.stringify({ device_id: device.device_id, ...body }) });
+    if (message) notice(message);
+    setTimeout(pollDevices, 800);
+  };
+}
+function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; }
+function kindIcon(device) {
+  const c = `${device.client || ""} ${device.name || ""}`.toLowerCase();
+  return /android|phone|ios|mobile/.test(c) ? "smartphone" : "monitor";
+}
+function renderDevices(list) {
+  lastDevices = list; renderDeviceStat();
+  $("devices-empty").hidden = list.length > 0;
+  const online = list.filter(d => d.online).length;
+  $("devices-badge").textContent = online; $("devices-badge").hidden = !online;
+  const playingSomewhere = list.some(d => d.now_playing && !d.now_playing.paused) || list.some(d => d.resume);
+  $("devices").removeAttribute("aria-busy");
+  $("devices").replaceChildren(...list.map(device => {
+    // A device that was paused because another one started playing is idle, not "paused":
+    // it gets the same card as any other idle device (last song + Move music here).
+    const someoneElse = list.some(d => d !== device && d.now_playing && !d.now_playing.paused);
+    const parked = device.now_playing?.paused && someoneElse;
+    const now = parked ? null : device.now_playing;
+    const resume = parked ? { track: device.now_playing.track, position_seconds: device.now_playing.position_seconds } : device.resume;
+    const live = now && !now.paused;
+    const card = el("li", "dev" + (live ? " live" : ""));
+    const head = el("div", "dev-head");
+    const ic = el("span", "dev-icon"); ic.append(icon(kindIcon(device)));
+    const name = el("div", "dev-name"); name.append(el("b", "", device.name || "Device"), el("span", "", device.client || ""));
+    const state = el("span", "state" + (live ? " play" : device.online ? " on" : ""),
+      live ? "Playing" : now ? "Paused" : device.online ? "Online" : `Seen ${ago(device.last_seen)}`);
+    head.append(ic, name, state); card.append(head);
+    const shown = now || resume;
+    if (shown) {
+      const t = shown.track || {};
+      const box = el("div", "dev-track");
+      const text = el("div"); text.append(el("b", "", t.name || "Untitled"), el("span", "", [t.artists?.join(", "), now ? "" : "last played"].filter(Boolean).join(" · ")));
+      box.append(cover(t.image_id || t.album_id || null, 104), text);
+      const pos = shown.position_seconds, dur = t.duration_seconds;
+      if (Number.isFinite(pos)) {
+        const prog = el("div", "dev-progress"); const bar = el("i"); const fill = el("b");
+        fill.style.width = dur ? `${Math.min(100, pos / dur * 100)}%` : "0"; bar.append(fill);
+        prog.append(el("span", "", clock(pos)), bar, el("span", "", dur ? clock(dur) : ""));
+        box.append(prog);
+      }
+      card.append(box);
+    }
+    const actions = el("div", "dev-actions");
+    if (device.controllable && now) {
+      actions.append(button(now.paused ? "Play" : "Pause", deviceCommand(device, { action: "play_pause" })));
+      actions.append(button("Next", deviceCommand(device, { action: "next" })));
+    }
+    if (device.controllable && !now && playingSomewhere) {
+      const move = button("Move music here", async () => {
+        await api("/backend/v1/devices/transfer", { method: "POST", body: JSON.stringify({ to: device.device_id }) });
+        notice(`Moved to ${device.name}.`); setTimeout(pollDevices, 800);
+      });
+      move.className = "primary small-btn"; actions.append(move);
+    }
+    if (!device.controllable && device.online) actions.append(el("span", "note", "Can't be controlled from here"));
+    if (actions.children.length) card.append(actions);
+    return card;
+  }));
+}
+// Every 5 s while the tab is visible; the list is cheap (one Jellyfin call).
+async function pollDevices() {
+  clearTimeout(devicePolling);
+  if (!token) return;
+  if (!document.hidden) {
+    try { renderDevices((await api("/backend/v1/devices")).devices); } catch {}
+  }
+  if (token) devicePolling = setTimeout(pollDevices, 5000);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && token) pollDevices(); });

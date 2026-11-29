@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MĒDU Server</title>
+  <link rel="icon" href="/backend/assets/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/backend/assets/style.css">
+  <script src="/backend/assets/app.js" defer></script>
+</head>
+<body>
+  <!-- Lucide icons (ISC), the same set the MĒDU apps use. -->
+  <svg class="sprite" width="0" height="0" aria-hidden="true">
+    <defs>
+      <symbol id="wave" viewBox="20 60 226 120"><path d="M30 128 H41 C46 128 47 126 50 118 C52 112 54 108 56 114 C59 122 60 145 64 149 C68 154 70 133 73 111 C76 88 78 70 82 70 C86 70 88 94 91 119 C94 145 96 167 100 172 C104 176 107 153 110 136 C113 118 115 100 119 99 C123 98 125 114 128 128 C131 141 133 145 136 144 C140 143 142 125 146 120 C149 116 151 120 153 127 C156 135 157 139 160 137 C164 135 166 110 170 107 C174 104 176 116 179 127 C182 139 184 144 188 141 C192 138 195 119 199 118 C203 117 205 126 208 130 C211 135 213 134 216 129 C219 124 221 124 224 127 C227 130 228 130 231 130 H236" fill="none" stroke="currentColor" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34" /> <circle cx="11" cy="11" r="8" /></symbol>
+      <symbol id="i-radio" viewBox="0 0 24 24"><path d="M16.247 7.761a6 6 0 0 1 0 8.478" /> <path d="M19.075 4.933a10 10 0 0 1 0 14.134" /> <path d="M4.925 19.067a10 10 0 0 1 0-14.134" /> <path d="M7.753 16.239a6 6 0 0 1 0-8.478" /> <circle cx="12" cy="12" r="2" /></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" /></symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24"><rect x="14" y="3" width="5" height="18" rx="1" /> <rect x="5" y="3" width="5" height="18" rx="1" /></symbol>
+      <symbol id="i-heart" viewBox="0 0 24 24"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5" /></symbol>
+      <symbol id="i-cast" viewBox="0 0 24 24"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6" /> <path d="M2 12a9 9 0 0 1 8 8" /> <path d="M2 16a5 5 0 0 1 4 4" /> <line x1="2" x2="2.01" y1="20" y2="20" /></symbol>
+      <symbol id="i-log-out" viewBox="0 0 24 24"><path d="m16 17 5-5-5-5" /> <path d="M21 12H9" /> <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18" /> <path d="m6 6 12 12" /></symbol>
+      <symbol id="i-audio-lines" viewBox="0 0 24 24"><path d="M2 10v3" /> <path d="M6 6v11" /> <path d="M10 3v18" /> <path d="M14 8v7" /> <path d="M18 5v13" /> <path d="M22 10v3" /></symbol>
+      <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /> <path d="M3 3v5h5" /> <path d="M12 7v5l4 2" /></symbol>
+      <symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2" /> <line x1="8" x2="16" y1="21" y2="21" /> <line x1="12" x2="12" y1="17" y2="21" /></symbol>
+      <symbol id="i-smartphone" viewBox="0 0 24 24"><rect width="14" height="20" x="5" y="2" rx="2" ry="2" /> <path d="M12 18h.01" /></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" /> <circle cx="12" cy="12" r="3" /></symbol>
+      <symbol id="i-trash-2" viewBox="0 0 24 24"><path d="M10 11v6" /> <path d="M14 11v6" /> <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" /> <path d="M3 6h18" /> <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></symbol>
+      <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="m18 14 4 4-4 4" /> <path d="m18 2 4 4-4 4" /> <path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22" /> <path d="M2 6h1.972a4 4 0 0 1 3.6 2.2" /> <path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45" /></symbol>
+      <symbol id="i-sliders-horizontal" viewBox="0 0 24 24"><path d="M10 5H3" /> <path d="M12 19H3" /> <path d="M14 3v4" /> <path d="M16 17v4" /> <path d="M21 12h-9" /> <path d="M21 19h-5" /> <path d="M21 5h-7" /> <path d="M8 10v4" /> <path d="M8 12H3" /></symbol>
+      <symbol id="i-list-music" viewBox="0 0 24 24"><path d="M16 5H3" /> <path d="M11 12H3" /> <path d="M11 19H3" /> <path d="M21 16V5" /> <circle cx="18" cy="16" r="3" /></symbol>
+      <symbol id="i-disc-3" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <path d="M6 12c0-1.7.7-3.2 1.8-4.2" /> <circle cx="12" cy="12" r="2" /> <path d="M18 12c0 1.7-.7 3.2-1.8 4.2" /></symbol>
+      <symbol id="i-circle-user" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <circle cx="12" cy="10" r="3" /> <path d="M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662" /></symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
+      <symbol id="i-skip-forward" viewBox="0 0 24 24"><path d="M21 4v16" /> <path d="M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z" /></symbol>
+      <symbol id="i-volume-2" viewBox="0 0 24 24"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z" /> <path d="M16 9a5 5 0 0 1 0 6" /> <path d="M19.364 18.364a9 9 0 0 0 0-12.728" /></symbol>
+      <symbol id="i-volume-x" viewBox="0 0 24 24"><path d="M11 4.702a.7.7 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.7.7 0 0 0 11 19.298z" /> <path d="m16.5 14.5 5-5" /> <path d="m16.5 9.5 5 5" /></symbol>
+      <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M9.9 15.5a2 2 0 0 0-1.4-1.4L2.4 12.5a.5.5 0 0 1 0-1l6.1-1.6A2 2 0 0 0 9.9 8.5l1.6-6.1a.5.5 0 0 1 1 0l1.6 6.1a2 2 0 0 0 1.4 1.4l6.1 1.6a.5.5 0 0 1 0 1l-6.1 1.6a2 2 0 0 0-1.4 1.4l-1.6 6.1a.5.5 0 0 1-1 0z"/></symbol>
+      <symbol id="i-thumbs-down" viewBox="0 0 24 24"><path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/></symbol>
+      <symbol id="i-list-plus" viewBox="0 0 24 24"><path d="M11 12H3"/><path d="M16 6H3"/><path d="M16 18H3"/><path d="M18 9v6"/><path d="M21 12h-6"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol>
+      <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6 6h.01M6 18h.01"/></symbol>
+      <symbol id="i-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/></symbol>
+      <symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol>
+    </defs>
+  </svg>
+
+  <section id="login-panel" class="login" hidden>
+    <div class="login-glow" aria-hidden="true"></div>
+    <form id="login-form" class="login-card">
+      <svg class="login-mark" aria-hidden="true"><use href="#wave"/></svg>
+      <h1>MĒDU Server</h1>
+      <p class="dim">Sign in with your Jellyfin account.</p>
+      <label>Username<input id="username" name="username" autocomplete="username" required></label>
+      <label>Password<input id="password" name="password" type="password" autocomplete="current-password" required></label>
+      <button type="submit" id="signin" class="primary big">Sign in</button>
+      <p class="faint small">You stay signed in until you close this tab or sign out. Your password is never stored.</p>
+    </form>
+  </section>
+
+  <div id="workspace" class="shell" hidden>
+    <aside class="side">
+      <a class="brand" href="/backend/" aria-label="MĒDU Server home"><svg class="mark"><use href="#wave"/></svg><span>MĒDU</span><small>server</small></a>
+      <nav class="nav" aria-label="Sections">
+        <a href="/backend/status" data-view="status" id="nav-server" hidden><svg><use href="#i-server"/></svg><span>Status</span><b id="server-badge" class="badge pulse" hidden></b></a>
+        <a href="/backend/discover" data-view="discover"><svg><use href="#i-compass"/></svg><span>Discover</span></a>
+        <a href="/backend/devices" data-view="devices" hidden><svg><use href="#i-cast"/></svg><span>Devices</span><b id="devices-badge" class="badge" hidden></b></a>
+        <a href="/backend/data" data-view="data"><svg><use href="#i-shield"/></svg><span>Your data</span></a>
+      </nav>
+      <div class="side-foot">
+        <label class="library"><span class="label">Library</span><select id="library"><option value="">All my music</option></select></label>
+        <div class="me">
+          <span class="avatar" id="avatar" aria-hidden="true"></span>
+          <span class="me-name"><b id="identity"></b><small id="role" class="faint"></small></span>
+          <button id="logout" class="icon" title="Sign out" aria-label="Sign out"><svg><use href="#i-log-out"/></svg></button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- Discover -->
+      <section class="view" data-view="discover">
+        <header class="hero">
+          <p class="eyebrow" id="greeting">Discover</p>
+          <h1>What do you feel like hearing?</h1>
+          <form id="vibe-form" class="vibe">
+            <svg class="vibe-icon" aria-hidden="true"><use href="#i-sparkles"/></svg>
+            <label class="sr-only" for="vibe-query">Describe a sound</label>
+            <input id="vibe-query" maxlength="500" placeholder="Describe a sound: warm jazz for a rainy evening" required>
+            <button type="submit" class="primary">Find</button>
+          </form>
+          <div class="hero-row">
+            <span id="suggestions" class="chips">
+              <button type="button" class="prompt">Dreamy indie with soft vocals</button>
+              <button type="button" class="prompt">Calm instrumental piano</button>
+              <button type="button" class="prompt">Energetic workout rock</button>
+            </span>
+            <button type="button" id="more-suggestions" class="prompt icon-chip" title="Other ideas from your library" aria-label="Other ideas from your library" hidden><svg><use href="#i-refresh"/></svg></button>
+          </div>
+          <div class="hero-row two">
+            <form id="search-form" class="find">
+              <svg aria-hidden="true"><use href="#i-search"/></svg>
+              <label class="sr-only" for="track-query">Start from a song or artist</label>
+              <input id="track-query" maxlength="200" placeholder="Or start from a song or artist" required>
+              <button type="submit" class="ghost">Search</button>
+            </form>
+            <button type="button" id="personal" class="mix"><svg><use href="#i-sparkles"/></svg>Mix for me</button>
+          </div>
+        </header>
+
+        <section id="taste" class="taste" aria-labelledby="taste-title" hidden>
+          <h2 id="taste-title" class="section-title">You're into</h2>
+          <div id="taste-pills" class="pills"></div>
+        </section>
+
+        <section class="results">
+          <div class="results-head">
+            <div><p id="result-source" class="eyebrow">Ready</p><h2 id="result-title">Your next discovery</h2></div>
+            <div class="head-actions">
+              <button id="vibe-radio" class="ghost" hidden><svg><use href="#i-radio"/></svg>Radio from this vibe</button>
+              <button id="next-radio" class="ghost" hidden><svg><use href="#i-skip-forward"/></svg>Next batch</button>
+              <button id="save-playlist" class="ghost" hidden><svg><use href="#i-list-plus"/></svg>Save as playlist</button>
+            </div>
+          </div>
+          <details id="refine" class="refine" hidden>
+            <summary><svg><use href="#i-sliders-horizontal"/></svg><span>Shape this sound</span> <span id="refine-count" class="count"></span></summary>
+            <p class="faint small">Tap a word for more of it, again for less, again to drop it.</p>
+            <div id="refine-groups"></div>
+            <button type="button" id="refine-clear" class="ghost small-btn" hidden>Clear</button>
+          </details>
+          <div id="empty" class="empty"><svg aria-hidden="true"><use href="#i-music"/></svg><p>Describe a sound, start from a song, or let MĒDU make a mix.</p></div>
+          <ol id="results" class="tracks"></ol>
+        </section>
+      </section>
+
+      <!-- Devices -->
+      <section class="view" data-view="devices" hidden>
+        <header class="page-head"><p class="eyebrow">MĒDU Party</p><h1>Your devices</h1><p class="dim">Everything you're signed in on. Control any of them from here, or move the music where you are.</p></header>
+        <div id="devices-empty" class="empty" hidden><svg aria-hidden="true"><use href="#i-cast"/></svg><p>No devices yet. Open MĒDU on a computer or phone and play something.</p></div>
+        <ol id="devices" class="device-grid" aria-busy="true"><li class="dev skeleton"></li><li class="dev skeleton"></li><li class="dev skeleton"></li></ol>
+      </section>
+
+      <!-- Status (admins) -->
+      <section class="view" data-view="status" hidden>
+        <header class="page-head row">
+          <div><p class="eyebrow">Administrator</p><h1>Server status</h1><p class="dim">Everything this MĒDU Server is doing, live.</p></div>
+          <div class="live-row"><span id="updated" class="faint small">Not loaded yet</span><button type="button" id="refresh" class="ghost"><svg><use href="#i-refresh"/></svg>Refresh</button></div>
+        </header>
+
+        <div id="health" class="health loading"><span class="health-dot"></span><div><b id="health-title">Loading server status…</b><span id="health-detail" class="dim">Asking Jellyfin and AudioMuse AI, this can take a few seconds.</span></div></div>
+        <p id="server-view-loading" class="sr-only">Loading</p>
+        <div id="checks" class="checks"></div>
+
+        <div class="stats4">
+          <div class="stat"><span class="label">Songs in catalogue</span><strong id="st-tracks">—</strong><span id="st-tracks-sub" class="faint small"></span></div>
+          <div class="stat"><span class="label">Analysed by AudioMuse</span><strong id="st-ai">—</strong><span id="st-ai-sub" class="faint small"></span><div class="meter on"><span id="st-ai-bar"></span></div></div>
+          <div class="stat"><span class="label">Ready for vibe search</span><strong id="st-clap">—</strong><span id="st-clap-sub" class="faint small"></span></div>
+          <div class="stat"><span class="label">Devices online</span><strong id="st-devices">—</strong><span id="st-devices-sub" class="faint small"></span></div>
+        </div>
+
+        <article class="panel" id="activity" aria-labelledby="activity-title">
+          <div class="panel-head">
+            <span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span>
+            <div><h2 id="activity-title">Analysis progress</h2><p class="dim small" id="activity-sub">Songs added, analysed and failed every 15 minutes over the last 24 hours</p></div>
+            <span id="activity-updated" class="faint small"></span>
+          </div>
+          <div id="activity-now" class="now-row" aria-live="polite"></div>
+          <div class="chart-filters">
+            <div class="tabs" role="tablist" id="activity-range" aria-label="Time range">
+              <button type="button" class="tab" role="tab" aria-selected="false" data-days="7">7 days</button>
+              <button type="button" class="tab" role="tab" aria-selected="false" data-days="3">3 days</button>
+              <button type="button" class="tab" role="tab" aria-selected="true" data-days="1">1 day</button>
+            </div>
+            <div id="activity-legend" class="chart-legend" role="group" aria-label="Show or hide lines"></div>
+          </div>
+          <div id="activity-chart" class="line-chart" aria-busy="true"></div>
+          <details class="activity-detail">
+            <summary>Day by day</summary>
+            <div class="table-wrap"><table class="hist" id="activity-table"></table></div>
+          </details>
+          <p id="activity-note" class="faint small"></p>
+          <div id="activity-tip" class="chart-tip" role="status" hidden></div>
+        </article>
+
+        <article class="panel" id="failures" aria-labelledby="failures-title">
+          <div class="panel-head">
+            <span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span>
+            <div><h2 id="failures-title">Failed files</h2><p class="dim small">Files local analysis couldn't read, and why. They are not tried again until you press Retry. Delete removes the file from disk.</p></div>
+            <div class="row-actions">
+              <button type="button" id="retry-all" class="ghost" hidden><svg><use href="#i-refresh"/></svg>Retry all</button>
+              <button type="button" id="delete-all-failed" class="ghost danger-ghost" hidden><svg><use href="#i-trash-2"/></svg>Delete all</button>
+            </div>
+          </div>
+          <div class="table-wrap"><table class="hist" id="failures-table"></table></div>
+          <p id="failures-note" class="faint small"></p>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <span class="tile-icon"><svg><use href="#i-sparkles"/></svg></span>
+            <div><h2>AudioMuse AI</h2><p class="dim small">Neural analysis behind vibe search, taste and smart mixes</p></div>
+            <span id="provider-state" class="pill-state">—</span>
+          </div>
+          <p id="provider-detail" class="dim"></p>
+          <div class="task" id="ai-task" hidden>
+            <div class="task-head"><b id="ai-task-title"></b><span id="ai-task-status" class="pill-state"></span></div>
+            <div class="meter" id="provider-meter" hidden><span></span></div>
+            <p id="provider-task" class="dim small"></p>
+            <dl id="ai-task-facts" class="facts"></dl>
+          </div>
+          <div id="muse-missing" class="muse-missing" hidden>
+            <h3 class="sub-h" id="muse-missing-title">Not analysed by AudioMuse</h3>
+            <p class="dim small">MĒDU asks AudioMuse about every track. These are the ones it doesn't know yet. Run AudioMuse analysis below to try them.</p>
+            <ul id="muse-missing-list" class="muse-missing-list"></ul>
+          </div>
+          <h3 class="sub-h">Models</h3>
+          <div id="ai-models" class="models"></div>
+          <div class="tile-actions"><button id="analyze-ai">Run AudioMuse analysis</button><span id="ai-server" class="faint small"></span></div>
+        </article>
+
+        <div class="tiles two">
+          <article class="tile">
+            <div class="tile-head"><span class="tile-icon"><svg><use href="#i-list-music"/></svg></span><span class="label">Catalogue sync</span></div>
+            <strong id="catalogue-count">—</strong><p id="catalogue-state" class="dim small">Waiting for status</p>
+            <div class="meter" id="catalogue-meter" hidden><span></span></div>
+            <dl id="catalogue-facts" class="facts"></dl>
+            <div class="tile-actions"><button id="sync">Sync catalogue</button><button id="cancel-sync" class="ghost">Cancel</button></div>
+          </article>
+          <article class="tile">
+            <div class="tile-head"><span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span><span class="label">Local acoustic analysis</span></div>
+            <strong id="acoustic-count">—</strong><p id="acoustic-state" class="dim small">Direct-file analysis</p>
+            <div class="meter" id="acoustic-meter" hidden><span></span></div>
+            <dl id="acoustic-facts" class="facts"></dl>
+            <div class="tile-actions"><button id="analyze-local">Analyze local files</button><button id="cancel-local" class="ghost">Stop</button></div>
+          </article>
+        </div>
+
+        <article class="panel">
+          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-history"/></svg></span><div><h2>Schedule</h2><p class="dim small">What runs by itself, and when</p></div></div>
+          <div class="sched">
+            <div class="sched-row"><div><b>Catalogue sync</b><span id="sch-sync" class="dim small"></span></div><span id="sch-sync-next" class="pill-state"></span></div>
+            <div class="sched-row"><div><b>Local acoustic analysis</b><span class="dim small">Runs after each catalogue sync</span></div><span id="sch-acoustic" class="pill-state"></span></div>
+            <label class="sched-row switch-row" for="sch-ai">
+              <div><b>AudioMuse AI analysis</b><span class="dim small">Analyse new songs automatically when a sync finds the library changed</span><span id="sch-ai-last" class="faint small"></span></div>
+              <input type="checkbox" id="sch-ai" class="switch" role="switch">
+            </label>
+          </div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-list-music"/></svg></span><div><h2>History</h2><p class="dim small">When each scan ran, how long it took and what it found</p></div></div>
+          <div class="tabs" role="tablist" id="hist-tabs">
+            <button type="button" class="tab" role="tab" aria-selected="true" data-hist="audiomuse">AudioMuse AI</button>
+            <button type="button" class="tab" role="tab" aria-selected="false" data-hist="catalogue">Catalogue syncs</button>
+            <button type="button" class="tab" role="tab" aria-selected="false" data-hist="acoustic">Local analysis</button>
+          </div>
+          <div class="table-wrap"><table class="hist" id="hist-table"></table></div>
+          <p id="hist-note" class="faint small"></p>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-sliders-horizontal"/></svg></span><div><h2>Features</h2><p class="dim small">What this server is set up to offer</p></div></div>
+          <div id="features" class="features"></div>
+        </article>
+
+        <details class="diag"><summary>Raw diagnostics</summary><pre id="diagnostics">No status loaded.</pre></details>
+      </section>
+
+      <!-- Your data -->
+      <section class="view" data-view="data" hidden>
+        <header class="page-head"><p class="eyebrow">Privacy</p><h1>Your listening data</h1></header>
+        <div class="data-card">
+          <p>Likes and dislikes belong only to your account. Playback through this server builds a local listening history that powers your suggestions and radio; seeking isn't counted as listening.</p>
+          <p class="dim">Deleting it removes your history, feedback, radio sessions and remembered devices here. Jellyfin's own history is unchanged.</p>
+          <button id="forget" class="danger"><svg><use href="#i-trash-2"/></svg>Delete my history and feedback</button>
+        </div>
+        <p class="faint small api-link">Developers: the full API is documented at <a href="/backend/docs">/backend/docs</a>.</p>
+      </section>
+    </main>
+
+    <!-- Preview player -->
+    <div id="playerbar" class="playerbar" hidden>
+      <img id="pb-art" class="pb-art" alt="">
+      <div class="pb-info"><b id="pb-title"></b><span id="pb-artist" class="dim"></span></div>
+      <button id="pb-toggle" class="pb-play" aria-label="Pause"><svg><use href="#i-pause"/></svg></button>
+      <div class="pb-time"><span id="pb-pos">0:00</span><div id="pb-bar" class="pb-bar"><span></span></div><span id="pb-dur">0:00</span></div>
+      <div class="pb-vol"><button id="pb-mute" class="icon" aria-label="Mute"><svg><use href="#i-volume-2"/></svg></button><input id="pb-volume" type="range" min="0" max="100" value="70" aria-label="Volume"></div>
+      <button id="pb-close" class="icon" aria-label="Close player"><svg><use href="#i-x"/></svg></button>
+      <audio id="preview-player" preload="none"></audio>
+    </div>
+  </div>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
