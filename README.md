@@ -13,6 +13,13 @@ MĒDU Server ───────────────────→ Jellyf
       └── read-only music mount        optional local acoustic analysis
 ```
 
+## Download
+
+Releases are at [Releases](https://github.com/craftpip/medu-server/releases/latest). The Docker
+image is `ghcr.io/craftpip/medu-server` (`latest` or a version such as `0.2.0`). Making a release:
+[RELEASING.md](RELEASING.md). The apps: [MĒDU desktop](https://github.com/craftpip/medu) (Linux,
+Windows, macOS) and [MĒDU for Android](https://github.com/craftpip/medu-android).
+
 ## Features
 
 - Jellyfin-compatible HTTP streaming gateway, seeking/range requests and session WebSockets.

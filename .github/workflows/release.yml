@@ -1,0 +1,76 @@
+# Tests MĒDU Server, then publishes a GitHub release (Python package + notes) and the Docker image
+# ghcr.io/craftpip/medu-server:<version> and :latest.
+# Runs when a version tag (v1.2.3) is pushed; RELEASING.md has the steps. Can also be re-run by
+# hand for an existing tag.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (e.g. v0.2.0)"
+        required: true
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  IMAGE: ghcr.io/craftpip/medu-server
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Tag matches every version and has release notes
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          [ "$TAG" = "v$version" ] || { echo "::error::Tag $TAG does not match pyproject.toml version $version"; exit 1; }
+          for f in medu_server/app.py medu_server/catalogue.py medu_server/static/app.js; do
+            grep -q "$version" "$f" || { echo "::error::$f doesn't carry version $version"; exit 1; }
+          done
+          [ -s "docs/releases/$TAG.md" ] || { echo "::error::docs/releases/$TAG.md is missing"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: |
+          pip install -e '.[dev]' build
+          pytest -q
+      - name: Python package
+        run: |
+          python -m build --outdir out
+          (cd out && sha256sum * > SHA256SUMS)
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }},${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/craftpip/medu-server
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.licenses=GPL-3.0-or-later
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file "docs/releases/$TAG.md"
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* --title "MĒDU Server $VERSION" --notes-file "docs/releases/$TAG.md"
+          fi
