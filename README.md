@@ -16,7 +16,8 @@ MĒDU Server ───────────────────→ Jellyf
 ## Download
 
 Releases are at [Releases](https://github.com/craftpip/medu-server/releases/latest). The Docker
-image is `ghcr.io/craftpip/medu-server` (`latest` or a version such as `0.2.0`). Making a release:
+image is [`ghcr.io/craftpip/medu-server`](https://github.com/craftpip/medu-server/pkgs/container/medu-server)
+(`latest` or a version such as `0.2.0`); see [Docker](#docker). Making a release:
 [RELEASING.md](RELEASING.md). The apps: [MĒDU desktop](https://github.com/craftpip/medu) (Linux,
 Windows, macOS) and [MĒDU for Android](https://github.com/craftpip/medu-android).
 
@@ -119,7 +120,22 @@ If AudioMuse is also configured, it has priority. Vibe search requires AudioMuse
 
 ## Docker
 
-The base gateway:
+Every release is published as a Docker image: **`ghcr.io/craftpip/medu-server`**, tagged with the
+version (`0.2.0`) and `latest`. It's public, so no login is needed.
+
+```bash
+curl -O https://raw.githubusercontent.com/craftpip/medu-server/main/.env.example
+mv .env.example .env
+# Edit JELLYFIN_URL and the indexing account first
+docker run -d --name medu-server --restart unless-stopped \
+  -p 8097:8097 --env-file .env -v medu-catalogue:/data \
+  ghcr.io/craftpip/medu-server:latest
+```
+
+To update: `docker pull ghcr.io/craftpip/medu-server:latest`, then remove and start the container
+again with the same command. Your data stays in the `medu-catalogue` volume.
+
+Or build it from source with Compose:
 
 ```bash
 cp .env.example .env
