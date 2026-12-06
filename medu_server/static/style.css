@@ -498,6 +498,11 @@ button.busy:disabled { opacity: 1; }
 .fm-block-head .count { margin-right: auto; }
 .fm-block-head button { padding: 5px 11px; font-size: 12px; }
 .fm-block p { margin: 0; }
+.fm-search { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; padding: 0 14px; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; }
+.fm-search[hidden] { display: none; }
+.fm-search svg { width: 18px; height: 18px; flex: none; color: var(--muted, currentColor); opacity: .7; }
+.fm-search input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 12px 0; font: inherit; color: inherit; outline: none; }
+.fm-station[hidden] { display: none; }
 .fm-stations { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
 .fm-station { display: grid; grid-template-columns: auto 1fr auto; gap: 16px; align-items: center; padding: 18px 20px; background: var(--panel); border: 1px solid var(--border); border-radius: 18px; }
 .fm-dial { font-size: 22px; font-weight: 750; font-variant-numeric: tabular-nums; min-width: 64px; color: var(--accent-ink); }

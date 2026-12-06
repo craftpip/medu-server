@@ -1287,6 +1287,18 @@ function fmRefreshLine(station, now) {
   return `${every} · ${read}${next}`;
 }
 let fmTimer;
+// Show the stations whose words hold every word typed, in any order.
+function fmFilter() {
+  const words = $("fm-search").value.toLowerCase().split(/\s+/).filter(Boolean);
+  let shown = 0;
+  for (const li of $("fm-stations").children) {
+    li.hidden = !words.every(w => li.dataset.find.includes(w));
+    if (!li.hidden) shown++;
+  }
+  $("fm-none").hidden = shown > 0 || !$("fm-stations").children.length;
+}
+$("fm-search").addEventListener("input", fmFilter);
+$("fm-search").addEventListener("keydown", e => { if (e.key === "Escape") { e.target.value = ""; fmFilter(); } });
 async function loadStations() {
   clearTimeout(fmTimer);
   let settings, live;
@@ -1298,8 +1310,14 @@ async function loadStations() {
   const ends = live.stations.map(s => s.now.start + s.now.seconds * 1000 - live.server_time).filter(ms => ms > 0);
   if (ends.length) fmTimer = setTimeout(() => { if (!document.querySelector('.view[data-view="fm"]').hidden && !document.hidden) loadStations(); }, Math.min(...ends) + 1000);
   $("fm-empty").hidden = settings.stations.length > 0;
+  $("fm-search").closest(".fm-search").hidden = settings.stations.length < 2;
   $("fm-stations").replaceChildren(...settings.stations.map(station => {
     const li = el("li", "fm-station");
+    // What the search box matches: the station's name, number and description, what it is
+    // made of, and the song on air.
+    const playing = onAir[station.id]?.now?.item;
+    li.dataset.find = [station.name, station.frequency, station.description, fmFrom(station),
+      playing?.Name, ...(playing?.Artists || [])].filter(Boolean).join(" ").toLowerCase();
     const info = el("div");
     info.append(el("h3", "", station.name));
     const order = station.songs === 1 ? "" : station.order === "in_order" ? " · in order" : " · shuffled";
@@ -1333,6 +1351,7 @@ async function loadStations() {
     li.append(el("span", "fm-dial", station.frequency || "FM"), info, actions);
     return li;
   }));
+  fmFilter();
 }
 
 // ------------------------------------------------------------ Play a song on a device
