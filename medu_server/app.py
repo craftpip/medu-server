@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -20,6 +20,7 @@ from . import activity, libraries
 from .acoustic import Acoustic
 from .api import router
 from .audiomuse import AudioMuse, ProviderUnavailable
+from .breaks import Breaks
 from .catalogue import Catalogue
 from .config import Settings
 from .devices import Devices, client_info
@@ -30,6 +31,7 @@ from .fm import FM
 from .jellyfin import Jellyfin, key, valid_id
 from .proxy import proxy_http, proxy_websocket
 from .recommendations import Recommendations
+from .rj import AI
 from .taste import Taste
 
 VERSION = "0.2.0"
@@ -40,6 +42,9 @@ PLAYBACK = {"/sessions/playing": "start", "/sessions/playing/progress": "progres
             "/sessions/playing/stopped": "stop"}
 CAPABILITIES = {"/sessions/capabilities", "/sessions/capabilities/full"}
 # Favouriting an item, by any client (old and new Jellyfin routes).
+# A MĒDU FM break's audio and pictures, which the gateway answers for itself.
+BREAK_AUDIO = re.compile(r"^/audio/([0-9a-f]{32})/(?:universal|stream|stream\.mp3|stream\.\w+)$")
+BREAK_IMAGE = re.compile(r"^/items/([0-9a-f]{32})/images/")
 FAVORITE = re.compile(r"^/(?:users/[^/]+/favoriteitems|userfavoriteitems)/([A-Za-z0-9_-]{1,64})$")
 
 
@@ -210,13 +215,19 @@ def create_app(settings: Settings | None = None, *, transport=None):
                             run["added"])
 
             app.state.catalogue.after_sync.append(audiomuse_after_sync)
-            app.state.fm = FM(app.state.catalogue, app.state.jellyfin, app.state.audiomuse)
+            app.state.ai = AI(app.state.catalogue, settings.ffmpeg_path, transport=transport,
+                              audio_dir=settings.database_path.parent / "fm_audio")
+            app.state.breaks = Breaks(app.state.catalogue, app.state.jellyfin, app.state.ai)
+            app.state.fm = FM(app.state.catalogue, app.state.jellyfin, app.state.audiomuse,
+                              app.state.breaks)
+            app.state.breaks.clock = lambda: app.state.fm.clock()
             app.state.taste = Taste(app.state.jellyfin, app.state.audiomuse,
                                     app.state.experience)
             app.state.recommendations = Recommendations(
                 app.state.jellyfin, app.state.audiomuse, app.state.acoustic,
                 app.state.experience, app.state.taste,
             )
+            app.state.fm.recommendations = app.state.recommendations
 
             async def scheduled_sync():
                 # Full sync every SYNC_INTERVAL_HOURS, counted from the last sync (not from
@@ -314,6 +325,7 @@ def create_app(settings: Settings | None = None, *, transport=None):
                 for task in background:
                     task.cancel()
                 await app.state.fm.close()
+                await app.state.ai.close()
                 await app.state.catalogue.close()
                 await app.state.acoustic.close()
                 await app.state.devices.hub.close()
@@ -417,6 +429,18 @@ def create_app(settings: Settings | None = None, *, transport=None):
 
         lower_path = request.url.path.lower()
         query = {k.lower(): v for k, v in request.query_params.items()}
+        breaks = app.state.breaks
+        if request.method in ("GET", "HEAD") and breaks.known:
+            found = BREAK_AUDIO.match(lower_path)
+            if found and breaks.is_break(found[1]):
+                await app.state.jellyfin.identity(request)
+                path = await breaks.audio(found[1])
+                if path:
+                    return FileResponse(path, media_type="audio/mpeg",
+                                        headers={"Cache-Control": "private, max-age=86400"})
+            found = BREAK_IMAGE.match(lower_path)
+            if found and breaks.is_break(found[1]):
+                raise HTTPException(404, "A break has no picture")
         match = MIX_ROUTE.fullmatch(request.url.path) if request.method == "GET" else None
         if match and active():
             identity = await app.state.jellyfin.identity(request)
@@ -462,6 +486,18 @@ def create_app(settings: Settings | None = None, *, transport=None):
                                  "StartIndex": 0}, headers={"X-Medu-Source": result["source"],
                                                            "Cache-Control": "no-store"})
         payload = None
+        if (request.method == "POST" and lower_path in PLAYBACK and breaks.known
+                and request.headers.get("content-length", "").isdigit()
+                and 0 < int(request.headers["content-length"]) <= 65536):
+            # A break isn't a Jellyfin item: its playback reports stop here, and aren't
+            # listening history. Peek without consuming what goes on to Jellyfin.
+            body = await request.body()
+            try:
+                report = json.loads(body) if body else {}
+            except ValueError:
+                report = {}
+            if isinstance(report, dict) and breaks.is_break(str(report.get("ItemId") or "")):
+                return Response(status_code=204)
         if request.method == "POST" and lower_path in PLAYBACK:
             # Playback reports are small; all other bodies remain fully streaming.
             try:

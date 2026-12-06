@@ -27,7 +27,9 @@ import uuid
 from fastapi import HTTPException
 
 from .audiomuse import ProviderUnavailable
+from .breaks import ads_of, rj_of
 from .jellyfin import key, valid_id
+from .rj import LINK_KINDS
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,9 @@ DEFAULT_SONGS, MIN_SONGS, MAX_SONGS = 40, 5, 200
 SHORTEST, LONGEST = 30.0, 24 * 60 * 60.0
 # How many songs ahead the log is planned, and how long played entries are kept.
 AHEAD = 4
+# A station with breaks is planned at least this far ahead, so its rundown (songs, links,
+# ads) can be shown on the dashboard as it will really air.
+PLAN_SECONDS = 3600
 KEEP_SECONDS = 6 * 3600
 # A match below this share of the best score is a different sound (as vibe search).
 KEEP_RATIO = 0.6
@@ -59,6 +64,9 @@ MAX_STATION_SONGS = 1000
 DEFAULT_REFRESH_HOURS = 24
 # After a refresh that failed, the next try waits this long, twice as long each time.
 RETRY_SECONDS, RETRY_LONGEST = 15 * 60, 6 * 3600
+# Songs that sound like others: how many of them are asked for similar songs (a random lot,
+# a new one each time the songs are read).
+LIKE_SEEDS = 8
 
 
 def seconds(ticks):
@@ -102,6 +110,8 @@ def named(source):
     """A source in a message about it."""
     if source["type"] == "vibe":
         return f'The sound "{source["query"]}"'
+    if source["type"] == "like":
+        return f"Songs that sound like the {LISTS[source['of']][2]}s"
     return f"The {LISTS[source['type']][2]}s"
 
 
@@ -145,8 +155,10 @@ def _dial(frequency):
 
 
 class FM:
-    def __init__(self, catalogue, jellyfin, provider):
+    def __init__(self, catalogue, jellyfin, provider, breaks=None):
         self.catalogue, self.jellyfin, self.provider = catalogue, jellyfin, provider
+        self.breaks = breaks  # the RJ's links and the ads (see breaks.py), if set up
+        self.recommendations = None  # for songs that sound like others; set by the app
         self.locks = {}
         self.reading = {}     # station -> lock: its songs are read by one caller at a time
         self.refreshing = {}  # station -> the task reading its songs again by itself
@@ -215,6 +227,7 @@ class FM:
                 "next_refresh": int(due * 1000) if due is not None else None,
                 "refresh_error": state.get("error", "") if state.get("failures") else "",
                 "refresh_failed": int(state["tried"] * 1000) if state.get("failures") else None,
+                "rj": rj_of(data), "ads": ads_of(data),
             })
         return out
 
@@ -277,6 +290,9 @@ class FM:
         if kind == "vibe":
             items = await self._vibe(identity, source, library, vary)
             most = source.get("size", DEFAULT_SONGS)
+        elif kind == "like":
+            names, items = await self._like(identity, source, library)
+            most = source.get("size", DEFAULT_SONGS)
         else:
             names, items = await self._listed(identity, source, library)
             most = MAX_SONGS if LISTS[kind][1] else MAX_STATION_SONGS
@@ -288,9 +304,9 @@ class FM:
                 continue
             seen.add(recording)
             songs.append([item["Id"], min(length, LONGEST), recording[1], recording[0]])
-            if kind == "vibe" and len(songs) >= most:
+            if kind in ("vibe", "like") and len(songs) >= most:
                 break
-        if len(songs) < (MIN_SONGS if kind == "vibe" else 1):
+        if len(songs) < (MIN_SONGS if kind in ("vibe", "like") else 1):
             raise HTTPException(422, {
                 "song": "That song can't be found, or Jellyfin doesn't know its length.",
                 "playlist": "Those playlists have no songs that can go on air.",
@@ -299,6 +315,8 @@ class FM:
                 "album": "Those albums have no songs that can go on air.",
                 "vibe": f"Only {len(songs)} songs match that sound; it takes at least "
                         f"{MIN_SONGS}. Try other words or another library.",
+                "like": f"Only {len(songs)} songs sound like those; it takes at least "
+                        f"{MIN_SONGS}. Pick more, or another library.",
             }[kind])
         return {"songs": self._sample(songs, most), "names": names}
 
@@ -341,6 +359,40 @@ class FM:
                 ids = self._sample(ids, MAX_STATION_SONGS)
             items = await self.jellyfin.hydrate(identity, ids, library)
         return names, items
+
+    async def _like(self, identity, source, library):
+        """Songs that sound like the songs of some picks (songs, playlists, artists, albums,
+        genres): a random lot of those songs are each asked for similar ones (AudioMuse,
+        else MĒDU's own analysis, else Jellyfin's instant mix), and the songs similar to
+        the most of them come first. With `include`, the picks' own songs are mixed in."""
+        if not self.recommendations:
+            raise HTTPException(503, "Songs that sound like others aren't available here")
+        names, seeds = await self._listed(identity, {"type": source["of"],
+                                                     "ids": source["ids"]}, library)
+        seeds = [i for i in seeds if i.get("Id") and i.get("Type", "Audio") == "Audio"]
+        if not seeds:
+            raise HTTPException(422, "Those picks have no songs to sound like.")
+        size = source.get("size", DEFAULT_SONGS)
+        chosen = self.rng.sample(seeds, min(LIKE_SEEDS, len(seeds)))
+        votes, found = {}, {}
+        for seed in chosen:
+            try:
+                result = await self.recommendations.similar(
+                    identity, seed["Id"], limit=max(20, size), library_id=library,
+                    record_exposure=False)
+            except HTTPException:
+                continue
+            for rank, item in enumerate(result.get("items", [])):
+                found.setdefault(key(item["Id"]), item)
+                votes[key(item["Id"])] = votes.get(key(item["Id"]), 0) + 1 / (1 + rank / 10)
+        mine = {key(i["Id"]) for i in seeds}
+        ranked = sorted((i for k, i in found.items() if k not in mine),
+                        key=lambda i: -votes[key(i["Id"])])
+        if source.get("include"):
+            own = self.rng.sample(seeds, min(len(seeds), max(1, size // 3)))
+            ranked = [x for pair in zip(own, ranked) for x in pair] + ranked[len(own):] \
+                + own[len(ranked):]
+        return names, ranked
 
     async def _vibe(self, identity, data, library, vary):
         size = data.get("size", DEFAULT_SONGS)
@@ -396,8 +448,8 @@ class FM:
                 songs = self._songs(parts)
                 state = json.dumps(self._read(parts))
                 self._replan(station_id)
-            elif old.get("order") != data.get("order"):
-                self._replan(station_id)
+            elif any(old.get(k) != new.get(k) for k in ("order", "rj", "ads")):
+                self._replan(station_id)  # its breaks are planned again too
             with self.catalogue.db() as db:
                 db.execute("UPDATE fm_stations SET data=?, songs=?, updated=?, state=? WHERE id=?",
                            (json.dumps(data), json.dumps(songs), self.clock(), state,
@@ -473,14 +525,18 @@ class FM:
                        (json.dumps(state), station_id))
 
     async def settle(self):
-        """Wait for the refreshes under way (for tests)."""
+        """Wait for the refreshes under way, and the breaks being made (for tests)."""
         await asyncio.gather(*list(self.refreshing.values()), return_exceptions=True)
+        if self.breaks:
+            await self.breaks.settle()
 
     async def close(self):
         tasks = list(self.refreshing.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self.breaks:
+            await self.breaks.close()
 
     def delete(self, station_id):
         self._row(station_id)
@@ -490,12 +546,16 @@ class FM:
         with self.catalogue.db() as db:
             db.execute("DELETE FROM fm_stations WHERE id=?", (station_id,))
             db.execute("DELETE FROM fm_log WHERE station_id=?", (station_id,))
+            if self.breaks:
+                self.breaks.forget(db, station_id)
 
     def _replan(self, station_id):
         """Keep the song on air; forget what was planned after it."""
         with self.catalogue.db() as db:
             db.execute("DELETE FROM fm_log WHERE station_id=? AND start>?",
                        (station_id, self.clock()))
+            if self.breaks:
+                self.breaks.forget(db, station_id, after=self.clock())
 
     # ------------------------------------------------------------------ the clock
 
@@ -514,29 +574,68 @@ class FM:
         return self.rng.choice(varied)
 
     def schedule(self, station_id):
-        """What is on air now and next: [(start, item_id, seconds)], the first one playing."""
+        """What is on air now and next: [(start, item_id, seconds)], the first one playing.
+        A station with an RJ or ads has breaks between its songs (see breaks.py): entries
+        whose item is a break's id."""
         row = self._row(station_id)
         songs = json.loads(row["songs"])
-        order = json.loads(row["data"]).get("order", "shuffle")
+        data = settings_of(json.loads(row["data"]))
+        order = data.get("order", "shuffle")
+        rj, ads = rj_of(data), ads_of(data)
+        breaks = self.breaks
         now = self.clock()
         with self.catalogue.db() as db:
             db.execute("DELETE FROM fm_log WHERE station_id=? AND start+seconds<?",
                        (station_id, now - KEEP_SECONDS))
+            if breaks:
+                breaks.forget(db, station_id, before=now - KEEP_SECONDS)
+            kinds = breaks.ids(db, station_id) if breaks else {}
+            talk = bool(breaks and rj["enabled"] and breaks.can_talk(rj))
+            adverts = bool(breaks and ads["enabled"])
             log = [tuple(r) for r in db.execute(
                 "SELECT start, item_id, seconds FROM fm_log WHERE station_id=? ORDER BY start",
                 (station_id,))]
+
+            def played():
+                return [e for e in log if key(e[1]) not in kinds]
+
+            def since(kind):
+                """The songs since the last break of `kind` (all of them if none)."""
+                run = []
+                for entry in reversed(log):
+                    if kinds.get(key(entry[1])) == kind:
+                        break
+                    if key(entry[1]) not in kinds:
+                        run.append(entry[1])
+                return run[::-1]
+
             added = []
+
+            def add(entry):
+                log.append(entry)
+                added.append(entry)
+
             if not log or log[-1][0] + log[-1][2] <= now:
                 # Off air since it was last asked about: back on air in the middle of a song.
-                song = self._next_song(songs, [] if order == "in_order" else log, order)
-                entry = (now - self.rng.uniform(0, song[1] * 0.85), song[0], song[1])
-                log.append(entry)
-                added.append(entry)
-            while sum(1 for e in log if e[0] + e[2] > now) < AHEAD + 1:
-                song = self._next_song(songs, log, order)
-                entry = (log[-1][0] + log[-1][2], song[0], song[1])
-                log.append(entry)
-                added.append(entry)
+                song = self._next_song(songs, [] if order == "in_order" else played(), order)
+                add((now - self.rng.uniform(0, song[1] * 0.85), song[0], song[1]))
+            horizon = now + (PLAN_SECONDS if talk or adverts else 0)
+            while (sum(1 for e in played() if e[0] + e[2] > now) < AHEAD + 1
+                   or log[-1][0] + log[-1][2] < horizon):
+                song = self._next_song(songs, played(), order)
+                if adverts and len(since("ad")) >= ads["every"]:
+                    recent = breaks.recent_ads(db, station_id)
+                    for ad_id, length in breaks.plan_ads(db, station_id,
+                                                          log[-1][0] + log[-1][2], ads, recent):
+                        kinds[ad_id] = "ad"
+                        add((log[-1][0] + log[-1][2], ad_id, length))
+                if talk and len(since("link")) >= rj["every"]:
+                    link_id, length = breaks.plan_link(
+                        db, station_id, log[-1][0] + log[-1][2], rj, since("link"), song[0],
+                        breaks.last_kind(db, station_id))
+                    kinds[link_id] = "link"
+                    add((log[-1][0] + log[-1][2], link_id, length))
+                add((log[-1][0] + log[-1][2], song[0], song[1]))
             db.executemany("INSERT OR REPLACE INTO fm_log VALUES (?, ?, ?, ?)",
                            [(station_id, *e) for e in added])
         return [e for e in log if e[0] + e[2] > now]
@@ -553,18 +652,77 @@ class FM:
             self.keep_fresh(identity, [self._row(station_id)])
         async with self.locks.setdefault(station_id, asyncio.Lock()):
             entries = self.schedule(station_id)
+        row = self._row(station_id)
+        data = settings_of(json.loads(row["data"]))
+        breaks = self.breaks
+        if breaks:
+            breaks.make_links(identity, station_id, data)
+        songs = [e[1] for e in entries if not (breaks and breaks.is_break(e[1]))]
         # The whole plan is looked at whatever `ahead` is, so a station doesn't come and go
         # from a listener's list with each song they can't see.
-        items = await self.jellyfin.hydrate(identity, [e[1] for e in entries])
+        items = await self.jellyfin.hydrate(identity, songs)
         visible = {key(i["Id"]): i for i in items}
+        if breaks:
+            for entry in entries:
+                if breaks.is_break(entry[1]):
+                    visible[key(entry[1])] = breaks.item(entry[1], data)
         heard = [{"item": visible[key(e[1])], "start": int(e[0] * 1000), "seconds": e[2]}
                  for e in entries if key(e[1]) in visible]
-        if not heard:
+        if not any(key(e[1]) in visible for e in entries if e[1] in songs):
             return None  # not in a library this listener can see
-        station = self._describe(self._row(station_id))
+        station = self._describe(row)
         station["now"], station["next"] = heard[0], heard[1:ahead + 1]
         station["server_time"] = int(self.clock() * 1000)
         return station
+
+    async def rundown(self, identity, station_id):
+        """The station's schedule as it will air, for the dashboard: every song, link and ad
+        from the one on air to the end of the plan (an hour or more with breaks), with
+        their times."""
+        async with self.locks.setdefault(station_id, asyncio.Lock()):
+            entries = self.schedule(station_id)
+        breaks = self.breaks
+        made = {b["id"]: b for b in breaks.describe(station_id, self.clock())} if breaks else {}
+        found = {key(i["Id"]): i for i in await self.jellyfin.hydrate(
+            identity, [e[1] for e in entries if key(e[1]) not in made])}
+        rows = []
+        for start, item_id, length in entries:
+            row = {"start": int(start * 1000), "seconds": length, "id": item_id}
+            info = made.get(key(item_id))
+            if info:
+                row.update(type=info["kind"], status=info["status"], text=info["text"],
+                           error=info["error"])
+                if info["kind"] == "link":
+                    row.update(kind=info["link"], label=LINK_KINDS.get(info["link"], ("",))[0])
+                else:
+                    item = breaks.item(item_id, {})
+                    row.update(title=item["Name"])
+            else:
+                item = found.get(key(item_id)) or {}
+                row.update(type="song", title=item.get("Name") or "(not visible to you)",
+                           artist=", ".join(item.get("Artists") or []),
+                           album=item.get("Album") or "")
+            rows.append(row)
+        station = self._describe(self._row(station_id), admin=True)
+        return {"station": station, "entries": rows, "server_time": int(self.clock() * 1000)}
+
+    async def sample(self, identity, station_id, kind=None):
+        """A link for the station written and spoken now, about the song on air and the next
+        one, to hear how its RJ sounds. Nothing goes on air."""
+        if not self.breaks:
+            raise HTTPException(503, "The RJ isn't available on this server")
+        async with self.locks.setdefault(station_id, asyncio.Lock()):
+            entries = self.schedule(station_id)
+        data = settings_of(json.loads(self._row(station_id)["data"]))
+        rj = rj_of(data)
+        songs = [e[1] for e in entries if not self.breaks.is_break(e[1])]
+        kind = kind or self.breaks.next_kind(rj, None)
+        name = f"samples/{uuid.uuid4().hex}.mp3"
+        text, _ = await self.breaks.link(identity, data, {
+            "kind": kind, "before": songs[:1], "after": songs[1] if len(songs) > 1 else None},
+            float(rj["seconds"]), name)
+        return {"text": text, "kind": kind,
+                "audio": f"/backend/v1/admin/fm/{name}"}
 
     async def listing(self, identity):
         """Every station this listener can hear, with what's on air now and next."""

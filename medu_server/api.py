@@ -15,6 +15,7 @@ from .audiomuse import ProviderUnavailable
 from .devices import client_info
 from .fm import DEFAULT_REFRESH_HOURS
 from .jellyfin import key, valid_id
+from .rj import ENGINES, LANGUAGES, LINK_KINDS, STYLES
 
 router = APIRouter(prefix="/backend")
 
@@ -578,9 +579,13 @@ JellyfinId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
 
 class Source(Input):
     """One place a station's songs come from: a sound (`type` "vibe": `query`, `steering`,
-    `size` songs), or Jellyfin playlists, artists, genres, albums or single songs (`type`
+    `size` songs), songs that sound like some picks (`type` "like": `of` "song", "playlist",
+    "artist", "genre" or "album", their `ids`, `size` songs, and with `include` the picks'
+    own songs too), or Jellyfin playlists, artists, genres, albums or single songs (`type`
     "playlist", "artist", "genre", "album", "song": their `ids`)."""
-    type: Literal["vibe", "playlist", "artist", "genre", "album", "song"]
+    type: Literal["vibe", "like", "playlist", "artist", "genre", "album", "song"]
+    of: Literal["song", "playlist", "artist", "genre", "album"] = "song"
+    include: bool = False
     query: str = Field(default="", max_length=500)
     steering: list[Steer] = Field(default_factory=list, max_length=10)
     size: int = Field(default=40, ge=5, le=200)
@@ -592,9 +597,40 @@ class Source(Input):
                 raise HTTPException(422, "Describe the station's sound.")
             return {"type": "vibe", "query": self.query, "size": self.size,
                     "steering": [term.model_dump() for term in self.steering]}
+        if self.type == "like":
+            if not self.ids:
+                raise HTTPException(422, f"Pick at least one {self.of} to sound like.")
+            return {"type": "like", "of": self.of, "ids": list(dict.fromkeys(self.ids)),
+                    "size": self.size, "include": self.include}
         if not self.ids:
             raise HTTPException(422, f"Pick at least one {self.type}.")
         return {"type": self.type, "ids": list(dict.fromkeys(self.ids))}
+
+
+class Jockey(Input):
+    """A station's radio jockey: who they are, how they talk, the kinds of link they do, a
+    link after every `every` songs, each `seconds` long, spoken in `voice_id`'s voice."""
+    enabled: bool = False
+    name: str = Field(default="", max_length=60)
+    style: Literal[tuple(STYLES)] = "classic"
+    persona: str = Field(default="", max_length=500)
+    kinds: list[Literal[tuple(LINK_KINDS)]] = Field(
+        default_factory=lambda: ["link", "that_was", "coming_up", "station_id", "time_check"],
+        min_length=1, max_length=len(LINK_KINDS))
+    every: int = Field(default=2, ge=1, le=6)
+    seconds: int = Field(default=15, ge=6, le=60)
+    voice_id: str = Field(default="", pattern=r"^[0-9a-f]{0,32}$")
+    language: Literal[tuple(LANGUAGES)] = "English"
+
+
+class StationAds(Input):
+    """A station's ad breaks: after every `every` songs, `per_break` ads from `ids` (all
+    ads if empty)."""
+    enabled: bool = False
+    every: int = Field(default=4, ge=1, le=12)
+    per_break: int = Field(default=2, ge=1, le=3)
+    ids: list[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]] = Field(
+        default_factory=list, max_length=100)
 
 
 class Station(Input):
@@ -617,6 +653,8 @@ class Station(Input):
     size: int = Field(default=40, ge=5, le=200)
     playlist_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,128}$")
     item_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,128}$")
+    rj: Jockey = Field(default_factory=Jockey)
+    ads: StationAds = Field(default_factory=StationAds)
 
     def settings(self):
         sources = self.sources
@@ -627,11 +665,202 @@ class Station(Input):
         data = {name: getattr(self, name) for name in (
             "name", "frequency", "description", "order", "library_id", "refresh_hours")}
         data["sources"] = [source.settings() for source in sources]
+        data["rj"] = self.rj.model_dump()
+        data["ads"] = self.ads.model_dump()
+        data["ads"]["ids"] = list(dict.fromkeys(self.ads.ids))
         if all(source.type == "song" for source in sources):
             data["refresh_hours"] = 0
         elif self.refresh_hours is None:
             data["refresh_hours"] = DEFAULT_REFRESH_HOURS
         return data
+
+
+# ---------------------------------------------------------------------- FM: AI (RJ and ads)
+
+class Connection(Input):
+    url: str = Field(default="", max_length=500, pattern=r"^(https?://\S+)?$")
+    model: str = Field(default="", max_length=200)
+    key: str = Field(default="", max_length=500)
+    clear_key: bool = False
+
+
+class ComfyConnection(Input):
+    url: str = Field(default="", max_length=500, pattern=r"^(https?://\S+)?$")
+    keep_loaded: bool = True
+
+
+class SearchConnection(Input):
+    provider: Literal["", "searxng", "brave"] = ""
+    url: str = Field(default="", max_length=500, pattern=r"^(https?://\S+)?$")
+    key: str = Field(default="", max_length=500)
+    clear_key: bool = False
+
+
+class AISettings(Input):
+    """How MĒDU FM reaches its AI: `llm`, an OpenAI-compatible server (address, model, key)
+    that writes what the RJ says and the ads; `comfyui`, which speaks it; `search`, the web
+    search that ads (and artist stories) can use. A key left empty keeps the stored one."""
+    llm: Connection | None = None
+    comfyui: ComfyConnection | None = None
+    search: SearchConnection | None = None
+
+
+@router.get("/v1/admin/fm/ai")
+async def fm_ai(request: Request):
+    """The AI settings (keys only as `key_set`), the voices, and the choices there are."""
+    await who(request, admin=True)
+    return request.app.state.ai.public()
+
+
+@router.put("/v1/admin/fm/ai")
+async def fm_ai_save(request: Request, body: AISettings):
+    await who(request, admin=True)
+    return request.app.state.ai.save(body.model_dump(exclude_none=True))
+
+
+@router.post("/v1/admin/fm/ai/check")
+async def fm_ai_check(request: Request):
+    """Try each connection: the speech models ComfyUI has (and which MĒDU recommends), a
+    word from the language model, a web search."""
+    await who(request, admin=True)
+    return await request.app.state.ai.check()
+
+
+class Voice(Input):
+    """A voice for an RJ or for ads, designed from `description` with `engine`."""
+    name: str = Field(min_length=1, max_length=60)
+    description: str = Field(min_length=10, max_length=1000)
+    engine: Literal[tuple(ENGINES)] = "qwen"
+    language: Literal[tuple(LANGUAGES)] = "English"
+
+
+VOICE_ID = PathParam(pattern=r"^[0-9a-f]{32}$")
+
+
+@router.post("/v1/admin/fm/voices", status_code=201)
+async def fm_voice_create(request: Request, body: Voice):
+    """Design a new voice in ComfyUI (this takes from a few seconds to a couple of minutes
+    when the model has to load). Its sample is at `/v1/admin/fm/voices/{id}/audio`."""
+    await who(request, admin=True)
+    return await request.app.state.ai.make_voice(**body.model_dump())
+
+
+@router.put("/v1/admin/fm/voices/{voice_id}")
+async def fm_voice_remake(request: Request, body: Voice, voice_id: str = VOICE_ID):
+    """Design the voice again (from its new description): links and ads already made keep
+    the old voice."""
+    await who(request, admin=True)
+    if not request.app.state.ai.voice(voice_id):
+        raise HTTPException(404, "No such voice")
+    return await request.app.state.ai.make_voice(**body.model_dump(), voice_id=voice_id)
+
+
+@router.delete("/v1/admin/fm/voices/{voice_id}", status_code=204)
+async def fm_voice_delete(request: Request, voice_id: str = VOICE_ID):
+    await who(request, admin=True)
+    request.app.state.ai.delete_voice(voice_id)
+
+
+@router.get("/v1/admin/fm/voices/{voice_id}/audio")
+async def fm_voice_audio(request: Request, voice_id: str = VOICE_ID):
+    await who(request, admin=True)
+    return FileResponse(request.app.state.ai.voice_audio(voice_id), media_type="audio/mpeg")
+
+
+class Sample(Input):
+    kind: Literal[tuple(LINK_KINDS)] | None = None
+
+
+@router.post("/v1/admin/fm/{station_id}/sample")
+async def fm_sample(request: Request, body: Sample, station_id: str = FM_ID):
+    """Write and speak a link for this station now, about what is on air: `{text, kind,
+    audio}` (the audio's URL). Nothing goes on air."""
+    identity = await who(request, admin=True)
+    return await request.app.state.fm.sample(identity, station_id, body.kind)
+
+
+@router.get("/v1/admin/fm/samples/{name}")
+async def fm_sample_audio(request: Request,
+                          name: str = PathParam(pattern=r"^[0-9a-f]{32}\.mp3$")):
+    await who(request, admin=True)
+    path = request.app.state.ai.audio_dir / "samples" / name
+    if not path.is_file():
+        raise HTTPException(404, "No such sample")
+    return FileResponse(path, media_type="audio/mpeg")
+
+
+class Ad(Input):
+    """An ad: `kind` "script" (`text`, spoken as written, or polished by the language model
+    with `rewrite`), "search" (`query` searched on the web, and a `brief`; the language model
+    writes the ad from what is found, again every `refresh_days`) or "audio" (a file sent to
+    `/v1/admin/fm/ads/{id}/audio`). Spoken in `voice_id`'s voice, about `seconds` long."""
+    name: str = Field(min_length=1, max_length=80)
+    kind: Literal["script", "search", "audio"] = "script"
+    text: str = Field(default="", max_length=2000)
+    rewrite: bool = False
+    query: str = Field(default="", max_length=300)
+    brief: str = Field(default="", max_length=1000)
+    voice_id: str = Field(default="", pattern=r"^[0-9a-f]{0,32}$")
+    language: Literal[tuple(LANGUAGES)] = "English"
+    seconds: int = Field(default=20, ge=10, le=60)
+    refresh_days: int = Field(default=7, ge=0, le=365)
+    enabled: bool = True
+
+
+AD_ID = PathParam(pattern=r"^[0-9a-f]{32}$")
+
+
+@router.get("/v1/admin/fm/ads")
+async def fm_ads(request: Request):
+    """The ad library: each ad with its `status` (new, ready, failed), the `script` it was
+    made from, the web pages a search ad used (`sources`), its `length` in seconds."""
+    await who(request, admin=True)
+    return {"ads": request.app.state.breaks.ads()}
+
+
+@router.post("/v1/admin/fm/ads", status_code=201)
+async def fm_ad_create(request: Request, body: Ad):
+    """A new ad; a written or search ad is made in the background (see its `status`)."""
+    await who(request, admin=True)
+    return request.app.state.breaks.create_ad(body.model_dump())
+
+
+@router.put("/v1/admin/fm/ads/{ad_id}")
+async def fm_ad_update(request: Request, body: Ad, ad_id: str = AD_ID):
+    await who(request, admin=True)
+    return request.app.state.breaks.update_ad(ad_id, body.model_dump())
+
+
+@router.delete("/v1/admin/fm/ads/{ad_id}", status_code=204)
+async def fm_ad_delete(request: Request, ad_id: str = AD_ID):
+    await who(request, admin=True)
+    request.app.state.breaks.delete_ad(ad_id)
+
+
+@router.post("/v1/admin/fm/ads/{ad_id}/make", status_code=202)
+async def fm_ad_make(request: Request, ad_id: str = AD_ID):
+    """Make the ad again now: write it again (a search ad searches again) and speak it."""
+    await who(request, admin=True)
+    breaks = request.app.state.breaks
+    breaks._ad(ad_id)
+    breaks.make_ad(ad_id)
+    return breaks.ad_out(breaks._ad(ad_id))
+
+
+@router.post("/v1/admin/fm/ads/{ad_id}/audio")
+async def fm_ad_upload(request: Request, ad_id: str = AD_ID):
+    """An uploaded ad's audio: the file as the request body (any format FFmpeg reads)."""
+    await who(request, admin=True)
+    data = await request.body()
+    if not data or len(data) > 50 * 1024 * 1024:
+        raise HTTPException(422, "Send an audio file of up to 50 MB.")
+    return await request.app.state.breaks.upload_ad(ad_id, data)
+
+
+@router.get("/v1/admin/fm/ads/{ad_id}/audio")
+async def fm_ad_audio(request: Request, ad_id: str = AD_ID):
+    await who(request, admin=True)
+    return FileResponse(request.app.state.breaks.ad_audio(ad_id), media_type="audio/mpeg")
 
 
 @router.get("/v1/fm")
@@ -685,3 +914,12 @@ async def fm_refresh(request: Request, station_id: str = FM_ID):
 async def fm_delete(request: Request, station_id: str = FM_ID):
     await who(request, admin=True)
     request.app.state.fm.delete(station_id)
+
+
+@router.get("/v1/admin/fm/{station_id}/rundown")
+async def fm_rundown(request: Request, station_id: str = FM_ID):
+    """The station's schedule as it will air: `{station, entries: [{type: "song", "link" or
+    "ad", start (ms, server time), seconds, ...}], server_time}`. A song has `title`,
+    `artist`, `album`; a link its `kind` and `label`, `status` (planned, making, ready,
+    failed), the `text` once written and any `error`; an ad its `title` and `text`."""
+    return await request.app.state.fm.rundown(await who(request, admin=True), station_id)

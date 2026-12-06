@@ -1,0 +1,542 @@
+"""Breaks on MĒDU FM: the radio jockey's links and the ads, between the songs.
+
+A break sits in a station's playout log like a song, with an id of its own (32 hex
+characters, like a Jellyfin id) and a length. The apps play it as a track: the gateway
+answers for its audio (see `audio`).
+
+- A **link** is planned with a fixed length when the log is extended, minutes before it airs.
+  Then, in the background, a language model writes it and ComfyUI speaks it, fitted to that
+  length exactly. One that isn't ready when it airs is silence.
+- An **ad** comes from the ad library. Ads don't depend on the songs around them, so each is
+  made once (and again when it changes, or when its web search is due again) and airs at its
+  real length.
+"""
+import asyncio
+import hashlib
+import json
+import logging
+import random
+import time
+import uuid
+
+from fastapi import HTTPException
+
+from .jellyfin import key
+from .rj import LINK_KINDS, words_for
+
+logger = logging.getLogger(__name__)
+
+# How long to wait for a link still being made when an app asks for it.
+WAIT_SECONDS = 25
+# Tries at a link that comes out too long or too short for its slot.
+TRIES = 3
+AD_SECONDS = (10, 60)
+# Links are made only when they are this close to airing and someone is listening.
+MAKE_AHEAD = 20 * 60
+
+
+def rj_of(data):
+    """A station's radio jockey settings, with defaults."""
+    rj = dict(data.get("rj") or {})
+    rj.setdefault("enabled", False)
+    rj.setdefault("name", "")
+    rj.setdefault("style", "classic")
+    rj.setdefault("persona", "")
+    rj.setdefault("kinds", ["link", "that_was", "coming_up", "station_id", "time_check"])
+    rj.setdefault("every", 2)
+    rj.setdefault("seconds", 15)
+    rj.setdefault("voice_id", "")
+    rj.setdefault("language", "English")
+    return rj
+
+
+def ads_of(data):
+    ads = dict(data.get("ads") or {})
+    ads.setdefault("enabled", False)
+    ads.setdefault("every", 4)
+    ads.setdefault("per_break", 2)
+    ads.setdefault("ids", [])
+    return ads
+
+
+def version_of(ad):
+    """What an ad's audio depends on: a new one is made when it changes."""
+    data = {k: ad.get(k) for k in ("kind", "text", "rewrite", "query", "brief", "voice_id",
+                                   "language", "seconds", "upload")}
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
+
+
+FILLERS = ["Thanks for spending your time with us.", "Stay right here, there's plenty more "
+           "coming up.", "Great music, all day and all night.", "Turn it up a little.",
+           "Good to have you with us.", "Don't go anywhere."]
+
+
+def fallback_link(station, before, after, seconds=0):
+    """What the RJ says when the language model can't be reached: names and the station,
+    and station lines to fill about `seconds`."""
+    where = " ".join(filter(None, [station.get("frequency"), station.get("name")]))
+    said = []
+    if before:
+        song = before[-1]
+        said.append(f"That was {song.get('Name')} by "
+                    f"{', '.join(song.get('Artists') or [song.get('AlbumArtist') or ''])}.")
+    if after:
+        said.append(f"Coming up, {after.get('Name')} by "
+                    f"{', '.join(after.get('Artists') or [after.get('AlbumArtist') or ''])}.")
+    said.append(f"You're listening to {where}.")
+    fillers = iter(random.sample(FILLERS, len(FILLERS)))
+    while len(" ".join(said).split()) < words_for(seconds) * 0.75:
+        line = next(fillers, None)
+        if not line:
+            break
+        said.insert(len(said) - 1, line)
+    return " ".join(said)
+
+
+class Breaks:
+    def __init__(self, catalogue, jellyfin, ai):
+        self.catalogue, self.jellyfin, self.ai = catalogue, jellyfin, ai
+        self.tasks = {}        # break or ad id -> the task making it
+        self.rng = random.Random()
+        self.clock = time.time  # tests move it (FM shares its clock)
+        with catalogue.db() as db:
+            db.executescript("""
+                -- kind: link or ad. data: what a link is about, or which ad. status:
+                -- planned, making, ready, failed. path: its MP3 once ready.
+                CREATE TABLE IF NOT EXISTS fm_breaks (
+                    id TEXT PRIMARY KEY, station_id TEXT NOT NULL, kind TEXT NOT NULL,
+                    start REAL NOT NULL, seconds REAL NOT NULL, data TEXT NOT NULL,
+                    status TEXT NOT NULL, path TEXT NOT NULL DEFAULT '',
+                    text TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS fm_breaks_station ON fm_breaks(station_id, start);
+                -- data: the ad's settings; state: {status, version, text, sources, seconds,
+                -- path, made, error}
+                CREATE TABLE IF NOT EXISTS fm_ads (
+                    id TEXT PRIMARY KEY, data TEXT NOT NULL, state TEXT NOT NULL,
+                    created REAL NOT NULL, updated REAL NOT NULL
+                );
+            """)
+            self.known = {key(r[0]) for r in db.execute("SELECT id FROM fm_breaks")}
+
+    @property
+    def audio_dir(self):
+        return self.ai.audio_dir
+
+    # ------------------------------------------------------------------ planning
+
+    def is_break(self, item_id):
+        return key(item_id) in self.known
+
+    def ids(self, db, station_id):
+        """The station's breaks: {id: kind}."""
+        return {key(r[0]): r[1] for r in db.execute(
+            "SELECT id, kind FROM fm_breaks WHERE station_id=?", (station_id,))}
+
+    def can_talk(self, rj):
+        """Whether a station's RJ can go on air: there is a voice to speak with."""
+        voice = self.ai.voice(rj.get("voice_id")) if rj.get("voice_id") else None
+        return bool((voice and voice.get("ready")) or self.ai.default_voice()) \
+            and bool(self.ai.settings()["comfyui"]["url"])
+
+    def next_kind(self, rj, last_kind):
+        kinds = [k for k in rj["kinds"] if k in LINK_KINDS] or ["link"]
+        fresh = [k for k in kinds if k != last_kind] or kinds
+        return self.rng.choice(fresh)
+
+    def plan_link(self, db, station_id, start, rj, before, after, last_kind):
+        """A link in the log at `start`: its (id, seconds). `before`: the songs played since
+        the last link (ids, oldest first); `after`: the next song's id."""
+        break_id = uuid.uuid4().hex
+        seconds = float(rj["seconds"])
+        data = {"kind": self.next_kind(rj, last_kind), "before": before[-4:], "after": after}
+        db.execute("INSERT INTO fm_breaks (id, station_id, kind, start, seconds, data, status) "
+                   "VALUES (?, ?, 'link', ?, ?, ?, 'planned')",
+                   (break_id, station_id, start, seconds, json.dumps(data)))
+        self.known.add(break_id)
+        return break_id, seconds
+
+    def plan_ads(self, db, station_id, start, ads, recent):
+        """The ads of an ad break starting at `start`: [(id, seconds)], none if no ad is
+        ready. `recent`: ad ids heard lately, played again only if there is nothing else."""
+        ready = [a for a in self._ads(db) if a["state"].get("status") == "ready"
+                 and a["data"].get("enabled", True)
+                 and (not ads["ids"] or a["id"] in ads["ids"])]
+        fresh = [a for a in ready if a["id"] not in recent]
+        pool = fresh + [a for a in ready if a["id"] in recent and a not in fresh]
+        chosen = (self.rng.sample(fresh, min(len(fresh), ads["per_break"]))
+                  if len(fresh) >= ads["per_break"] else pool[:ads["per_break"]])
+        out = []
+        for ad in chosen:
+            break_id = uuid.uuid4().hex
+            seconds = float(ad["state"]["seconds"])
+            db.execute("INSERT INTO fm_breaks (id, station_id, kind, start, seconds, data, "
+                       "status, path, text) VALUES (?, ?, 'ad', ?, ?, ?, 'ready', ?, ?)",
+                       (break_id, station_id, start, seconds,
+                        json.dumps({"ad": ad["id"], "name": ad["data"]["name"]}),
+                        ad["state"]["path"], ad["state"].get("text", "")))
+            self.known.add(break_id)
+            out.append((break_id, seconds))
+            start += seconds
+        return out
+
+    def recent_ads(self, db, station_id):
+        rows = db.execute("SELECT data FROM fm_breaks WHERE station_id=? AND kind='ad' "
+                          "ORDER BY start DESC LIMIT 6", (station_id,))
+        return {json.loads(r[0]).get("ad") for r in rows}
+
+    def last_kind(self, db, station_id):
+        row = db.execute("SELECT data FROM fm_breaks WHERE station_id=? AND kind='link' "
+                         "ORDER BY start DESC LIMIT 1", (station_id,)).fetchone()
+        return json.loads(row[0]).get("kind") if row else None
+
+    def forget(self, db, station_id, after=None, before=None):
+        """Remove a station's breaks starting after `after`, or ending before `before`, or
+        all of them; their links' audio too."""
+        where, args = "station_id=?", [station_id]
+        if after is not None:
+            where += " AND start>?"
+            args.append(after)
+        if before is not None:
+            where += " AND start+seconds<?"
+            args.append(before)
+        rows = db.execute(f"SELECT id, kind, path FROM fm_breaks WHERE {where}",
+                          args).fetchall()
+        for row in rows:
+            self.known.discard(key(row[0]))
+            task = self.tasks.pop(row[0], None)
+            if task:
+                task.cancel()
+            if row[1] == "link" and row[2]:
+                (self.audio_dir / row[2]).unlink(missing_ok=True)
+        db.execute(f"DELETE FROM fm_breaks WHERE {where}", args)
+
+    # ------------------------------------------------------------------ links
+
+    def make_links(self, identity, station_id, station):
+        """Start making the station's planned links, in the background."""
+        with self.catalogue.db() as db:
+            rows = db.execute("SELECT id FROM fm_breaks WHERE station_id=? AND kind='link' "
+                              "AND status='planned' AND start<?",
+                              (station_id, self.clock() + MAKE_AHEAD)).fetchall()
+        for row in rows:
+            if row[0] not in self.tasks:
+                self.tasks[row[0]] = asyncio.create_task(
+                    self._make_link(identity, row[0], station))
+
+    def _set(self, break_id, **values):
+        names = ", ".join(f"{k}=?" for k in values)
+        with self.catalogue.db() as db:
+            db.execute(f"UPDATE fm_breaks SET {names} WHERE id=?", (*values.values(), break_id))
+
+    async def _make_link(self, identity, break_id, station):
+        try:
+            with self.catalogue.db() as db:
+                row = db.execute("SELECT * FROM fm_breaks WHERE id=?", (break_id,)).fetchone()
+            if not row:
+                return
+            self._set(break_id, status="making")
+            text, path = await self.link(identity, station, json.loads(row["data"]),
+                                         row["seconds"], f"links/{break_id}.mp3")
+            with self.catalogue.db() as db:
+                if db.execute("SELECT 1 FROM fm_breaks WHERE id=?", (break_id,)).fetchone():
+                    db.execute("UPDATE fm_breaks SET status='ready', path=?, text=? WHERE id=?",
+                               (path, text, break_id))
+                else:  # replanned meanwhile
+                    (self.audio_dir / path).unlink(missing_ok=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            known = isinstance(error, HTTPException) and isinstance(error.detail, str)
+            if not known:
+                logger.exception("Could not make FM link %s", break_id)
+            else:
+                logger.warning("Could not make FM link %s: %s", break_id, error.detail)
+            self._set(break_id, status="failed",
+                      error=error.detail if known else "The link couldn't be made.")
+        finally:
+            self.tasks.pop(break_id, None)
+
+    async def link(self, identity, station, data, seconds, name):
+        """Write and speak one link into audio/`name`, fitted to `seconds`: (text, name)."""
+        rj = rj_of(station)
+        voice = (self.ai.voice(rj["voice_id"]) if rj["voice_id"] else None) \
+            or self.ai.default_voice()
+        if not voice or not voice.get("ready"):
+            raise HTTPException(409, "Make a voice for the RJ first.")
+        ids = [*data.get("before", []), *([data["after"]] if data.get("after") else [])]
+        items = {key(i["Id"]): i for i in await self.jellyfin.hydrate(identity, ids)} \
+            if ids else {}
+        before = [items[key(i)] for i in data.get("before", []) if key(i) in items]
+        after = items.get(key(data.get("after") or ""))
+        kind = data.get("kind", "link")
+        notes = ""
+        if kind == "artist_story":
+            notes = await self.ai.artist_notes(after or (before[-1] if before else None))
+        words, text = None, None
+        for attempt in range(TRIES):
+            try:
+                text = await self.ai.write_link(station, {**rj, "seconds": seconds}, kind,
+                                                before, after, notes=notes, words=words)
+            except HTTPException as error:
+                logger.warning("FM link written without the language model: %s", error.detail)
+                text = fallback_link(station, before, after, seconds)
+            said, made = await self.ai.render(voice, text, self.audio_dir / name, seconds,
+                                              rj["language"], rj["style"])
+            if made and (said >= seconds * 0.7 or attempt == TRIES - 1):
+                return text, name
+            # Too long to fit, or so short it would leave a long silence: again, nearer.
+            words = max(6, round(len(text.split()) * seconds * 0.92 / max(said, 0.5)))
+        # Still too long after every try: just the names, which always fit.
+        text = fallback_link(station, before[-1:], after)
+        _, made = await self.ai.render(voice, text, self.audio_dir / name, seconds,
+                                       rj["language"], rj["style"])
+        if not made:
+            raise HTTPException(500, "The link doesn't fit its slot; make the slot longer.")
+        return text, name
+
+    # ------------------------------------------------------------------ serving
+
+    async def audio(self, item_id):
+        """The MP3 of a break, waiting a little for a link still being made; silence of its
+        length if it isn't ready in time. None if there is no such break."""
+        with self.catalogue.db() as db:
+            row = db.execute("SELECT * FROM fm_breaks WHERE lower(id)=?",
+                             (key(item_id),)).fetchone()
+        if not row:
+            return None
+        if row["status"] in ("planned", "making") and row["id"] in self.tasks:
+            try:
+                await asyncio.wait_for(asyncio.shield(self.tasks[row["id"]]), WAIT_SECONDS)
+            except (asyncio.TimeoutError, Exception):
+                pass
+            with self.catalogue.db() as db:
+                row = db.execute("SELECT * FROM fm_breaks WHERE id=?", (row["id"],)).fetchone()
+            if not row:
+                return None
+        if row["status"] == "ready" and row["path"] and (self.audio_dir / row["path"]).is_file():
+            return self.audio_dir / row["path"]
+        path = self.audio_dir / "silence" / f"{round(row['seconds'] * 1000)}.mp3"
+        if not path.is_file():
+            from .rj import silence
+            await asyncio.to_thread(silence, self.ai.ffmpeg, path, row["seconds"])
+        return path
+
+    def item(self, row_or_id, station):
+        """A break as the apps see it: an Audio item."""
+        with self.catalogue.db() as db:
+            row = db.execute("SELECT * FROM fm_breaks WHERE id=?", (row_or_id,)).fetchone()
+        data = json.loads(row["data"]) if row else {}
+        rj = rj_of(station)
+        where = " ".join(filter(None, [station.get("frequency"), station.get("name")]))
+        if row and row["kind"] == "ad":
+            name, artist = data.get("name") or "Advertisement", f"Ad break · {where}"
+        else:
+            name = rj["name"] or "On air"
+            artist = where
+        return {"Id": row_or_id, "Name": name, "Type": "Audio", "MediaType": "Audio",
+                "Artists": [artist], "AlbumArtist": where, "Album": "MĒDU FM",
+                "RunTimeTicks": int((row["seconds"] if row else 0) * 10_000_000),
+                "IsFolder": False, "Container": "mp3", "ImageTags": {},
+                "MeduFm": {"break": row["kind"] if row else "link",
+                           "kind": data.get("kind", "") if row else "",
+                           "text": row["text"] if row else ""}}
+
+    def describe(self, station_id, now):
+        """The station's breaks coming up, for the dashboard."""
+        with self.catalogue.db() as db:
+            rows = db.execute("SELECT * FROM fm_breaks WHERE station_id=? AND start+seconds>? "
+                              "ORDER BY start", (station_id, now)).fetchall()
+        return [{"id": r["id"], "kind": r["kind"], "start": int(r["start"] * 1000),
+                 "seconds": r["seconds"], "status": r["status"], "text": r["text"],
+                 "error": r["error"], "link": json.loads(r["data"]).get("kind", "")}
+                for r in rows]
+
+    # ------------------------------------------------------------------ the ad library
+
+    def _ads(self, db=None):
+        if db is None:
+            with self.catalogue.db() as db:
+                return self._ads(db)
+        rows = db.execute("SELECT * FROM fm_ads ORDER BY created").fetchall()
+        return [{"id": r["id"], "data": json.loads(r["data"]), "state": json.loads(r["state"]),
+                 "created": r["created"], "updated": r["updated"]} for r in rows]
+
+    def _ad(self, ad_id):
+        found = next((a for a in self._ads() if a["id"] == ad_id), None)
+        if not found:
+            raise HTTPException(404, "No such ad")
+        return found
+
+    def ad_out(self, ad):
+        state = ad["state"]
+        due = None
+        if ad["data"]["kind"] == "search" and ad["data"].get("refresh_days") and state.get("made"):
+            due = int((state["made"] + ad["data"]["refresh_days"] * 86400) * 1000)
+        return {"id": ad["id"], **ad["data"], "status": state.get("status", "new"),
+                "script": state.get("text", ""), "sources": state.get("sources", []),
+                "length": state.get("seconds"), "error": state.get("error", ""),
+                "made": int(state["made"] * 1000) if state.get("made") else None,
+                "next_refresh": due, "making": ad["id"] in self.tasks}
+
+    def ads(self):
+        self.refresh_ads()
+        return [self.ad_out(a) for a in self._ads()]
+
+    def check_ad(self, data):
+        if data["kind"] == "script" and not data.get("text"):
+            raise HTTPException(422, "Write what the ad says.")
+        if data["kind"] == "search" and not data.get("query"):
+            raise HTTPException(422, "Give what to search the web for.")
+        if data["kind"] in ("script", "search") and not (
+                (data.get("voice_id") and self.ai.voice(data["voice_id"]))
+                or self.ai.default_voice()):
+            raise HTTPException(409, "Make a voice for the ads first.")
+
+    def create_ad(self, data):
+        self.check_ad(data)
+        ad_id = uuid.uuid4().hex
+        stamp = self.clock()
+        with self.catalogue.db() as db:
+            db.execute("INSERT INTO fm_ads VALUES (?, ?, ?, ?, ?)",
+                       (ad_id, json.dumps(data), json.dumps({"status": "new"}), stamp, stamp))
+        if data["kind"] != "audio":
+            self.make_ad(ad_id)
+        return self.ad_out(self._ad(ad_id))
+
+    def update_ad(self, ad_id, data):
+        old = self._ad(ad_id)
+        self.check_ad(data)
+        data["upload"] = old["data"].get("upload")
+        with self.catalogue.db() as db:
+            db.execute("UPDATE fm_ads SET data=?, updated=? WHERE id=?",
+                       (json.dumps(data), self.clock(), ad_id))
+        if version_of(data) != old["state"].get("version") and data["kind"] != "audio":
+            self.make_ad(ad_id)
+        return self.ad_out(self._ad(ad_id))
+
+    def delete_ad(self, ad_id):
+        ad = self._ad(ad_id)
+        task = self.tasks.pop(ad_id, None)
+        if task:
+            task.cancel()
+        with self.catalogue.db() as db:
+            db.execute("DELETE FROM fm_ads WHERE id=?", (ad_id,))
+        # Its audio stays until breaks already planned with it have aired.
+        return ad
+
+    def _ad_state(self, ad_id, state):
+        with self.catalogue.db() as db:
+            db.execute("UPDATE fm_ads SET state=? WHERE id=?", (json.dumps(state), ad_id))
+
+    def make_ad(self, ad_id):
+        """Make the ad's audio again, in the background."""
+        if ad_id in self.tasks:
+            return
+        self.tasks[ad_id] = asyncio.create_task(self._make_ad(ad_id))
+
+    async def _make_ad(self, ad_id):
+        try:
+            ad = self._ad(ad_id)
+            data, state = ad["data"], ad["state"]
+            state.update(error="")
+            version = version_of(data)
+            voice = (self.ai.voice(data.get("voice_id")) if data.get("voice_id") else None) \
+                or self.ai.default_voice()
+            if not voice:
+                raise HTTPException(409, "Make a voice for the ads first.")
+            text, sources = await self.ai.write_ad(data)
+            name = f"ads/{ad_id}-{version}-{int(self.clock())}.mp3"
+            said, _ = await self.ai.render(voice, text, self.audio_dir / name, None,
+                                           data.get("language") or "English", "morning")
+            if said > data["seconds"] * 1.3:  # far too long: once more, shorter
+                text = await self.ai.chat(
+                    "Shorten this radio ad to about the given number of words, keeping "
+                    "what it advertises and its call to action. Spoken words only.",
+                    f"About {words_for(data['seconds'] * 0.9)} words:\n{text}")
+                said, _ = await self.ai.render(voice, text, self.audio_dir / name, None,
+                                               data.get("language") or "English", "morning")
+            self._ad_made(ad_id, state, name, said, version, text, sources)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            known = isinstance(error, HTTPException) and isinstance(error.detail, str)
+            if not known:
+                logger.exception("Could not make FM ad %s", ad_id)
+            try:
+                state = self._ad(ad_id)["state"]
+            except HTTPException:
+                return
+            # An ad that was ready stays on air with its old audio.
+            state.update(error=error.detail if known else "The ad couldn't be made.",
+                         tried=self.clock())
+            if state.get("status") != "ready":
+                state["status"] = "failed"
+            self._ad_state(ad_id, state)
+        finally:
+            self.tasks.pop(ad_id, None)
+
+    def _ad_made(self, ad_id, state, name, said, version, text, sources):
+        old = state.get("path")
+        state.update(status="ready", path=name, seconds=round(said, 3), version=version,
+                     text=text, sources=sources, made=self.clock(), error="")
+        try:
+            self._ad(ad_id)
+        except HTTPException:
+            (self.audio_dir / name).unlink(missing_ok=True)
+            return
+        self._ad_state(ad_id, state)
+        if old and old != name:
+            self._drop_unused(old)
+
+    def _drop_unused(self, path):
+        with self.catalogue.db() as db:
+            used = db.execute("SELECT 1 FROM fm_breaks WHERE path=?", (path,)).fetchone()
+        if not used:
+            (self.audio_dir / path).unlink(missing_ok=True)
+
+    async def upload_ad(self, ad_id, data):
+        """An ad's own audio file."""
+        ad = self._ad(ad_id)
+        if ad["data"]["kind"] != "audio":
+            raise HTTPException(422, "Only an uploaded ad takes an audio file.")
+        from .rj import decode, encode, length_of
+        pcm = await asyncio.to_thread(decode, self.ai.ffmpeg, data)
+        said = length_of(pcm)
+        if not AD_SECONDS[0] / 4 <= said <= 120:
+            raise HTTPException(422, "An ad is between 3 seconds and 2 minutes long.")
+        version = hashlib.sha256(data).hexdigest()[:12]
+        name = f"ads/{ad_id}-{version}.mp3"
+        await asyncio.to_thread(encode, self.ai.ffmpeg, pcm, self.audio_dir / name)
+        ad["data"]["upload"] = version
+        with self.catalogue.db() as db:
+            db.execute("UPDATE fm_ads SET data=? WHERE id=?", (json.dumps(ad["data"]), ad_id))
+        self._ad_made(ad_id, ad["state"], name, said, version_of(ad["data"]), "", [])
+        return self.ad_out(self._ad(ad_id))
+
+    def ad_audio(self, ad_id):
+        state = self._ad(ad_id)["state"]
+        path = self.audio_dir / state["path"] if state.get("path") else None
+        if not path or not path.is_file():
+            raise HTTPException(404, "That ad has no audio yet")
+        return path
+
+    def refresh_ads(self):
+        """Search ads whose search is due again are made again, in the background."""
+        now = self.clock()
+        for ad in self._ads():
+            data, state = ad["data"], ad["state"]
+            if data["kind"] != "search" or not data.get("refresh_days") or ad["id"] in self.tasks:
+                continue
+            last = max(state.get("made") or 0, state.get("tried") or 0)
+            if last and last + data["refresh_days"] * 86400 <= now:
+                self.make_ad(ad["id"])
+
+    async def settle(self):
+        await asyncio.gather(*list(self.tasks.values()), return_exceptions=True)
+
+    async def close(self):
+        tasks = list(self.tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

@@ -524,3 +524,37 @@ button.busy:disabled { opacity: 1; }
 .device-name { display: flex; align-items: center; gap: 8px; }
 .device-name svg { width: 16px; height: 16px; }
 .device-ways { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* MĒDU FM: AI, voices, ads, the station's schedule */
+.fm-part { border: 1px solid var(--border); border-radius: 14px; padding: 12px 16px 16px; display: grid; gap: 12px; margin: 0; }
+.fm-part legend { padding: 0 6px; }
+.check { display: flex !important; align-items: center; gap: 8px; }
+.check input { width: auto; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border: 1px solid var(--border2); border-radius: 999px; font-size: 13px; cursor: pointer; }
+.chip input { width: auto; margin: 0; }
+.sub { margin: 6px 0 0; font-size: 15px; }
+.fm-voices { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.fm-voice { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: center; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; }
+.fm-voice p { margin: 2px 0 0; }
+.fm-ad-form { display: grid; gap: 12px; border-top: 1px solid var(--border); padding-top: 12px; }
+.ad-script-text, .rd-text { font-style: italic; color: var(--dim); }
+.ai-check { display: grid; gap: 4px; }
+.ai-check p { margin: 0; }
+.ai-check .ok { color: var(--accent-ink); }
+.ai-check .engines { margin: 0 0 4px; padding-left: 18px; display: grid; gap: 3px; }
+textarea { width: 100%; font: inherit; color: inherit; background: var(--panel2, transparent); border: 1px solid var(--border2); border-radius: 10px; padding: 8px 10px; resize: vertical; }
+.fm-rundown { grid-column: 1 / -1; border-top: 1px solid var(--border); padding-top: 10px; display: grid; gap: 8px; }
+.rundown { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; max-height: 560px; overflow: auto; }
+.rundown > li { border-radius: 12px; padding: 8px 12px; border: 1px solid var(--border); }
+.rd-head { margin: 0 0 4px; font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); }
+.rd-row { display: grid; grid-template-columns: 56px 1fr auto auto; gap: 10px; align-items: center; font-size: 14px; padding: 2px 0; }
+.rd-row.now { font-weight: 650; color: var(--accent-ink); }
+.rd-time { font-variant-numeric: tabular-nums; color: var(--dim); font-size: 13px; }
+.rd-link { border-color: var(--accent) !important; }
+.rd-link.failed { border-color: var(--danger) !important; }
+.rd-link p { margin: 4px 0 0 66px; }
+.rd-ads { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.page-head.row > div.row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.fm-grid label.check { grid-column: 1 / -1; display: flex !important; }
+.fm-grid label > textarea { grid-column: 1 / -1; }

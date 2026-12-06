@@ -140,8 +140,54 @@
       <section class="view" data-view="fm" hidden>
         <header class="page-head row">
           <div><p class="eyebrow">MĒDU FM</p><h1>FM stations</h1><p class="dim">Stations that are always on air. Everyone who tunes in in MĒDU hears the same song at the same moment, from wherever it has got to. Nobody can skip or seek.</p></div>
-          <button type="button" id="fm-new" class="primary"><svg><use href="#i-radio"/></svg>New station</button>
+          <div class="row-actions"><button type="button" id="fm-ai-open" class="ghost"><svg><use href="#i-sliders-horizontal"/></svg>AI &amp; voices</button><button type="button" id="fm-ads-open" class="ghost"><svg><use href="#i-audio-lines"/></svg>Ads</button><button type="button" id="fm-new" class="primary"><svg><use href="#i-radio"/></svg>New station</button></div>
         </header>
+        <section id="fm-ai" class="panel" hidden>
+          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-sliders-horizontal"/></svg></span><div><h2>AI &amp; voices</h2><p class="dim small">The radio jockey and the ads are written by a language model and spoken by ComfyUI.</p></div><button type="button" id="fm-ai-close" class="ghost small-btn">Close</button></div>
+          <div class="fm-grid">
+            <label>Language model address <span class="faint small">OpenAI-compatible</span><input id="ai-llm-url" placeholder="http://localhost:8080/v1"></label>
+            <label>Model<input id="ai-llm-model" list="ai-llm-models" placeholder="qwen3"><datalist id="ai-llm-models"></datalist></label>
+            <label>API key <span class="faint small" id="ai-llm-key-state"></span><input id="ai-llm-key" type="password" autocomplete="off" placeholder="Not needed for a local server"></label>
+            <label>ComfyUI address<input id="ai-comfy-url" placeholder="http://localhost:8188"></label>
+            <label class="check"><input type="checkbox" id="ai-comfy-keep"> Keep the voice model loaded between clips <span class="faint small">faster; uses GPU memory</span></label>
+            <label>Web search <span class="faint small">for ads from a search, and artist stories</span><select id="ai-search-provider"><option value="">None</option><option value="searxng">SearXNG (self-hosted)</option><option value="brave">Brave Search API</option></select></label>
+            <label id="ai-search-url-row">SearXNG address<input id="ai-search-url" placeholder="http://searxng:8080"></label>
+            <label id="ai-search-key-row">Brave API key <span class="faint small" id="ai-search-key-state"></span><input id="ai-search-key" type="password" autocomplete="off"></label>
+          </div>
+          <div class="tile-actions"><button type="button" id="ai-save" class="primary">Save</button><button type="button" id="ai-check" class="ghost">Check connections</button></div>
+          <div id="ai-check-result" class="ai-check" hidden></div>
+          <h3 class="sub">Voices</h3>
+          <p class="faint small">A voice is designed once from its description; everything it says afterwards is spoken from that first take, so the RJ always sounds like the same person.</p>
+          <ul id="fm-voices" class="fm-voices"></ul>
+          <div class="fm-grid voice-form">
+            <label>Name<input id="voice-name" maxlength="60" placeholder="RJ Sam"></label>
+            <label>Voice model<select id="voice-engine"></select></label>
+            <label>Language<select id="voice-language"></select></label>
+            <label class="wide">Description <span class="faint small">who they are and how they sound</span><textarea id="voice-description" rows="2" maxlength="1000"></textarea></label>
+          </div>
+          <div class="tile-actions"><button type="button" id="voice-create" class="primary">Create voice</button><span class="faint small">Takes from a few seconds to two minutes, the first time ComfyUI loads the model.</span></div>
+        </section>
+        <section id="fm-ads" class="panel" hidden>
+          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span><div><h2>Ads</h2><p class="dim small">Ads play in a station's ad breaks. Write one, have one written from a web search, or upload one.</p></div><button type="button" id="fm-ads-close" class="ghost small-btn">Close</button></div>
+          <ul id="fm-ad-list" class="fm-voices"></ul>
+          <form id="fm-ad-form" class="fm-ad-form">
+            <h3 class="sub" id="ad-form-title">New ad</h3>
+            <div class="fm-grid">
+              <label>Name<input id="ad-name" maxlength="80" placeholder="Spice Garden" required></label>
+              <label>Kind<select id="ad-kind"><option value="search">Written from a web search</option><option value="script">I write it</option><option value="audio">Upload audio</option></select></label>
+              <label class="wide ad-search">Search the web for<input id="ad-query" maxlength="300" placeholder="best biryani in Koramangala"></label>
+              <label class="wide ad-search">What it advertises <span class="faint small">the brief</span><input id="ad-brief" maxlength="1000" placeholder="Spice Garden restaurant: open late, family meals"></label>
+              <label class="wide ad-script">What it says<textarea id="ad-text" rows="3" maxlength="2000"></textarea></label>
+              <label class="check ad-script"><input type="checkbox" id="ad-rewrite"> Let the language model polish it</label>
+              <label class="wide ad-audio">Audio file<input id="ad-file" type="file" accept="audio/*"></label>
+              <label class="ad-voice">Voice<select id="ad-voice"></select></label>
+              <label class="ad-voice">Language<select id="ad-language"></select></label>
+              <label class="ad-voice">Length<select id="ad-seconds"><option value="15">About 15 seconds</option><option value="20" selected>About 20 seconds</option><option value="30">About 30 seconds</option><option value="45">About 45 seconds</option></select></label>
+              <label class="ad-search">Search again<select id="ad-refresh"><option value="0">Never</option><option value="1">Every day</option><option value="7" selected>Every week</option><option value="30">Every month</option></select></label>
+            </div>
+            <div class="tile-actions"><button type="submit" id="ad-save" class="primary">Make the ad</button><button type="button" id="ad-cancel" class="ghost" hidden>Cancel</button></div>
+          </form>
+        </section>
         <form id="fm-form" class="panel fm-form" hidden>
           <div class="panel-head"><span class="tile-icon"><svg><use href="#i-sliders-horizontal"/></svg></span><div><h2 id="fm-form-title">New station</h2><p class="dim small">Changing its songs or order lets the song on air finish first.</p></div></div>
           <div class="fm-grid">
@@ -159,6 +205,14 @@
               <button type="button" class="tab" data-add="album">Albums</button>
               <button type="button" class="tab" data-add="song">Songs</button>
             </div>
+            <p class="fm-add-title">Or songs that sound like <span class="faint small">the station finds similar songs in your library, by how they sound</span></p>
+            <div class="tabs" id="fm-add-like">
+              <button type="button" class="tab" data-add="like_song">A song</button>
+              <button type="button" class="tab" data-add="like_playlist">A playlist</button>
+              <button type="button" class="tab" data-add="like_artist">An artist</button>
+              <button type="button" class="tab" data-add="like_album">An album</button>
+              <button type="button" class="tab" data-add="like_genre">A genre</button>
+            </div>
           </div>
           <div id="fm-blocks" class="fm-blocks"></div>
           <div class="fm-grid">
@@ -167,6 +221,27 @@
             <label>Refresh songs<select id="fm-refresh"><option value="0">Never</option><option value="6">Every 6 hours</option><option value="24">Every day</option><option value="168">Every week</option></select></label>
           </div>
           <p class="faint small" id="fm-refresh-hint">Refreshing reads everything again: playlists and the library as they are then, and other songs for a sound. A station of single songs has nothing to refresh.</p>
+          <fieldset class="fm-part">
+            <legend><label class="check"><input type="checkbox" id="rj-on"> Radio jockey <span class="faint small">talks between the songs</span></label></legend>
+            <div class="fm-grid" id="rj-fields">
+              <label>RJ's name<input id="rj-name" maxlength="60" placeholder="RJ Sam"></label>
+              <label>Style<select id="rj-style"></select></label>
+              <label>Voice<select id="rj-voice"></select></label>
+              <label>Language<select id="rj-language"></select></label>
+              <label>Talks after every<select id="rj-every"><option value="1">song</option><option value="2">2 songs</option><option value="3">3 songs</option><option value="4">4 songs</option><option value="5">5 songs</option><option value="6">6 songs</option></select></label>
+              <label>Each link lasts<select id="rj-seconds"><option value="8">8 seconds</option><option value="10">10 seconds</option><option value="15">15 seconds</option><option value="20">20 seconds</option><option value="30">30 seconds</option></select></label>
+              <label class="wide">Persona <span class="faint small">optional: how they talk, what they're like</span><input id="rj-persona" maxlength="500" placeholder="Witty, loves 90s music, calls listeners night owls"></label>
+              <div class="wide"><p class="small">What the RJ does <span class="faint">one of these in each break, never the same twice running</span></p><div id="rj-kinds" class="chips"></div></div>
+            </div>
+          </fieldset>
+          <fieldset class="fm-part">
+            <legend><label class="check"><input type="checkbox" id="ads-on"> Ad breaks</label></legend>
+            <div class="fm-grid" id="ads-fields">
+              <label>An ad break after every<select id="ads-every"><option value="2">2 songs</option><option value="3">3 songs</option><option value="4">4 songs</option><option value="5">5 songs</option><option value="6">6 songs</option><option value="8">8 songs</option><option value="10">10 songs</option><option value="12">12 songs</option></select></label>
+              <label>Ads in a break<select id="ads-per"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
+              <div class="wide"><p class="small">Which ads <span class="faint">none ticked: all of them</span></p><div id="ads-pick" class="chips"></div></div>
+            </div>
+          </fieldset>
           <div class="tile-actions"><button type="submit" id="fm-save" class="primary">Put on air</button><button type="button" id="fm-cancel" class="ghost">Cancel</button></div>
         </form>
         <div id="fm-empty" class="empty" hidden><svg aria-hidden="true"><use href="#i-radio"/></svg><p>No stations yet. Make one from a sound, playlists, artists, genres, albums or single songs, or any mix of them.</p></div>

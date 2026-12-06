@@ -1105,6 +1105,11 @@ const FM_KIND = {
   album: { title: "Albums", one: "album", many: "albums", hint: "add one or more" },
   song: { title: "Songs", one: "song", many: "songs", hint: "add one or more" },
 };
+// Songs that sound like picks of a kind: the same pickers, then similar songs from them.
+for (const of of ["song", "playlist", "artist", "album", "genre"]) {
+  const base = FM_KIND[of];
+  FM_KIND[`like_${of}`] = { ...base, like: of, title: `Sounds like ${of === "artist" || of === "album" ? "an" : "a"} ${of}`, hint: `${base.hint}; the station plays songs that sound like them` };
+}
 let fmBlocks = [];
 // Every playlist, and every genre that has songs: read once each time the form opens.
 let fmOptions = {};
@@ -1124,7 +1129,7 @@ function fmAddBlock(kind, source = null) {
   const about = FM_KIND[kind], node = el("section", "fm-block"), head = el("div", "fm-block-head"), count = el("span", "count dim small");
   const remove = el("button", "ghost", "Remove"); remove.type = "button"; remove.setAttribute("aria-label", `Remove ${about.title}`);
   head.append(el("h3", "", about.title), count, remove); node.append(head);
-  const block = { kind, node, picks: new Map() };
+  const block = { kind, node, picks: new Map(), base: about.like || kind };
   remove.addEventListener("click", () => { fmBlocks = fmBlocks.filter(b => b !== block); node.remove(); });
   if (kind === "vibe") {
     const grid = el("div", "fm-grid"), sound = el("label", "wide", "Sound"), size = el("label", "", "Songs");
@@ -1148,8 +1153,18 @@ function fmAddBlock(kind, source = null) {
     block.source = () => {
       if (!block.picks.size) { find.focus(); throw new Error(`${about.title}: ${about.ticks ? "tick" : "add"} at least one, or remove them.`); }
       if (block.picks.size > 50) throw new Error(`${about.title}: up to 50 at a time. Add another lot for more.`);
+      if (about.like) return { type: "like", of: about.like, ids: [...block.picks.keys()], include: include.checked, size: Math.min(200, Math.max(5, Number(songs.value) || 40)) };
       return { type: kind, ids: [...block.picks.keys()] };
     };
+    const include = el("input"), songs = el("input");
+    if (about.like) {
+      const size = el("label", "", "Songs"), own = el("label", "check");
+      songs.type = "number"; songs.min = 5; songs.max = 200; songs.value = source?.size || 40;
+      include.type = "checkbox"; include.checked = Boolean(source?.include);
+      size.append(songs); own.append(include, ` Play the ${about.many} themselves too`);
+      grid.append(size, own);
+      if (source?.songs) count.textContent = `${source.songs} songs now`;
+    }
     if (about.ticks) fmTicks(block, find, count); else fmSearch(block, find, count);
   }
   fmBlocks.push(block); $("fm-blocks").append(node);
@@ -1159,7 +1174,7 @@ function fmAddBlock(kind, source = null) {
 async function fmTicks(block, find, count) {
   const about = FM_KIND[block.kind], list = el("ul", "fm-checks"); list.setAttribute("aria-label", about.title);
   block.node.append(list); count.textContent = `Loading your ${about.many}…`;
-  const options = await fmLoadOptions(block.kind);
+  const options = await fmLoadOptions(block.base);
   if (!options) { count.textContent = `Your ${about.many} couldn't be loaded.`; return; }
   const had = new Set(block.picks.keys());
   const said = () => {
@@ -1205,15 +1220,15 @@ function fmSearch(block, find, count) {
     timer = setTimeout(async () => {
       const term = find.value.trim();
       if (!term) { results.replaceChildren(); return; }
-      const page = await api(fmSearchPath(block.kind, term)).catch(() => ({}));
+      const page = await api(fmSearchPath(block.base, term)).catch(() => ({}));
       if (term !== find.value.trim()) return;  // an older answer
       const found = page.Items || [];
       results.replaceChildren(...found.map(item => {
-        const by = block.kind === "album" ? item.AlbumArtist : block.kind === "song" ? item.Artists?.join(", ") : "";
+        const by = block.base === "album" ? item.AlbumArtist : block.base === "song" ? item.Artists?.join(", ") : "";
         const name = [item.Name, by].filter(Boolean).join(" · ");
         const li = el("li"), b = el("button", "", name);
         b.type = "button"; b.dataset.id = item.Id;
-        b.prepend(cover(block.kind === "song" ? trackImage(item) : item.ImageTags?.Primary ? item.Id : null, 48));
+        b.prepend(cover(block.base === "song" ? trackImage(item) : item.ImageTags?.Primary ? item.Id : null, 48));
         b.addEventListener("click", () => { if (block.picks.has(item.Id)) block.picks.delete(item.Id); else block.picks.set(item.Id, name); render(); });
         li.append(b); return li;
       }));
@@ -1223,7 +1238,7 @@ function fmSearch(block, find, count) {
   });
   render();
 }
-$("fm-add").addEventListener("click", event => {
+$("fm-add").closest(".fm-add").addEventListener("click", event => {
   const add = event.target.closest("[data-add]"); if (!add) return;
   const block = fmAddBlock(add.dataset.add); block.node.scrollIntoView({ block: "nearest", behavior: "smooth" }); block.focus();
 });
@@ -1242,7 +1257,8 @@ function fmOpen(station = null) {
     $("fm-refresh").append(own); $("fm-refresh").value = String(station.refresh_hours);
   }
   fmBlocks = []; $("fm-blocks").replaceChildren();
-  for (const source of station?.sources || []) fmAddBlock(source.type, source);
+  for (const source of station?.sources || []) fmAddBlock(source.type === "like" ? `like_${source.of}` : source.type, source);
+  fmBreaksForm(station);
   $("fm-form").hidden = false; $("fm-name").focus();
 }
 $("fm-new").addEventListener("click", () => fmOpen());
@@ -1253,7 +1269,8 @@ $("fm-form").addEventListener("submit", event => {
     if (!fmBlocks.length) throw new Error("Add where the station's songs come from: a sound, playlists, artists, genres, albums or songs.");
     const body = { name: $("fm-name").value.trim(), frequency: $("fm-frequency").value.trim(),
       description: $("fm-description").value.trim(), order: $("fm-order").value, library_id: $("fm-library").value,
-      refresh_hours: Number($("fm-refresh").value), sources: fmBlocks.map(block => block.source()) };
+      refresh_hours: Number($("fm-refresh").value), sources: fmBlocks.map(block => block.source()),
+      ...fmBreaksBody() };
     const saved = await api(fmEditing ? `/backend/v1/admin/fm/${fmEditing.id}` : "/backend/v1/admin/fm",
       { method: fmEditing ? "PUT" : "POST", body: JSON.stringify(body) });
     $("fm-form").hidden = true; fmEditing = null;
@@ -1267,6 +1284,7 @@ function fmFrom(station) {
   if (sources.length === 1 && sources[0].type === "song" && sources[0].ids.length === 1) return "One song on a loop";
   return sources.map(source => {
     if (source.type === "vibe") return sources.length === 1 ? `From a sound: "${source.query}"` : `A sound: "${source.query}"`;
+    if (source.type === "like") { const names = (source.picks || []).map(p => p.name).filter(Boolean); return `Sounds like ${names.length && names.length <= 3 ? names.join(", ") : `${source.ids.length} ${source.ids.length === 1 ? FM_KIND[source.of].one : FM_KIND[source.of].many}`}`; }
     const { one, many } = FM_KIND[source.type], names = (source.picks || []).map(p => p.name).filter(Boolean), n = source.ids.length;
     if (source.type === "song" || names.length !== n || n > 3 || sources.length > 3) return `${n} ${n === 1 ? one : many}`;
     return `${(n === 1 ? one : many).replace(/^./, c => c.toUpperCase())}: ${names.join(", ")}`;
@@ -1301,6 +1319,7 @@ $("fm-search").addEventListener("input", fmFilter);
 $("fm-search").addEventListener("keydown", e => { if (e.key === "Escape") { e.target.value = ""; fmFilter(); } });
 async function loadStations() {
   clearTimeout(fmTimer);
+  loadAI().catch(error => notice(error.message, true));
   let settings, live;
   try {
     [settings, live] = await Promise.all([api("/backend/v1/admin/fm"), api("/backend/v1/fm")]);
@@ -1323,6 +1342,9 @@ async function loadStations() {
     const order = station.songs === 1 ? "" : station.order === "in_order" ? " · in order" : " · shuffled";
     info.append(el("p", "dim small", `${fmFrom(station)} · ${station.songs} ${station.songs === 1 ? "song" : "songs"}, ${duration(station.seconds)}${order}`));
     if (station.description) info.append(el("p", "faint small", station.description));
+    const extras = [station.rj?.enabled && `${/^(rj|dj)\b/i.test(station.rj.name) ? station.rj.name : `RJ ${station.rj.name || ""}`.trim()} talks after every ${station.rj.every === 1 ? "song" : `${station.rj.every} songs`}`,
+      station.ads?.enabled && `${station.ads.per_break === 1 ? "an ad" : `${station.ads.per_break} ads`} after every ${station.ads.every} songs`].filter(Boolean);
+    if (extras.length) info.append(el("p", "faint small", extras.join(" · ")));
     const refreshes = fmRefreshLine(station, settings.server_time);
     if (refreshes) info.append(el("p", "faint small", refreshes));
     if (station.refresh_error) info.append(el("p", "small refresh-failed", `The last refresh, ${fmAgo(settings.server_time - station.refresh_failed)}, couldn't read everything; what it couldn't read kept the songs it had. ${station.refresh_error}`));
@@ -1339,6 +1361,13 @@ async function loadStations() {
       await preview(fresh.now.item);
       audio.currentTime = Math.max(0, (fresh.server_time - fresh.now.start) / 1000);
     }));
+    actions.append(button("Schedule", async () => fmToggleRundown(li, station)));
+    if (station.rj?.enabled) actions.append(button("Hear the RJ", async () => {
+      notice("Writing and speaking a link…");
+      const said = await api(`/backend/v1/admin/fm/${station.id}/sample`, { method: "POST", body: "{}" });
+      notice(`${station.rj.name || "The RJ"}: "${said.text}"`);
+      await hear(said.audio, station.rj.name || "RJ", station.name);
+    }));
     actions.append(button("Change", async () => fmOpen(station)));
     actions.append(button("Read songs again", async () => {
       const saved = await api(`/backend/v1/admin/fm/${station.id}/refresh`, { method: "POST" });
@@ -1349,9 +1378,282 @@ async function loadStations() {
       await api(`/backend/v1/admin/fm/${station.id}`, { method: "DELETE" }); await loadStations();
     }));
     li.append(el("span", "fm-dial", station.frequency || "FM"), info, actions);
+    if (fmOpenRundowns.has(station.id)) fmToggleRundown(li, station, true);
     return li;
   }));
   fmFilter();
+}
+
+// ------------------------------------------------------------ MĒDU FM: RJ, ads, schedule
+let fmAI = null, fmAdList = [];
+const fmOpenRundowns = new Set();
+// Audio from the backend (it needs the sign-in header), in the preview player.
+async function hear(url, title, artist = "") {
+  const response = await fetch(url, { headers: { Authorization: authorization() } });
+  if (!response.ok) throw new Error("That audio can't be played yet.");
+  audio.src = URL.createObjectURL(await response.blob());
+  playing = { Id: "", Name: title };
+  $("pb-title").textContent = title; $("pb-artist").textContent = artist;
+  $("pb-art").hidden = true; $("playerbar").hidden = false;
+  try { await audio.play(); } finally { syncPlayer(); }
+}
+function fillSelect(node, entries, value) {
+  node.replaceChildren(...entries.map(([v, label]) => new Option(label, v)));
+  if (value != null) node.value = value;
+}
+function voiceOptions(empty) {
+  const ready = (fmAI?.voices || []).filter(v => v.ready);
+  return [["", ready.length ? empty : "Make a voice first (AI & voices)"], ...ready.map(v => [v.id, v.name])];
+}
+async function loadAI() {
+  [fmAI, fmAdList] = await Promise.all([api("/backend/v1/admin/fm/ai"), api("/backend/v1/admin/fm/ads").then(r => r.ads)]);
+  const ai = fmAI;
+  $("ai-llm-url").value = ai.llm.url; $("ai-llm-model").value = ai.llm.model;
+  $("ai-llm-key").value = ""; $("ai-llm-key-state").textContent = ai.llm.key_set ? "set; leave empty to keep it" : "";
+  $("ai-comfy-url").value = ai.comfyui.url; $("ai-comfy-keep").checked = ai.comfyui.keep_loaded !== false;
+  $("ai-search-provider").value = ai.search.provider; $("ai-search-url").value = ai.search.url;
+  $("ai-search-key").value = ""; $("ai-search-key-state").textContent = ai.search.key_set ? "set; leave empty to keep it" : "";
+  searchRows();
+  const languages = ai.languages.map(l => [l, l]);
+  if (!$("voice-engine").options.length) {
+    fillSelect($("voice-engine"), Object.entries(ai.engines).map(([k, e]) => [k, e.label]), "qwen");
+    fillSelect($("voice-language"), languages, "English");
+    $("voice-description").value = "A warm, upbeat FM radio host in their late twenties, smiling while they talk, energetic but smooth, clear studio microphone, lively radio delivery.";
+  }
+  $("fm-voices").replaceChildren(...ai.voices.map(voice => {
+    const li = el("li", "fm-voice");
+    const info = el("div");
+    info.append(el("b", "", voice.name), el("p", "faint small", `${ai.engines[voice.engine]?.label || voice.engine} · ${voice.description}`));
+    if (!voice.ready) info.append(el("p", "small refresh-failed", voice.error || "Not made yet"));
+    const actions = el("div", "row-actions");
+    if (voice.ready) actions.append(button("Play", () => hear(`/backend/v1/admin/fm/voices/${voice.id}/audio`, voice.name, "Voice sample")));
+    actions.append(button("Make again", async () => {
+      notice(`Designing ${voice.name} again…`);
+      await api(`/backend/v1/admin/fm/voices/${voice.id}`, { method: "PUT", body: JSON.stringify({ name: voice.name, description: voice.description, engine: voice.engine, language: voice.language || "English" }) });
+      await loadAI(); notice(`${voice.name} is ready.`);
+    }));
+    actions.append(button("Delete", async () => {
+      if (!confirm(`Delete the voice ${voice.name}?`)) return;
+      await api(`/backend/v1/admin/fm/voices/${voice.id}`, { method: "DELETE" }); await loadAI();
+    }));
+    li.append(info, actions); return li;
+  }));
+  if (!ai.voices.length) $("fm-voices").append(el("li", "faint small", "No voices yet."));
+  fillSelect($("ad-voice"), voiceOptions("The first voice"), $("ad-voice").value);
+  if (!$("ad-language").options.length) fillSelect($("ad-language"), languages, "English");
+  renderAds();
+}
+function searchRows() {
+  const provider = $("ai-search-provider").value;
+  $("ai-search-url-row").hidden = provider !== "searxng"; $("ai-search-key-row").hidden = provider !== "brave";
+}
+$("ai-search-provider").addEventListener("change", searchRows);
+$("fm-ai-open").addEventListener("click", () => { $("fm-ai").hidden = !$("fm-ai").hidden; $("fm-ads").hidden = true; });
+$("fm-ads-open").addEventListener("click", () => { $("fm-ads").hidden = !$("fm-ads").hidden; $("fm-ai").hidden = true; });
+$("fm-ai-close").addEventListener("click", () => { $("fm-ai").hidden = true; });
+$("fm-ads-close").addEventListener("click", () => { $("fm-ads").hidden = true; });
+$("ai-save").addEventListener("click", event => action(event.currentTarget, async () => {
+  const body = {
+    llm: { url: $("ai-llm-url").value.trim(), model: $("ai-llm-model").value.trim(), key: $("ai-llm-key").value.trim() },
+    comfyui: { url: $("ai-comfy-url").value.trim(), keep_loaded: $("ai-comfy-keep").checked },
+    search: { provider: $("ai-search-provider").value, url: $("ai-search-url").value.trim(), key: $("ai-search-key").value.trim() } };
+  await api("/backend/v1/admin/fm/ai", { method: "PUT", body: JSON.stringify(body) });
+  await loadAI(); notice("Saved.");
+}));
+$("ai-check").addEventListener("click", event => action(event.currentTarget, async () => {
+  const check = await api("/backend/v1/admin/fm/ai/check", { method: "POST" });
+  const box = $("ai-check-result"); box.replaceChildren(); box.hidden = false;
+  const line = (ok, title, text) => { const p = el("p", ok ? "small ok" : "small refresh-failed"); p.append(el("b", "", `${ok ? "✓" : "✗"} ${title}: `), text); box.append(p); };
+  const llm = check.llm;
+  line(llm.ok, "Language model", llm.ok ? `answered in ${llm.seconds}s` : llm.error);
+  if (llm.models) fillSelect($("ai-llm-models"), llm.models.map(m => [m, m]));
+  const comfy = check.comfyui;
+  line(comfy.ok, "ComfyUI", comfy.ok ? "reached" : comfy.error);
+  if (comfy.ok) {
+    const list = el("ul", "engines");
+    for (const engine of comfy.engines) {
+      const li = el("li", "small");
+      li.append(el("b", "", `${engine.ready ? "✓" : "–"} ${engine.label}${engine.id === comfy.recommended ? " (recommended)" : ""}`),
+        el("span", "faint", engine.ready ? ` · ${engine.about}` : ` · not in this ComfyUI (needs ${engine.missing.join(", ")})`));
+      list.append(li);
+    }
+    for (const other of comfy.others) list.append(el("li", "small faint", `Also there: ${other}`));
+    box.append(list);
+    if (comfy.recommended) $("voice-engine").value = comfy.recommended;
+  }
+  line(check.search.ok, "Web search", check.search.ok ? `${check.search.results} results for a test search` : check.search.error);
+}));
+$("voice-create").addEventListener("click", event => action(event.currentTarget, async () => {
+  const name = $("voice-name").value.trim();
+  if (!name) throw new Error("Give the voice a name.");
+  notice(`Designing ${name}'s voice in ComfyUI…`);
+  const voice = await api("/backend/v1/admin/fm/voices", { method: "POST", body: JSON.stringify({ name, engine: $("voice-engine").value, language: $("voice-language").value, description: $("voice-description").value.trim() }) });
+  $("voice-name").value = ""; await loadAI(); notice(`${voice.name} is ready. Press Play to hear them.`);
+}));
+
+// The station form's radio jockey and ad breaks.
+function fmBreaksForm(station) {
+  const ai = fmAI || { styles: {}, link_kinds: {}, languages: ["English"], voices: [] };
+  const rj = station?.rj || {}, ads = station?.ads || {};
+  $("rj-on").checked = Boolean(rj.enabled); $("rj-name").value = rj.name || "";
+  fillSelect($("rj-style"), Object.entries(ai.styles), rj.style || "classic");
+  fillSelect($("rj-voice"), voiceOptions("The first voice"), rj.voice_id || "");
+  fillSelect($("rj-language"), ai.languages.map(l => [l, l]), rj.language || "English");
+  $("rj-every").value = String(rj.every || 2); $("rj-seconds").value = String(rj.seconds || 15);
+  if ($("rj-seconds").selectedIndex < 0) $("rj-seconds").value = "15";
+  $("rj-persona").value = rj.persona || "";
+  const kinds = new Set(rj.kinds || ["link", "that_was", "coming_up", "station_id", "time_check"]);
+  $("rj-kinds").replaceChildren(...Object.entries(ai.link_kinds).map(([k, label]) => {
+    const chip = el("label", "chip"); const box = document.createElement("input"); box.type = "checkbox"; box.value = k; box.checked = kinds.has(k);
+    chip.append(box, ` ${label}`); return chip;
+  }));
+  $("ads-on").checked = Boolean(ads.enabled); $("ads-every").value = String(ads.every || 4); $("ads-per").value = String(ads.per_break || 2);
+  if ($("ads-every").selectedIndex < 0) $("ads-every").value = "4";
+  const picked = new Set(ads.ids || []);
+  $("ads-pick").replaceChildren(...fmAdList.map(ad => {
+    const chip = el("label", "chip"); const box = document.createElement("input"); box.type = "checkbox"; box.value = ad.id; box.checked = picked.has(ad.id);
+    chip.append(box, ` ${ad.name}`); return chip;
+  }));
+  if (!fmAdList.length) $("ads-pick").append(el("span", "faint small", "No ads yet: make some under Ads."));
+  breakFields();
+}
+function breakFields() { $("rj-fields").hidden = !$("rj-on").checked; $("ads-fields").hidden = !$("ads-on").checked; }
+$("rj-on").addEventListener("change", breakFields); $("ads-on").addEventListener("change", breakFields);
+function fmBreaksBody() {
+  const kinds = [...$("rj-kinds").querySelectorAll("input:checked")].map(b => b.value);
+  return {
+    rj: { enabled: $("rj-on").checked, name: $("rj-name").value.trim(), style: $("rj-style").value || "classic",
+      voice_id: $("rj-voice").value, language: $("rj-language").value || "English", every: Number($("rj-every").value),
+      seconds: Number($("rj-seconds").value), persona: $("rj-persona").value.trim(), kinds: kinds.length ? kinds : ["link"] },
+    ads: { enabled: $("ads-on").checked, every: Number($("ads-every").value), per_break: Number($("ads-per").value),
+      ids: [...$("ads-pick").querySelectorAll("input:checked")].map(b => b.value) } };
+}
+
+// The ad library.
+let adEditing = null;
+function adKindFields() {
+  const kind = $("ad-kind").value;
+  for (const node of document.querySelectorAll(".ad-search")) node.hidden = kind !== "search";
+  for (const node of document.querySelectorAll(".ad-script")) node.hidden = kind !== "script";
+  for (const node of document.querySelectorAll(".ad-audio")) node.hidden = kind !== "audio";
+  for (const node of document.querySelectorAll(".ad-voice")) node.hidden = kind === "audio";
+}
+$("ad-kind").addEventListener("change", adKindFields); adKindFields();
+function adForm(ad = null) {
+  adEditing = ad;
+  $("ad-form-title").textContent = ad ? `Change ${ad.name}` : "New ad";
+  $("ad-save").textContent = ad ? "Save" : "Make the ad"; $("ad-cancel").hidden = !ad;
+  $("ad-name").value = ad?.name || ""; $("ad-kind").value = ad?.kind || "search";
+  $("ad-query").value = ad?.query || ""; $("ad-brief").value = ad?.brief || ""; $("ad-text").value = ad?.text || "";
+  $("ad-rewrite").checked = Boolean(ad?.rewrite); $("ad-voice").value = ad?.voice_id || "";
+  $("ad-language").value = ad?.language || "English"; $("ad-seconds").value = String(ad?.seconds || 20);
+  $("ad-refresh").value = String(ad?.refresh_days ?? 7); $("ad-file").value = "";
+  adKindFields();
+}
+$("ad-cancel").addEventListener("click", () => adForm());
+$("fm-ad-form").addEventListener("submit", event => {
+  event.preventDefault();
+  action($("ad-save"), async () => {
+    const body = { name: $("ad-name").value.trim(), kind: $("ad-kind").value, query: $("ad-query").value.trim(),
+      brief: $("ad-brief").value.trim(), text: $("ad-text").value.trim(), rewrite: $("ad-rewrite").checked,
+      voice_id: $("ad-voice").value, language: $("ad-language").value || "English",
+      seconds: Number($("ad-seconds").value), refresh_days: Number($("ad-refresh").value), enabled: adEditing ? adEditing.enabled : true };
+    const file = $("ad-file").files[0];
+    if (body.kind === "audio" && !file && !adEditing) throw new Error("Choose the ad's audio file.");
+    let saved = await api(adEditing ? `/backend/v1/admin/fm/ads/${adEditing.id}` : "/backend/v1/admin/fm/ads",
+      { method: adEditing ? "PUT" : "POST", body: JSON.stringify(body) });
+    if (file) saved = await api(`/backend/v1/admin/fm/ads/${saved.id}/audio`, { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
+    notice(body.kind === "audio" ? `${saved.name} is ready.` : `Making ${saved.name}: ${body.kind === "search" ? "searching the web, writing and speaking it" : "speaking it"}…`);
+    adForm(); await loadAI(); adPoll();
+  });
+});
+let adTimer;
+function adPoll() {
+  clearTimeout(adTimer);
+  if (fmAdList.some(ad => ad.making)) adTimer = setTimeout(async () => { try { await loadAI(); } finally { adPoll(); } }, 3000);
+}
+function renderAds() {
+  $("fm-ad-list").replaceChildren(...fmAdList.map(ad => {
+    const li = el("li", "fm-voice");
+    const info = el("div");
+    const kind = { search: `From a web search: "${ad.query}"`, script: "Written", audio: "Uploaded" }[ad.kind];
+    const status = ad.making ? "being made…" : ad.status === "ready" ? `${Math.round(ad.length)}s` : ad.status === "failed" ? "failed" : "not made yet";
+    info.append(el("b", "", `${ad.name}${ad.enabled ? "" : " (off)"}`), el("p", "faint small", `${kind} · ${status}${ad.next_refresh ? ` · searched again in ${fmSpan(ad.next_refresh - Date.now())}` : ""}`));
+    if (ad.script) info.append(el("p", "small ad-script-text", `"${ad.script}"`));
+    if (ad.sources?.length) {
+      const p = el("p", "faint small", "From: ");
+      ad.sources.slice(0, 4).forEach((url, i) => { const a = el("a", "", new URL(url).hostname); a.href = url; a.target = "_blank"; a.rel = "noreferrer"; if (i) p.append(", "); p.append(a); });
+      info.append(p);
+    }
+    if (ad.error) info.append(el("p", "small refresh-failed", ad.error));
+    const actions = el("div", "row-actions");
+    if (ad.status === "ready") actions.append(button("Play", () => hear(`/backend/v1/admin/fm/ads/${ad.id}/audio`, ad.name, "Ad")));
+    if (ad.kind !== "audio") actions.append(button(ad.kind === "search" ? "Search & make again" : "Make again", async () => {
+      await api(`/backend/v1/admin/fm/ads/${ad.id}/make`, { method: "POST" }); notice(`Making ${ad.name} again…`); await loadAI(); adPoll();
+    }));
+    actions.append(button(ad.enabled ? "Turn off" : "Turn on", async () => {
+      const { id, status, script, sources, length, error, made, next_refresh, making, upload, ...settings } = ad;
+      await api(`/backend/v1/admin/fm/ads/${ad.id}`, { method: "PUT", body: JSON.stringify({ ...settings, enabled: !ad.enabled }) }); await loadAI();
+    }));
+    actions.append(button("Change", async () => { adForm(ad); $("fm-ad-form").scrollIntoView({ block: "nearest", behavior: "smooth" }); }));
+    actions.append(button("Delete", async () => {
+      if (!confirm(`Delete the ad ${ad.name}? Breaks already planned with it still play it.`)) return;
+      await api(`/backend/v1/admin/fm/ads/${ad.id}`, { method: "DELETE" }); await loadAI();
+    }));
+    li.append(info, actions); return li;
+  }));
+  if (!fmAdList.length) $("fm-ad-list").append(el("li", "faint small", "No ads yet."));
+}
+
+// A station's schedule: what airs when, an hour or more ahead.
+async function fmToggleRundown(li, station, keep = false) {
+  let box = li.querySelector(".fm-rundown");
+  if (box && !keep) { box.remove(); fmOpenRundowns.delete(station.id); return; }
+  fmOpenRundowns.add(station.id);
+  if (!box) { box = el("div", "fm-rundown"); li.append(box); }
+  const plan = await api(`/backend/v1/admin/fm/${station.id}/rundown`);
+  const shift = Date.now() - plan.server_time;  // server time to this computer's
+  const at = ms => new Date(ms + shift).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const list = el("ol", "rundown");
+  const entries = plan.entries;
+  const songs = entries.filter(e => e.type === "song").length, links = entries.filter(e => e.type === "link").length, ads = entries.filter(e => e.type === "ad").length;
+  const end = entries.length ? entries.at(-1).start + entries.at(-1).seconds * 1000 : plan.server_time;
+  box.replaceChildren(el("p", "small dim", `Until ${at(end)}: ${songs} songs, ${links} RJ links, ${ads} ads. Links are written and spoken about 20 minutes before they air, while someone is listening.`), list);
+  let run = [];
+  const flush = () => {
+    if (!run.length) return;
+    const group = el("li", "rd-run");
+    group.append(el("p", "rd-head", run.length === 1 ? "1 song" : `${run.length} songs back to back`));
+    for (const song of run) {
+      const row = el("div", `rd-row${song.start <= plan.server_time ? " now" : ""}`);
+      row.append(el("span", "rd-time", at(song.start)), el("span", "", `${song.title}${song.artist ? ` · ${song.artist}` : ""}`), el("span", "faint small", clock(song.seconds)));
+      group.append(row);
+    }
+    list.append(group); run = [];
+  };
+  let adBreak = null;
+  for (const entry of entries) {
+    if (entry.type === "song") { adBreak = null; run.push(entry); continue; }
+    flush();
+    if (entry.type === "ad") {
+      if (!adBreak) { adBreak = el("li", "rd-ads"); adBreak.append(el("p", "rd-head", `Ad break · ${at(entry.start)}`)); list.append(adBreak); }
+      const row = el("div", "rd-row");
+      row.append(el("span", "rd-time", at(entry.start)), el("span", "", entry.title), el("span", "faint small", clock(entry.seconds)));
+      row.append(button("Play", () => hear(`/Audio/${entry.id}/stream`, entry.title, "Ad")));
+      adBreak.append(row); continue;
+    }
+    adBreak = null;
+    const link = el("li", `rd-link ${entry.status}`);
+    const status = { planned: "to be written", making: "being written and spoken…", ready: "ready", failed: "failed: silence" }[entry.status] || entry.status;
+    const head = el("div", "rd-row");
+    head.append(el("span", "rd-time", at(entry.start)), el("b", "", `RJ · ${entry.label}`), el("span", "faint small", `${clock(entry.seconds)} · ${status}`));
+    if (entry.status === "ready") head.append(button("Play", () => hear(`/Audio/${entry.id}/stream`, `RJ · ${entry.label}`, station.name)));
+    link.append(head);
+    if (entry.text) link.append(el("p", "small rd-text", `"${entry.text}"`));
+    if (entry.error) link.append(el("p", "small refresh-failed", entry.error));
+    list.append(link);
+  }
+  flush();
 }
 
 // ------------------------------------------------------------ Play a song on a device

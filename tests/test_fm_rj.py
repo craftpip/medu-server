@@ -1,0 +1,319 @@
+"""MĒDU FM's radio jockey and ads, against a pretend ComfyUI, language model and SearXNG."""
+import io
+import json
+import math
+import shutil
+import struct
+import wave
+from contextlib import asynccontextmanager
+
+import httpx
+import pytest
+
+from medu_server.app import create_app
+from medu_server.config import Settings
+from tests.test_fm import ADMIN, OnAir, make
+
+pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs FFmpeg")
+
+WORDS_PER_SECOND = 2.5  # how fast the pretend voice speaks
+
+
+def tone(seconds, rate=24000):
+    """A WAV of a quiet tone, as ComfyUI would save speech."""
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"".join(struct.pack("<h", int(8000 * math.sin(i / 8)))
+                               for i in range(int(seconds * rate))))
+    return out.getvalue()
+
+
+class Studio(OnAir):
+    """Jellyfin and AudioMuse (OnAir), plus ComfyUI, a language model and SearXNG."""
+
+    def __init__(self):
+        super().__init__()
+        self.prompts, self.chats, self.searches, self.uploads = [], [], [], []
+        self.jobs = {}
+        self.nodes = {"FB_Qwen3TTSVoiceDesign": {}, "FB_Qwen3TTSVoiceClone": {},
+                      "ChatterboxMTLTTS": {}, "SeedVCRun": {}}
+        self.say = None  # what the language model says, if not the default
+        self.llm_down = False
+
+    async def handle(self, request):
+        host, path = request.url.host, request.url.path
+        if host == "comfy.test":
+            if path == "/object_info":
+                return httpx.Response(200, json=self.nodes)
+            if path == "/prompt":
+                graph = json.loads(await request.aread())["prompt"]
+                self.prompts.append(graph)
+                job = f"job{len(self.prompts)}"
+                text = next((n["inputs"].get("target_text") or n["inputs"].get("text")
+                             for n in graph.values()
+                             if "target_text" in n["inputs"] or "text" in n["inputs"]), "")
+                self.jobs[job] = max(1.0, len(text.split()) / WORDS_PER_SECOND)
+                return httpx.Response(200, json={"prompt_id": job})
+            if path.startswith("/history/"):
+                job = path.rsplit("/", 1)[1]
+                return httpx.Response(200, json={job: {
+                    "status": {"status_str": "success"},
+                    "outputs": {"9": {"audio": [{"filename": f"{job}.wav",
+                                                 "subfolder": "medu_fm", "type": "output"}]}}}})
+            if path == "/view":
+                job = request.url.params["filename"].split(".")[0]
+                return httpx.Response(200, content=tone(self.jobs[job]))
+            if path == "/upload/image":
+                self.uploads.append(await request.aread())
+                return httpx.Response(200, json={"name": "voice.flac", "subfolder": "medu_fm"})
+        if host == "llm.test":
+            if self.llm_down:
+                return httpx.Response(500, text="down")
+            if path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": "local-model"}]})
+            body = json.loads(await request.aread())
+            self.chats.append(body)
+            assert request.headers["authorization"] == "Bearer sk-secret"
+            words = 30
+            for line in body["messages"][0]["content"].split("\n"):
+                if "words (" in line or "about" in line:
+                    for part in line.split():
+                        if part.isdigit():
+                            words = int(part)
+                            break
+            said = self.say or ("<think>plan it</think>RJ: Hey night owls, "
+                                + " ".join(["groove"] * max(1, words - 3)))
+            return httpx.Response(200, json={"choices": [{"message": {"content": said}}]})
+        if host == "search.test":
+            self.searches.append(request.url.params["q"])
+            return httpx.Response(200, json={"results": [
+                {"title": "Spice Garden, best biryani", "url": "https://spice.example",
+                 "content": "Open late, family biryani for four, Koramangala 5th block."}]})
+        return await super().handle(request)
+
+
+@asynccontextmanager
+async def studio(tmp_path):
+    world = Studio()
+    config = Settings(jellyfin_url="http://jellyfin.test",
+                      database_path=tmp_path / "catalogue.sqlite3",
+                      audiomuse_url="http://muse.test", audiomuse_token="backend-only-secret",
+                      audiomuse_server="home-jellyfin")
+    app = create_app(config, transport=httpx.MockTransport(world.handle))
+    async with app.router.lifespan_context(app):
+        app.state.ai.poll = 0
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gateway.test",
+                                     headers={"X-Emby-Token": "alice-token"}) as client:
+            yield world, app, client
+
+
+async def set_up(client, search=False):
+    body = {"llm": {"url": "http://llm.test", "model": "local-model", "key": "sk-secret"},
+            "comfyui": {"url": "http://comfy.test"}}
+    if search:
+        body["search"] = {"provider": "searxng", "url": "http://search.test"}
+    response = await client.put("/backend/v1/admin/fm/ai", headers=ADMIN, json=body)
+    assert response.status_code == 200, response.text
+    voice = await client.post("/backend/v1/admin/fm/voices", headers=ADMIN, json={
+        "name": "Sam", "description": "A warm, upbeat late-night FM host."})
+    assert voice.status_code == 201, voice.text
+    return voice.json()
+
+
+async def test_settings_keep_keys_secret_and_list_comfyuis_speech_models(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        assert (await client.get("/backend/v1/admin/fm/ai")).status_code == 403
+        await set_up(client)
+        settings = (await client.get("/backend/v1/admin/fm/ai", headers=ADMIN)).json()
+        assert "sk-secret" not in json.dumps(settings)
+        assert settings["llm"]["key_set"] and settings["ready"]["voices"] == 1
+        # Saving without a key keeps the one stored.
+        await client.put("/backend/v1/admin/fm/ai", headers=ADMIN,
+                         json={"llm": {"url": "http://llm.test", "model": "local-model"}})
+        check = (await client.post("/backend/v1/admin/fm/ai/check", headers=ADMIN)).json()
+        assert check["llm"]["ok"] and check["llm"]["models"] == ["local-model"]
+        engines = {e["id"]: e["ready"] for e in check["comfyui"]["engines"]}
+        assert engines == {"qwen": True, "chatterbox": True, "indic_parler": False}
+        assert check["comfyui"]["recommended"] == "qwen"
+        assert check["comfyui"]["others"] == ["Seed-VC (voice conversion, not text to speech)"]
+        # The voice was designed, its take sent back to ComfyUI as its reference.
+        assert world.prompts[0]["1"]["class_type"] == "FB_Qwen3TTSVoiceDesign"
+        assert world.uploads
+        voice = settings["voices"][0]
+        sample = await client.get(f"/backend/v1/admin/fm/voices/{voice['id']}/audio",
+                                  headers=ADMIN)
+        assert sample.status_code == 200 and sample.headers["content-type"] == "audio/mpeg"
+
+
+async def test_the_rj_talks_between_songs_and_everyone_hears_the_link(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        clock = [1_000_000.0]
+        app.state.fm.clock = lambda: clock[0]
+        voice = await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1", frequency="98.3",
+                             description="Late night grooves",
+                             rj={"enabled": True, "name": "RJ Sam", "style": "late_night",
+                                 "every": 2, "seconds": 12, "voice_id": voice["id"],
+                                 "kinds": ["link", "time_check"]})
+        assert station["rj"]["name"] == "RJ Sam"
+        heard = (await client.get(f"/backend/v1/fm/{station['id']}")).json()
+        plan = [heard["now"], *heard["next"]]
+        links = [e for e in plan if e["item"].get("MeduFm")]
+        assert links, plan
+        # A link after every two songs (the first song is the one tuned in to).
+        kinds = ["link" if e["item"].get("MeduFm") else "song" for e in plan]
+        assert "song,song,link" in ",".join(kinds)
+        link = links[0]
+        assert link["seconds"] == 12 and link["item"]["Name"] == "RJ Sam"
+        assert link["item"]["Artists"] == ["98.3 Night FM"]
+        await app.state.fm.settle()
+        # The language model was told who it is, and about the songs either side.
+        chat = world.chats[-1]
+        assert "RJ Sam" in chat["messages"][0]["content"]
+        assert "98.3 Night FM" in chat["messages"][0]["content"]
+        assert "Playing next" in chat["messages"][1]["content"]
+        # Spoken from the voice's reference, then fitted to its slot exactly.
+        clone = world.prompts[-1]["2"]
+        assert clone["class_type"] == "FB_Qwen3TTSVoiceClone"
+        assert clone["inputs"]["ref_text"] and "think" not in clone["inputs"]["target_text"]
+        assert not clone["inputs"]["target_text"].startswith("RJ:")
+        audio = await client.get(f"/Audio/{link['item']['Id']}/universal?container=mp3")
+        assert audio.status_code == 200 and audio.headers["content-type"] == "audio/mpeg"
+        length = await app.state.ai.audio_length(audio.content)
+        assert abs(length - 12) < 0.15, length
+        # Its playback reports don't reach Jellyfin and aren't listening history.
+        report = await client.post("/Sessions/Playing", json={"ItemId": link["item"]["Id"]})
+        assert report.status_code == 204
+        assert (await client.get(f"/Items/{link['item']['Id']}/Images/Primary")
+                ).status_code == 404
+
+
+async def test_a_link_still_plays_as_names_when_the_language_model_is_down(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        world.llm_down = True
+        station = await make(client, source="playlist", playlist_id="p1", name="Midnight FM",
+                             rj={"enabled": True, "every": 1, "seconds": 10})
+        response = await client.post(f"/backend/v1/admin/fm/{station['id']}/sample",
+                                     headers=ADMIN, json={"kind": "link"})
+        assert response.status_code == 200, response.text
+        sample = response.json()
+        assert "Midnight FM" in sample["text"] and sample["text"].startswith("That was")
+        audio = await client.get(sample["audio"], headers=ADMIN)
+        assert audio.status_code == 200
+
+
+async def test_too_long_a_link_is_written_again_shorter(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1",
+                             rj={"enabled": True, "every": 1, "seconds": 8})
+        world.say = " ".join(["word"] * 60)  # 24 seconds at the pretend voice's pace
+        chats = len(world.chats)
+        await client.post(f"/backend/v1/admin/fm/{station['id']}/sample", headers=ADMIN,
+                          json={})
+        asked = [c["messages"][0]["content"] for c in world.chats[chats:]]
+        assert len(asked) >= 2 and "about 21 words" in asked[0]
+        assert any(f"about {n} words" in asked[1] for n in range(6, 21))
+
+
+async def test_ads_from_a_web_search_air_in_ad_breaks_on_the_rundown(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        clock = [1_000_000.0]
+        app.state.fm.clock = lambda: clock[0]
+        voice = await set_up(client, search=True)
+        made = await client.post("/backend/v1/admin/fm/ads", headers=ADMIN, json={
+            "name": "Spice Garden", "kind": "search", "query": "best biryani Koramangala",
+            "brief": "Spice Garden restaurant", "seconds": 20, "voice_id": voice["id"]})
+        assert made.status_code == 201, made.text
+        written = await client.post("/backend/v1/admin/fm/ads", headers=ADMIN, json={
+            "name": "MĒDU", "kind": "script", "text": "MĒDU: all your music, everywhere.",
+            "seconds": 10})
+        await app.state.breaks.settle()
+        ads = {a["name"]: a for a in (await client.get("/backend/v1/admin/fm/ads",
+                                                       headers=ADMIN)).json()["ads"]}
+        assert world.searches == ["best biryani Koramangala"]
+        assert ads["Spice Garden"]["status"] == "ready"
+        assert ads["Spice Garden"]["sources"] == ["https://spice.example"]
+        assert any("Koramangala 5th block" in c["messages"][1]["content"]
+                   for c in world.chats)
+        assert ads["MĒDU"]["script"] == "MĒDU: all your music, everywhere."
+        assert written.json()["id"] in ads["MĒDU"]["id"]
+        station = await make(client, source="playlist", playlist_id="p1",
+                             ads={"enabled": True, "every": 2, "per_break": 2},
+                             rj={"enabled": True, "every": 3, "seconds": 10,
+                                 "kinds": ["station_id"]})
+        rundown = (await client.get(f"/backend/v1/admin/fm/{station['id']}/rundown",
+                                    headers=ADMIN)).json()
+        entries = rundown["entries"]
+        # Planned an hour ahead, every entry starting where the one before it ends.
+        assert entries[-1]["start"] + entries[-1]["seconds"] * 1000 - clock[0] * 1000 >= 3.6e6
+        for a, b in zip(entries, entries[1:]):
+            assert abs(a["start"] + a["seconds"] * 1000 - b["start"]) < 2
+        types = [e["type"] for e in entries]
+        assert "ad" in types and "link" in types and "song" in types
+        first_ads = [e for e in entries if e["type"] == "ad"][:2]
+        assert {e["title"] for e in first_ads} == {"Spice Garden", "MĒDU"}
+        assert all(e["label"] == "Station ID" for e in entries if e["type"] == "link")
+        # No more than two songs back to back before an ad break.
+        run = 0
+        for entry in entries:
+            run = run + 1 if entry["type"] == "song" else 0
+            assert run <= 3
+        # The ad plays at its real length from the gateway.
+        ad = first_ads[0]
+        audio = await client.get(f"/Audio/{ad['id']}/stream?static=true")
+        assert audio.status_code == 200
+        assert abs(await app.state.ai.audio_length(audio.content) - ad["seconds"]) < 0.15
+        # Changing the station plans its breaks again; no break is left behind.
+        await client.put(f"/backend/v1/admin/fm/{station['id']}", headers=ADMIN, json={
+            "name": "Night FM", "source": "playlist", "playlist_id": "p1"})
+        later = (await client.get(f"/backend/v1/admin/fm/{station['id']}/rundown",
+                                  headers=ADMIN)).json()["entries"]
+        assert all(e["type"] == "song" for e in later[1:])
+
+
+async def test_links_are_only_made_for_listeners_and_soon(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        clock = [1_000_000.0]
+        app.state.fm.clock = lambda: clock[0]
+        await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1",
+                             rj={"enabled": True, "every": 1, "seconds": 10})
+        before = len(world.prompts)
+        rundown = (await client.get(f"/backend/v1/admin/fm/{station['id']}/rundown",
+                                    headers=ADMIN)).json()["entries"]
+        await app.state.fm.settle()
+        assert len(world.prompts) == before  # the dashboard looking makes nothing
+        assert sum(e["type"] == "link" for e in rundown) > 5
+        await client.get(f"/backend/v1/fm/{station['id']}")
+        await app.state.fm.settle()
+        made = len(world.prompts) - before
+        soon = sum(1 for e in rundown if e["type"] == "link"
+                   and e["start"] / 1000 < clock[0] + 20 * 60)
+        assert made == soon and 0 < made < sum(e["type"] == "link" for e in rundown)
+
+
+async def test_a_station_of_songs_that_sound_like_a_playlist(tmp_path, monkeypatch):
+    from medu_server import fm
+    monkeypatch.setattr(fm, "MIN_SONGS", 1)
+    async with studio(tmp_path) as (world, app, client):
+        station = await make(client, sources=[{"type": "like", "of": "playlist",
+                                               "ids": ["p2"], "size": 10}])
+        settings = (await client.get("/backend/v1/admin/fm", headers=ADMIN)).json()
+        source = settings["stations"][0]["sources"][0]
+        assert source["type"] == "like" and source["of"] == "playlist"
+        assert source["picks"] == [{"id": "p2", "name": "P2"}]
+        # AudioMuse was asked for songs like the playlist's own (three, seed).
+        asked = {r.url.path for r in world.provider_calls if "similar" in r.url.path}
+        assert asked
+        heard = (await client.get(f"/backend/v1/fm/{station['id']}")).json()
+        ids = {e["item"]["Id"] for e in [heard["now"], *heard["next"]]}
+        assert ids and not ids & {"three", "seed"}  # not the playlist's own songs
+        mixed = await make(client, sources=[{"type": "like", "of": "playlist", "ids": ["p2"],
+                                             "size": 10, "include": True}])
+        assert mixed["songs"] > station["songs"]
