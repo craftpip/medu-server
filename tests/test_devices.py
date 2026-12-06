@@ -867,3 +867,21 @@ async def test_a_station_moves_to_another_device_as_a_station(tmp_path):
         missing = await client.post("/backend/v1/devices/command", headers=auth("phone"),
                                     json={"device_id": "desk", "action": "tune"})
         assert missing.status_code == 422
+
+
+async def test_moving_a_station_tunes_the_other_device_in(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), session("s-phone", "phone", item="song")]
+        station = {"Id": "st1", "Name": "Flash FM", "Frequency": "97.9"}
+        await client.post("/Sessions/Playing", json={"ItemId": "song", "MeduFm": station},
+                          headers=auth("phone"))
+        world.commands.clear()
+        moved = await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                                  json={"to": "desk", "from": "phone"})
+        assert moved.status_code == 200 and moved.json()["station_id"] == "st1"
+        # The song itself is never sent to the desk; the phone is stopped.
+        assert not any("/Playing" in c[0] and "s-desk" in c[0] for c in world.commands)
+        assert ("/Sessions/s-phone/Playing/Stop", {}, None) in world.commands
+        data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
+        desk = next(d for d in data["devices"] if d["device_id"] == "desk")
+        assert desk["tune"]["station_id"] == "st1"
