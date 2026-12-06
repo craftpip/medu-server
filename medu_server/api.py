@@ -13,6 +13,7 @@ from . import activity as activity_log
 from . import libraries
 from .audiomuse import ProviderUnavailable
 from .devices import client_info
+from .fm import DEFAULT_REFRESH_HOURS
 from .jellyfin import key, valid_id
 
 router = APIRouter(prefix="/backend")
@@ -572,28 +573,64 @@ async def start_neural(request: Request, body: Analysis):
 FM_ID = PathParam(pattern=r"^[0-9a-f]{32}$")
 
 
+JellyfinId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
+
+
+class Source(Input):
+    """One place a station's songs come from: a sound (`type` "vibe": `query`, `steering`,
+    `size` songs), or Jellyfin playlists, artists, genres, albums or single songs (`type`
+    "playlist", "artist", "genre", "album", "song": their `ids`)."""
+    type: Literal["vibe", "playlist", "artist", "genre", "album", "song"]
+    query: str = Field(default="", max_length=500)
+    steering: list[Steer] = Field(default_factory=list, max_length=10)
+    size: int = Field(default=40, ge=5, le=200)
+    ids: list[JellyfinId] = Field(default_factory=list, max_length=50)
+
+    def settings(self):
+        if self.type == "vibe":
+            if not self.query:
+                raise HTTPException(422, "Describe the station's sound.")
+            return {"type": "vibe", "query": self.query, "size": self.size,
+                    "steering": [term.model_dump() for term in self.steering]}
+        if not self.ids:
+            raise HTTPException(422, f"Pick at least one {self.type}.")
+        return {"type": self.type, "ids": list(dict.fromkeys(self.ids))}
+
+
 class Station(Input):
-    """An FM station's settings. `source` says where its songs come from: a sound (`query`,
-    `steering`, `size` songs), a Jellyfin playlist (`playlist_id`) or one song on a loop
-    (`item_id`)."""
+    """An FM station's settings. Its songs come from every one of `sources` together, each
+    song once. `refresh_hours`: how often they are read again by themselves (0: never; left
+    out: every day, and never for a station of single songs).
+
+    A station of one source can still be sent the old way: `source` ("vibe", "playlist" or
+    "song") with `query`, `steering` and `size`, `playlist_id`, or `item_id`."""
     name: str = Field(min_length=1, max_length=80)
     frequency: str = Field(default="", max_length=12)  # shown on the dial, as "98.3"
     description: str = Field(default="", max_length=300)
+    sources: list[Source] = Field(default_factory=list, max_length=20)
+    order: Literal["shuffle", "in_order"] = "shuffle"
+    library_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,128}$")
+    refresh_hours: int | None = Field(default=None, ge=0, le=24 * 365)
     source: Literal["vibe", "playlist", "song"] = "vibe"
     query: str = Field(default="", max_length=500)
     steering: list[Steer] = Field(default_factory=list, max_length=10)
     size: int = Field(default=40, ge=5, le=200)
     playlist_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,128}$")
     item_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,128}$")
-    order: Literal["shuffle", "in_order"] = "shuffle"
-    library_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,128}$")
 
     def settings(self):
-        need = {"vibe": "query", "playlist": "playlist_id", "song": "item_id"}[self.source]
-        if not getattr(self, need):
-            raise HTTPException(422, f"A station from a {self.source} needs {need}")
-        data = self.model_dump()
-        data["steering"] = [term.model_dump() for term in self.steering]
+        sources = self.sources
+        if not sources:
+            pick = self.playlist_id if self.source == "playlist" else self.item_id
+            sources = [Source(type=self.source, query=self.query, steering=self.steering,
+                              size=self.size, ids=[pick] if pick else [])]
+        data = {name: getattr(self, name) for name in (
+            "name", "frequency", "description", "order", "library_id", "refresh_hours")}
+        data["sources"] = [source.settings() for source in sources]
+        if all(source.type == "song" for source in sources):
+            data["refresh_hours"] = 0
+        elif self.refresh_hours is None:
+            data["refresh_hours"] = DEFAULT_REFRESH_HOURS
         return data
 
 
@@ -601,7 +638,9 @@ class Station(Input):
 async def fm_stations(request: Request):
     """The FM stations you can hear, each with what's on air: `{"stations": [{id, name,
     frequency, description, source, order, library_id, songs, seconds, now: {item, start,
-    seconds}, next: [...], server_time}], "server_time"}`. Times are milliseconds of server
+    seconds}, next: [...], server_time}], "server_time"}`. `source` is what the station is
+    made from ("vibe", "playlist", "artist", "genre", "album", "song", or "mix" for several
+    kinds). Times are milliseconds of server
     time: play `now.item` from `server_time - now.start`, then each of `next` at its
     `start`."""
     return await request.app.state.fm.listing(await who(request))
@@ -618,8 +657,11 @@ async def fm_station(request: Request, station_id: str = FM_ID):
 
 @router.get("/v1/admin/fm")
 async def fm_admin_list(request: Request):
-    await who(request, admin=True)
-    return {"stations": request.app.state.fm.stations(admin=True)}
+    """Every station with its settings: each of `sources` with what its picks are called
+    (`picks`) and how many songs it brought (`songs`), when the songs were last read (`read`)
+    and will be read again (`next_refresh`, null: never), and the last refresh that failed,
+    wholly or for some sources (`refresh_error`, `refresh_failed`). Times in milliseconds."""
+    return request.app.state.fm.admin_list(await who(request, admin=True))
 
 
 @router.post("/v1/admin/fm", status_code=201)

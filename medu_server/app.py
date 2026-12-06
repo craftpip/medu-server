@@ -313,6 +313,7 @@ def create_app(settings: Settings | None = None, *, transport=None):
                 # analysis finish as "completed" instead of being marked resumable.
                 for task in background:
                     task.cancel()
+                await app.state.fm.close()
                 await app.state.catalogue.close()
                 await app.state.acoustic.close()
                 await app.state.devices.hub.close()

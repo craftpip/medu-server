@@ -1094,55 +1094,155 @@ async function pollDevices() {
 document.addEventListener("visibilitychange", () => { if (!document.hidden && token) pollDevices(); });
 
 // ------------------------------------------------------------ FM stations (admins)
-let fmEditing = null, fmSong = null, fmSource = "vibe";
-function fmShowSource(source) {
-  fmSource = source;
-  for (const tab of $("fm-source").children) tab.setAttribute("aria-selected", String(tab.dataset.source === source));
-  for (const part of $("fm-form").querySelectorAll("[data-for]")) part.hidden = !part.dataset.for.split(" ").includes(source);
+let fmEditing = null;
+// A station is made of any number of sources, each a block in the form: a sound, or picks
+// (playlists, artists, genres, albums, single songs).
+const FM_KIND = {
+  vibe: { title: "A sound", one: "sound", many: "sounds" },
+  playlist: { title: "Playlists", one: "playlist", many: "playlists", hint: "tick one or more", ticks: true },
+  artist: { title: "Artists", one: "artist", many: "artists", hint: "add one or more" },
+  genre: { title: "Genres", one: "genre", many: "genres", hint: "tick one or more", ticks: true },
+  album: { title: "Albums", one: "album", many: "albums", hint: "add one or more" },
+  song: { title: "Songs", one: "song", many: "songs", hint: "add one or more" },
+};
+let fmBlocks = [];
+// Every playlist, and every genre that has songs: read once each time the form opens.
+let fmOptions = {};
+function fmLoadOptions(kind) {
+  const id = encodeURIComponent(user.user_id);
+  const path = kind === "playlist"
+    ? `/Users/${id}/Items?${new URLSearchParams({ IncludeItemTypes: "Playlist", Recursive: "true", SortBy: "SortName" })}`
+    : `/MusicGenres?${new URLSearchParams({ UserId: user.user_id, SortBy: "SortName", IncludeItemTypes: "Audio" })}`;
+  fmOptions[kind] ||= api(path).then(page => (page.Items || []).map(o => ({ id: o.Id, name: o.Name || "", count: (kind === "playlist" ? o.ChildCount : o.SongCount) || 0 })), () => null);
+  return fmOptions[kind];
 }
-$("fm-source").addEventListener("click", event => { const tab = event.target.closest("[data-source]"); if (tab) fmShowSource(tab.dataset.source); });
-async function fmPlaylists(selected = "") {
-  const select = $("fm-playlist");
-  try {
-    const page = await api(`/Users/${encodeURIComponent(user.user_id)}/Items?${new URLSearchParams({ IncludeItemTypes: "Playlist", Recursive: "true", SortBy: "SortName" })}`);
-    select.replaceChildren(new Option("Pick a playlist", ""), ...(page.Items || []).map(p => new Option(`${p.Name}${p.ChildCount ? ` (${p.ChildCount})` : ""}`, p.Id)));
-  } catch { select.replaceChildren(new Option("Your playlists couldn't be loaded", "")); }
-  select.value = selected;
+function fmSearchPath(kind, term) {
+  if (kind === "artist") return `/Artists?${new URLSearchParams({ SearchTerm: term, UserId: user.user_id, Limit: "20" })}`;
+  return `/Users/${encodeURIComponent(user.user_id)}/Items?${new URLSearchParams({ SearchTerm: term, IncludeItemTypes: kind === "album" ? "MusicAlbum" : "Audio", Recursive: "true", Limit: "20" })}`;
 }
-function fmPickSong(item) {
-  fmSong = item ? { id: item.Id, label: [item.Name, item.Artists?.join(", ")].filter(Boolean).join(" · ") } : null;
-  $("fm-song-picked").textContent = fmSong ? `On a loop: ${fmSong.label}` : "";
-  for (const b of $("fm-song-results").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.id === fmSong?.id));
+function fmAddBlock(kind, source = null) {
+  const about = FM_KIND[kind], node = el("section", "fm-block"), head = el("div", "fm-block-head"), count = el("span", "count dim small");
+  const remove = el("button", "ghost", "Remove"); remove.type = "button"; remove.setAttribute("aria-label", `Remove ${about.title}`);
+  head.append(el("h3", "", about.title), count, remove); node.append(head);
+  const block = { kind, node, picks: new Map() };
+  remove.addEventListener("click", () => { fmBlocks = fmBlocks.filter(b => b !== block); node.remove(); });
+  if (kind === "vibe") {
+    const grid = el("div", "fm-grid"), sound = el("label", "wide", "Sound"), size = el("label", "", "Songs");
+    const query = el("input"), songs = el("input");
+    query.maxLength = 500; query.placeholder = "Describe it: late night jazz with soft saxophone"; query.value = source?.query || "";
+    songs.type = "number"; songs.min = 5; songs.max = 200; songs.value = source?.size || 40;
+    sound.append(query); size.append(songs); grid.append(sound, size); node.append(grid);
+    if (source?.songs) count.textContent = `${source.songs} songs now`;
+    block.focus = () => query.focus();
+    block.source = () => {
+      if (!query.value.trim()) { query.focus(); throw new Error("Describe the sound, or remove it."); }
+      return { type: "vibe", query: query.value.trim(), size: Math.min(200, Math.max(5, Number(songs.value) || 40)), steering: source?.steering || [] };
+    };
+  } else {
+    const names = Object.fromEntries((source?.picks || []).map(pick => [pick.id, pick.name]));
+    for (const id of source?.ids || []) block.picks.set(id, names[id] || "");
+    const label = el("label", "", about.ticks ? `Find ${about.one === "album" ? "an" : "a"} ${about.one} ` : `Search for ${/^[aeiou]/.test(about.one) ? "an" : "a"} ${about.one} `), find = el("input");
+    find.type = "search"; find.maxLength = 200; label.append(el("span", "faint small", about.hint), find);
+    const grid = el("div", "fm-grid"); label.className = "wide"; grid.append(label); node.append(grid);
+    block.focus = () => find.focus();
+    block.source = () => {
+      if (!block.picks.size) { find.focus(); throw new Error(`${about.title}: ${about.ticks ? "tick" : "add"} at least one, or remove them.`); }
+      if (block.picks.size > 50) throw new Error(`${about.title}: up to 50 at a time. Add another lot for more.`);
+      return { type: kind, ids: [...block.picks.keys()] };
+    };
+    if (about.ticks) fmTicks(block, find, count); else fmSearch(block, find, count);
+  }
+  fmBlocks.push(block); $("fm-blocks").append(node);
+  return block;
 }
-let fmSearchTimer;
-$("fm-song-query").addEventListener("input", () => {
-  clearTimeout(fmSearchTimer);
-  fmSearchTimer = setTimeout(async () => {
-    const term = $("fm-song-query").value.trim();
-    if (!term) { $("fm-song-results").replaceChildren(); return; }
-    const page = await api(`/Users/${encodeURIComponent(user.user_id)}/Items?${new URLSearchParams({ SearchTerm: term, IncludeItemTypes: "Audio", Recursive: "true", Limit: "20" })}`).catch(() => ({}));
-    $("fm-song-results").replaceChildren(...(page.Items || []).map(item => {
-      const li = el("li"), b = el("button", "", [item.Name, item.Artists?.join(", ")].filter(Boolean).join(" · "));
-      b.type = "button"; b.dataset.id = item.Id; b.setAttribute("aria-pressed", String(item.Id === fmSong?.id));
-      b.prepend(cover(trackImage(item), 48));
-      b.addEventListener("click", () => fmPickSong(item));
-      li.append(b); return li;
+// A tick list (playlists, genres) with a box to narrow it down.
+async function fmTicks(block, find, count) {
+  const about = FM_KIND[block.kind], list = el("ul", "fm-checks"); list.setAttribute("aria-label", about.title);
+  block.node.append(list); count.textContent = `Loading your ${about.many}…`;
+  const options = await fmLoadOptions(block.kind);
+  if (!options) { count.textContent = `Your ${about.many} couldn't be loaded.`; return; }
+  const had = new Set(block.picks.keys());
+  const said = () => {
+    const chosen = block.picks.size, songs = options.filter(o => block.picks.has(o.id)).reduce((sum, o) => sum + o.count, 0);
+    count.textContent = !options.length && !chosen ? `There are no ${about.many} in Jellyfin yet.` : chosen ? `${chosen} chosen${songs ? ` · ${songs} ${songs === 1 ? "song" : "songs"}` : ""}` : "None chosen yet";
+  };
+  const render = () => {
+    const term = find.value.trim().toLowerCase();
+    // One the station has that Jellyfin no longer lists stays, so it can be unticked.
+    const gone = [...block.picks].filter(([id]) => !options.some(o => o.id === id)).map(([id, name]) => ({ id, name: name || "No longer in Jellyfin", gone: true }));
+    // What the station already had comes first, so it is in sight when changing it.
+    const shown = [...gone, ...options.filter(o => had.has(o.id)), ...options.filter(o => !had.has(o.id))].filter(o => o.gone || !term || o.name.toLowerCase().includes(term));
+    list.replaceChildren(...shown.map(option => {
+      const li = el("li", option.gone ? "gone" : ""), label = el("label"), box = el("input");
+      box.type = "checkbox"; box.checked = block.picks.has(option.id);
+      box.addEventListener("change", () => { if (box.checked) block.picks.set(option.id, option.name); else block.picks.delete(option.id); said(); });
+      label.append(box, el("span", "name", option.name));
+      if (option.gone) label.append(el("span", "faint small", "gone")); else if (option.count) label.append(el("span", "faint small", String(option.count)));
+      li.append(label); return li;
     }));
-  }, 250);
+    if (!shown.length && options.length) list.append(el("li", "dim small", `No ${about.many} match that.`));
+    said();
+  };
+  find.addEventListener("input", render); render();
+}
+// Search and add (artists, albums, songs): what is added shows as chips that come off again.
+function fmSearch(block, find, count) {
+  const about = FM_KIND[block.kind], results = el("ol", "fm-songs"), picked = el("ul", "fm-picked"); picked.setAttribute("aria-label", `${about.title} on this station`);
+  block.node.append(results, picked);
+  const render = () => {
+    picked.replaceChildren(...[...block.picks].map(([id, name]) => {
+      const li = el("li"), off = el("button");
+      off.type = "button"; off.title = "Take off"; off.setAttribute("aria-label", `Take ${name || "it"} off`); off.append(icon("x"));
+      off.addEventListener("click", () => { block.picks.delete(id); render(); });
+      li.append(el("span", "", name || "No longer in Jellyfin"), off); return li;
+    }));
+    for (const b of results.querySelectorAll("button")) b.setAttribute("aria-pressed", String(block.picks.has(b.dataset.id)));
+    count.textContent = block.picks.size ? `${block.picks.size} added` : "None added yet";
+  };
+  let timer;
+  find.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      const term = find.value.trim();
+      if (!term) { results.replaceChildren(); return; }
+      const page = await api(fmSearchPath(block.kind, term)).catch(() => ({}));
+      if (term !== find.value.trim()) return;  // an older answer
+      const found = page.Items || [];
+      results.replaceChildren(...found.map(item => {
+        const by = block.kind === "album" ? item.AlbumArtist : block.kind === "song" ? item.Artists?.join(", ") : "";
+        const name = [item.Name, by].filter(Boolean).join(" · ");
+        const li = el("li"), b = el("button", "", name);
+        b.type = "button"; b.dataset.id = item.Id;
+        b.prepend(cover(block.kind === "song" ? trackImage(item) : item.ImageTags?.Primary ? item.Id : null, 48));
+        b.addEventListener("click", () => { if (block.picks.has(item.Id)) block.picks.delete(item.Id); else block.picks.set(item.Id, name); render(); });
+        li.append(b); return li;
+      }));
+      if (!found.length) results.replaceChildren(el("li", "dim small", `No ${about.many} match that.`));
+      render();
+    }, 250);
+  });
+  render();
+}
+$("fm-add").addEventListener("click", event => {
+  const add = event.target.closest("[data-add]"); if (!add) return;
+  const block = fmAddBlock(add.dataset.add); block.node.scrollIntoView({ block: "nearest", behavior: "smooth" }); block.focus();
 });
 function fmOpen(station = null) {
-  fmEditing = station;
+  fmEditing = station; fmOptions = {};
   $("fm-form-title").textContent = station ? `Change ${station.name}` : "New station";
   $("fm-save").textContent = station ? "Save" : "Put on air";
   $("fm-name").value = station?.name || ""; $("fm-frequency").value = station?.frequency || "";
-  $("fm-description").value = station?.description || ""; $("fm-query").value = station?.query || "";
-  $("fm-size").value = station?.size || 40; $("fm-order").value = station?.order || "shuffle";
+  $("fm-description").value = station?.description || ""; $("fm-order").value = station?.order || "shuffle";
   $("fm-library").replaceChildren(...[...$("library").options].map(o => new Option(o.value ? o.text : "All libraries", o.value)));
   $("fm-library").value = station?.library_id || "";
-  $("fm-song-query").value = ""; $("fm-song-results").replaceChildren();
-  fmPickSong(station?.item_id ? { Id: station.item_id, Name: "the song it plays now" } : null);
-  fmShowSource(station?.source || "vibe");
-  fmPlaylists(station?.playlist_id || "");
+  for (const option of [...$("fm-refresh").options]) if (option.dataset.own) option.remove();
+  $("fm-refresh").value = String(station?.refresh_hours || (station && station.source !== "song" ? 0 : 24));
+  if ($("fm-refresh").selectedIndex < 0) {  // set some other way: keep it
+    const own = new Option(`Every ${station.refresh_hours} hours`, station.refresh_hours); own.dataset.own = "1";
+    $("fm-refresh").append(own); $("fm-refresh").value = String(station.refresh_hours);
+  }
+  fmBlocks = []; $("fm-blocks").replaceChildren();
+  for (const source of station?.sources || []) fmAddBlock(source.type, source);
   $("fm-form").hidden = false; $("fm-name").focus();
 }
 $("fm-new").addEventListener("click", () => fmOpen());
@@ -1150,15 +1250,10 @@ $("fm-cancel").addEventListener("click", () => { $("fm-form").hidden = true; fmE
 $("fm-form").addEventListener("submit", event => {
   event.preventDefault();
   action($("fm-save"), async () => {
+    if (!fmBlocks.length) throw new Error("Add where the station's songs come from: a sound, playlists, artists, genres, albums or songs.");
     const body = { name: $("fm-name").value.trim(), frequency: $("fm-frequency").value.trim(),
-      description: $("fm-description").value.trim(), source: fmSource, order: $("fm-order").value };
-    if (fmSource === "vibe") Object.assign(body, { query: $("fm-query").value.trim(), size: Number($("fm-size").value) || 40, library_id: $("fm-library").value });
-    if (fmSource === "playlist") body.playlist_id = $("fm-playlist").value;
-    if (fmSource === "song") body.item_id = fmSong?.id || "";
-    if (fmSource === "vibe" && !body.query) throw new Error("Describe the station's sound.");
-    if (fmSource === "playlist" && !body.playlist_id) throw new Error("Pick a playlist.");
-    if (fmSource === "song" && !body.item_id) throw new Error("Search for a song and pick it.");
-    if (fmEditing?.steering) body.steering = fmEditing.steering;
+      description: $("fm-description").value.trim(), order: $("fm-order").value, library_id: $("fm-library").value,
+      refresh_hours: Number($("fm-refresh").value), sources: fmBlocks.map(block => block.source()) };
     const saved = await api(fmEditing ? `/backend/v1/admin/fm/${fmEditing.id}` : "/backend/v1/admin/fm",
       { method: fmEditing ? "PUT" : "POST", body: JSON.stringify(body) });
     $("fm-form").hidden = true; fmEditing = null;
@@ -1166,7 +1261,31 @@ $("fm-form").addEventListener("submit", event => {
     await loadStations();
   });
 });
-const FM_SOURCE = { vibe: "From a sound", playlist: "From a playlist", song: "One song on a loop" };
+// Where a station's songs come from, in plain words: "A sound · 2 playlists · Artists: A, B".
+function fmFrom(station) {
+  const sources = station.sources || [];
+  if (sources.length === 1 && sources[0].type === "song" && sources[0].ids.length === 1) return "One song on a loop";
+  return sources.map(source => {
+    if (source.type === "vibe") return sources.length === 1 ? `From a sound: "${source.query}"` : `A sound: "${source.query}"`;
+    const { one, many } = FM_KIND[source.type], names = (source.picks || []).map(p => p.name).filter(Boolean), n = source.ids.length;
+    if (source.type === "song" || names.length !== n || n > 3 || sources.length > 3) return `${n} ${n === 1 ? one : many}`;
+    return `${(n === 1 ? one : many).replace(/^./, c => c.toUpperCase())}: ${names.join(", ")}`;
+  }).join(" · ");
+}
+// "3 hours", "2 days": how far apart two moments are, roughly.
+function fmSpan(ms) {
+  const minutes = Math.max(0, ms) / 60000;
+  const [n, unit] = minutes < 90 ? [Math.max(1, Math.round(minutes)), "minute"] : minutes < 36 * 60 ? [Math.round(minutes / 60), "hour"] : [Math.round(minutes / 1440), "day"];
+  return `${n} ${unit}${n === 1 ? "" : "s"}`;
+}
+const fmAgo = ms => ms < 90000 ? "just now" : `${fmSpan(ms)} ago`;
+function fmRefreshLine(station, now) {
+  if (station.source === "song") return "";
+  const every = { 0: "Doesn't refresh by itself", 6: "Refreshes every 6 hours", 24: "Refreshes every day", 168: "Refreshes every week" }[station.refresh_hours] || `Refreshes every ${station.refresh_hours} hours`;
+  const read = `songs last read ${fmAgo(now - station.read)}`;
+  const next = station.next_refresh == null ? "" : station.next_refresh <= now ? " · due now" : ` · next in ${fmSpan(station.next_refresh - now)}`;
+  return `${every} · ${read}${next}`;
+}
 let fmTimer;
 async function loadStations() {
   clearTimeout(fmTimer);
@@ -1183,9 +1302,12 @@ async function loadStations() {
     const li = el("li", "fm-station");
     const info = el("div");
     info.append(el("h3", "", station.name));
-    const order = station.source === "song" ? "" : station.order === "in_order" ? " · in order" : " · shuffled";
-    info.append(el("p", "dim small", `${FM_SOURCE[station.source]}${station.query ? `: "${station.query}"` : ""} · ${station.songs} ${station.songs === 1 ? "song" : "songs"}, ${duration(station.seconds)}${order}`));
+    const order = station.songs === 1 ? "" : station.order === "in_order" ? " · in order" : " · shuffled";
+    info.append(el("p", "dim small", `${fmFrom(station)} · ${station.songs} ${station.songs === 1 ? "song" : "songs"}, ${duration(station.seconds)}${order}`));
     if (station.description) info.append(el("p", "faint small", station.description));
+    const refreshes = fmRefreshLine(station, settings.server_time);
+    if (refreshes) info.append(el("p", "faint small", refreshes));
+    if (station.refresh_error) info.append(el("p", "small refresh-failed", `The last refresh, ${fmAgo(settings.server_time - station.refresh_failed)}, couldn't read everything; what it couldn't read kept the songs it had. ${station.refresh_error}`));
     const now = onAir[station.id]?.now;
     if (now) {
       const row = el("div", "on-air");
@@ -1202,7 +1324,7 @@ async function loadStations() {
     actions.append(button("Change", async () => fmOpen(station)));
     actions.append(button("Read songs again", async () => {
       const saved = await api(`/backend/v1/admin/fm/${station.id}/refresh`, { method: "POST" });
-      notice(`${saved.name}: ${saved.songs} ${saved.songs === 1 ? "song" : "songs"}.`); await loadStations();
+      notice(`${saved.name}: ${saved.songs} ${saved.songs === 1 ? "song" : "songs"}.${saved.refresh_error ? ` Some couldn't be read again. ${saved.refresh_error}` : ""}`, Boolean(saved.refresh_error)); await loadStations();
     }));
     actions.append(button("Delete", async () => {
       if (!confirm(`Take ${station.name} off air for good?`)) return;

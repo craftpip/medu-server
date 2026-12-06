@@ -149,30 +149,27 @@
             <label>Frequency <span class="faint small">optional, shown on the dial</span><input id="fm-frequency" maxlength="12" placeholder="98.3"></label>
             <label class="wide">Description <span class="faint small">optional</span><input id="fm-description" maxlength="300" placeholder="Slow jazz and soul, all night long"></label>
           </div>
-          <div class="tabs" role="tablist" id="fm-source" aria-label="Where the songs come from">
-            <button type="button" class="tab" role="tab" aria-selected="true" data-source="vibe">A sound</button>
-            <button type="button" class="tab" role="tab" aria-selected="false" data-source="playlist">A playlist</button>
-            <button type="button" class="tab" role="tab" aria-selected="false" data-source="song">One song</button>
+          <div class="fm-add">
+            <p class="fm-add-title">Add songs from <span class="faint small">as many as you like; the station plays them all, each song once</span></p>
+            <div class="tabs" id="fm-add">
+              <button type="button" class="tab" data-add="vibe">A sound</button>
+              <button type="button" class="tab" data-add="playlist">Playlists</button>
+              <button type="button" class="tab" data-add="artist">Artists</button>
+              <button type="button" class="tab" data-add="genre">Genres</button>
+              <button type="button" class="tab" data-add="album">Albums</button>
+              <button type="button" class="tab" data-add="song">Songs</button>
+            </div>
           </div>
-          <div class="fm-grid" data-for="vibe">
-            <label class="wide">Sound<input id="fm-query" maxlength="500" placeholder="Describe it: late night jazz with soft saxophone"></label>
-            <label>Songs<input id="fm-size" type="number" min="5" max="200" value="40"></label>
-            <label>Library<select id="fm-library"><option value="">All libraries</option></select></label>
-          </div>
-          <div class="fm-grid" data-for="playlist" hidden>
-            <label class="wide">Playlist<select id="fm-playlist"><option value="">Loading your playlists…</option></select></label>
-          </div>
-          <div class="fm-grid" data-for="song" hidden>
-            <label class="wide">Song<input id="fm-song-query" maxlength="200" placeholder="Search for a song"></label>
-            <ol id="fm-song-results" class="fm-songs wide"></ol>
-            <p id="fm-song-picked" class="dim small wide"></p>
-          </div>
-          <div class="fm-grid" data-for="vibe playlist">
+          <div id="fm-blocks" class="fm-blocks"></div>
+          <div class="fm-grid">
+            <label>Library <span class="faint small">for sounds, artists, genres, albums</span><select id="fm-library"><option value="">All libraries</option></select></label>
             <label>Order<select id="fm-order"><option value="shuffle">Shuffled</option><option value="in_order">In order</option></select></label>
+            <label>Refresh songs<select id="fm-refresh"><option value="0">Never</option><option value="6">Every 6 hours</option><option value="24">Every day</option><option value="168">Every week</option></select></label>
           </div>
+          <p class="faint small" id="fm-refresh-hint">Refreshing reads everything again: playlists and the library as they are then, and other songs for a sound. A station of single songs has nothing to refresh.</p>
           <div class="tile-actions"><button type="submit" id="fm-save" class="primary">Put on air</button><button type="button" id="fm-cancel" class="ghost">Cancel</button></div>
         </form>
-        <div id="fm-empty" class="empty" hidden><svg aria-hidden="true"><use href="#i-radio"/></svg><p>No stations yet. Make one from a sound, a playlist or a single song.</p></div>
+        <div id="fm-empty" class="empty" hidden><svg aria-hidden="true"><use href="#i-radio"/></svg><p>No stations yet. Make one from a sound, playlists, artists, genres, albums or single songs, or any mix of them.</p></div>
         <ol id="fm-stations" class="fm-stations"></ol>
       </section>
 

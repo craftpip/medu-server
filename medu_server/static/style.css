@@ -469,6 +469,35 @@ button.busy:disabled { opacity: 1; }
 .fm-songs { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 260px; overflow: auto; }
 .fm-songs li button { width: 100%; justify-content: flex-start; text-align: left; background: transparent; border-color: transparent; }
 .fm-songs li button[aria-pressed="true"] { border-color: var(--accent); }
+/* Tick lists (playlists, genres) and what has been added (artists, albums). */
+.fm-checks { list-style: none; margin: 0; padding: 6px; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 2px 8px; max-height: 260px; overflow: auto; border: 1px solid var(--border); border-radius: 12px; }
+.fm-checks:empty { display: none; }
+.fm-checks label { display: flex; grid-template-columns: none; align-items: center; gap: 9px; padding: 7px 9px; border-radius: 8px; color: var(--text); font-weight: 450; cursor: pointer; min-width: 0; }
+.fm-checks label:hover { background: var(--hover); }
+.fm-checks input { width: 16px; height: 16px; padding: 0; flex: none; accent-color: var(--accent); }
+.fm-checks .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-checks .faint { flex: none; margin-left: auto; }
+.fm-checks .gone .name { color: var(--danger); }
+.fm-picked { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.fm-picked:empty { display: none; }
+.fm-picked li { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 3px 4px 3px 13px; border-radius: 999px; background: var(--raised); border: 1px solid var(--border2); font-size: 13px; font-weight: 550; }
+.fm-picked li > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-picked button { padding: 5px; border-radius: 50%; background: transparent; border-color: transparent; color: var(--dim); }
+.fm-picked button:hover { color: var(--text); background: var(--hover); }
+.fm-picked button svg { width: 14px; height: 14px; }
+.fm-station .refresh-failed { color: var(--danger); }
+/* The sources a station is made of: one block for each, added and taken away. */
+.fm-add { display: grid; gap: 8px; }
+.fm-add-title { margin: 0; color: var(--dim); font-size: 13px; font-weight: 500; }
+.fm-add .tab::before { content: "+ "; }
+.fm-blocks { display: grid; gap: 12px; }
+.fm-blocks:empty::before { content: "Nothing added yet. Pick where the songs come from above."; color: var(--faint); font-size: 13px; padding: 18px; text-align: center; border: 1px dashed var(--border2); border-radius: 14px; }
+.fm-block { display: grid; gap: 10px; padding: 14px 16px 16px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); min-width: 0; }
+.fm-block-head { display: flex; align-items: center; gap: 10px; }
+.fm-block-head h3 { margin: 0; font-size: 14px; }
+.fm-block-head .count { margin-right: auto; }
+.fm-block-head button { padding: 5px 11px; font-size: 12px; }
+.fm-block p { margin: 0; }
 .fm-stations { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
 .fm-station { display: grid; grid-template-columns: auto 1fr auto; gap: 16px; align-items: center; padding: 18px 20px; background: var(--panel); border: 1px solid var(--border); border-radius: 18px; }
 .fm-dial { font-size: 22px; font-weight: 750; font-variant-numeric: tabular-nums; min-width: 64px; color: var(--accent-ink); }
