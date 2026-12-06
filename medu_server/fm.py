@@ -19,6 +19,7 @@ through a random song, as if it had been playing all along.
 import asyncio
 import json
 import logging
+import math
 import random
 import time
 import uuid
@@ -134,6 +135,15 @@ def parts_of(row):
     return None
 
 
+def _dial(frequency):
+    """Where a station sorts: by its frequency as a number, those without one last."""
+    try:
+        number = float(str(frequency or "").strip())
+    except ValueError:
+        return (1, 0.0)
+    return (0, number) if math.isfinite(number) else (1, 0.0)
+
+
 class FM:
     def __init__(self, catalogue, jellyfin, provider):
         self.catalogue, self.jellyfin, self.provider = catalogue, jellyfin, provider
@@ -168,7 +178,9 @@ class FM:
 
     def _rows(self):
         with self.catalogue.db() as db:
-            return db.execute("SELECT * FROM fm_stations ORDER BY created").fetchall()
+            rows = db.execute("SELECT * FROM fm_stations ORDER BY created").fetchall()
+        # Up the dial: by frequency, then those without a number, as they were made.
+        return sorted(rows, key=lambda row: _dial(json.loads(row["data"]).get("frequency")))
 
     def _row(self, station_id):
         with self.catalogue.db() as db:
