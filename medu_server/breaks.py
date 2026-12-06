@@ -56,15 +56,39 @@ def ads_of(data):
     ads.setdefault("enabled", False)
     ads.setdefault("every", 4)
     ads.setdefault("per_break", 2)
-    ads.setdefault("ids", [])
+    ads.setdefault("ids", [])  # ads from the shared library (older); a station's own always air
+    ads.setdefault("voice_id", "")  # the voice of its ads: else the RJ's
+    ads.setdefault("style", "")  # how its ads sound, on top of the show prompt
     return ads
 
 
 def version_of(ad):
     """What an ad's audio depends on: a new one is made when it changes."""
     data = {k: ad.get(k) for k in ("kind", "text", "rewrite", "query", "brief", "voice_id",
-                                   "language", "seconds", "upload", "prompt", "web")}
+                                   "language", "seconds", "upload", "prompt", "web",
+                                   "keywords", "spot")}
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def takes_of(state):
+    """An ad's takes, oldest first: [{path, seconds, text, sources, keyword, made}]. Older
+    versions kept one, as `path` and `seconds`."""
+    if state.get("takes"):
+        return state["takes"]
+    if state.get("path") and state.get("status") == "ready":
+        return [{"path": state["path"], "seconds": state.get("seconds") or 0,
+                 "text": state.get("text", ""), "sources": state.get("sources", []),
+                 "made": state.get("made") or 0}]
+    return []
+
+
+def every_hours(data):
+    """How often an ad gets a new take, in hours (0: never)."""
+    if data.get("every_hours") is not None:
+        return data["every_hours"]
+    if data.get("kind") in ("search", "ai") and data.get("refresh_days"):
+        return data["refresh_days"] * 24  # older ads said it in days
+    return 0
 
 
 FILLERS = ["Thanks for spending your time with us.", "Stay right here, there's plenty more "
@@ -118,6 +142,9 @@ class Breaks:
                     created REAL NOT NULL, updated REAL NOT NULL
                 );
             """)
+            if "station_id" not in {c["name"] for c in db.execute("PRAGMA table_info(fm_ads)")}:
+                # Ads belong to a station ('': the shared library of older versions).
+                db.execute("ALTER TABLE fm_ads ADD COLUMN station_id TEXT NOT NULL DEFAULT ''")
             self.known = {key(r[0]) for r in db.execute("SELECT id FROM fm_breaks")}
 
     @property
@@ -159,32 +186,41 @@ class Breaks:
 
     def plan_ads(self, db, station_id, start, ads, recent):
         """The ads of an ad break starting at `start`: [(id, seconds)], none if no ad is
-        ready. `recent`: ad ids heard lately, played again only if there is nothing else."""
-        ready = [a for a in self._ads(db) if a["state"].get("status") == "ready"
+        ready: the station's own ads (and any it picked from the shared library). `recent`:
+        ad takes heard lately, played again only if there is nothing else. An ad with
+        several takes (one made from the web every few hours) airs its newest take not
+        heard lately."""
+        ready = [a for a in self._ads(db) if takes_of(a["state"])
                  and a["data"].get("enabled", True)
-                 and (not ads["ids"] or a["id"] in ads["ids"])]
-        fresh = [a for a in ready if a["id"] not in recent]
-        pool = fresh + [a for a in ready if a["id"] in recent and a not in fresh]
-        chosen = (self.rng.sample(fresh, min(len(fresh), ads["per_break"]))
-                  if len(fresh) >= ads["per_break"] else pool[:ads["per_break"]])
+                 and (a["station_id"] == station_id or a["id"] in ads["ids"])]
+        def fresh_take(ad):
+            return next((t for t in reversed(takes_of(ad["state"]))
+                         if t["path"] not in recent), None)
+        fresh = [a for a in ready if fresh_take(a)]
+        stale = [a for a in ready if a not in fresh]
+        chosen = self.rng.sample(fresh, min(len(fresh), ads["per_break"]))
+        chosen += self.rng.sample(stale, min(len(stale), ads["per_break"] - len(chosen)))
         out = []
         for ad in chosen:
+            take = fresh_take(ad) or self.rng.choice(takes_of(ad["state"]))
             break_id = uuid.uuid4().hex
-            seconds = float(ad["state"]["seconds"])
+            seconds = float(take["seconds"])
             db.execute("INSERT INTO fm_breaks (id, station_id, kind, start, seconds, data, "
                        "status, path, text) VALUES (?, ?, 'ad', ?, ?, ?, 'ready', ?, ?)",
                        (break_id, station_id, start, seconds,
-                        json.dumps({"ad": ad["id"], "name": ad["data"]["name"]}),
-                        ad["state"]["path"], ad["state"].get("text", "")))
+                        json.dumps({"ad": ad["id"], "name": ad["data"]["name"],
+                                    "spot": ad["data"].get("spot", "ad")}),
+                        take["path"], take.get("text", "")))
             self.known.add(break_id)
             out.append((break_id, seconds))
             start += seconds
         return out
 
     def recent_ads(self, db, station_id):
-        rows = db.execute("SELECT data FROM fm_breaks WHERE station_id=? AND kind='ad' "
-                          "ORDER BY start DESC LIMIT 6", (station_id,))
-        return {json.loads(r[0]).get("ad") for r in rows}
+        """The ad takes heard lately on the station (their audio)."""
+        rows = db.execute("SELECT path FROM fm_breaks WHERE station_id=? AND kind='ad' "
+                          "ORDER BY start DESC LIMIT 8", (station_id,))
+        return {r[0] for r in rows}
 
     def last_kind(self, db, station_id):
         row = db.execute("SELECT data FROM fm_breaks WHERE station_id=? AND kind='link' "
@@ -338,7 +374,9 @@ class Breaks:
         data = json.loads(row["data"]) if row else {}
         rj = rj_of(station)
         where = " ".join(filter(None, [station.get("frequency"), station.get("name")]))
-        if row and row["kind"] == "ad":
+        if row and row["kind"] == "ad" and data.get("spot") == "news":
+            name, artist = data.get("name") or "News", f"News · {where}"
+        elif row and row["kind"] == "ad":
             name, artist = data.get("name") or "Advertisement", f"Ad break · {where}"
         else:
             name = rj["name"] or "On air"
@@ -361,37 +399,52 @@ class Breaks:
                  "error": r["error"], "link": json.loads(r["data"]).get("kind", "")}
                 for r in rows]
 
-    # ------------------------------------------------------------------ the ad library
+    # ------------------------------------------------------------------ ads
+    # Each station has its own ads, written in its style. An ad is one of: "ai" (a prompt
+    # says what it is and how it sounds; with `web`, the web is searched first, for its
+    # `keywords` in turn, and a new take is made every `every_hours` from the latest that is
+    # found, the newest `keep` takes staying in rotation: ads, or news when `spot` is
+    # "news"), "script" (spoken as written), "audio" (a file) or "search" (older).
 
-    def _ads(self, db=None):
+    def _ads(self, db=None, station_id=None):
         if db is None:
             with self.catalogue.db() as db:
-                return self._ads(db)
+                return self._ads(db, station_id)
         rows = db.execute("SELECT * FROM fm_ads ORDER BY created").fetchall()
-        return [{"id": r["id"], "data": json.loads(r["data"]), "state": json.loads(r["state"]),
-                 "created": r["created"], "updated": r["updated"]} for r in rows]
+        ads = [{"id": r["id"], "station_id": r["station_id"], "data": json.loads(r["data"]),
+                "state": json.loads(r["state"]), "created": r["created"],
+                "updated": r["updated"]} for r in rows]
+        return ads if station_id is None else [a for a in ads if a["station_id"] == station_id]
 
-    def _ad(self, ad_id):
-        found = next((a for a in self._ads() if a["id"] == ad_id), None)
+    def _ad(self, ad_id, station_id=None):
+        found = next((a for a in self._ads() if a["id"] == ad_id
+                      and (station_id is None or a["station_id"] == station_id)), None)
         if not found:
             raise HTTPException(404, "No such ad")
         return found
 
     def ad_out(self, ad):
-        state = ad["state"]
+        state, data = ad["state"], ad["data"]
+        takes = takes_of(state)
         due = None
-        if ad["data"]["kind"] in ("search", "ai") and ad["data"].get("refresh_days") \
-                and state.get("made"):
-            due = int((state["made"] + ad["data"]["refresh_days"] * 86400) * 1000)
-        return {"id": ad["id"], **ad["data"], "status": state.get("status", "new"),
-                "script": state.get("text", ""), "sources": state.get("sources", []),
-                "length": state.get("seconds"), "error": state.get("error", ""),
-                "made": int(state["made"] * 1000) if state.get("made") else None,
+        every = every_hours(data)
+        if every and takes:
+            due = int((max(t["made"] for t in takes) + every * 3600) * 1000)
+        newest = takes[-1] if takes else {}
+        return {"id": ad["id"], "station_id": ad["station_id"], **data,
+                "every_hours": every,
+                "status": "ready" if takes else state.get("status", "new"),
+                "script": newest.get("text", ""), "sources": newest.get("sources", []),
+                "length": newest.get("seconds"), "error": state.get("error", ""),
+                "made": int(newest["made"] * 1000) if newest.get("made") else None,
+                "takes": [{"made": int(t["made"] * 1000), "seconds": t["seconds"],
+                           "text": t.get("text", ""), "sources": t.get("sources", []),
+                           "keyword": t.get("keyword", "")} for t in reversed(takes)],
                 "next_refresh": due, "making": ad["id"] in self.tasks}
 
-    def ads(self):
+    def ads(self, station_id=""):
         self.refresh_ads()
-        return [self.ad_out(a) for a in self._ads()]
+        return [self.ad_out(a) for a in self._ads(station_id=station_id)]
 
     def check_ad(self, data):
         if data["kind"] == "script" and not data.get("text"):
@@ -403,35 +456,33 @@ class Breaks:
         searching = self.ai.settings()["search"]["provider"]
         if data["kind"] == "ai" and data.get("web") and not searching:
             raise HTTPException(409, "Set up web search first (FM stations → AI & voices).")
-        if data["kind"] in ("script", "search", "ai") and not (
-                (data.get("voice_id") and self.ai.voice(data["voice_id"]))
-                or self.ai.default_voice()):
-            raise HTTPException(409, "Make a voice for the ads first.")
 
-    def create_ad(self, data):
+    def create_ad(self, data, station_id="", station=None):
         self.check_ad(data)
         ad_id = uuid.uuid4().hex
         stamp = self.clock()
         with self.catalogue.db() as db:
-            db.execute("INSERT INTO fm_ads VALUES (?, ?, ?, ?, ?)",
-                       (ad_id, json.dumps(data), json.dumps({"status": "new"}), stamp, stamp))
+            db.execute("INSERT INTO fm_ads (id, data, state, created, updated, station_id) "
+                       "VALUES (?, ?, ?, ?, ?, ?)", (ad_id, json.dumps(data),
+                                                     json.dumps({"status": "new"}), stamp,
+                                                     stamp, station_id))
         if data["kind"] != "audio":
-            self.make_ad(ad_id)
+            self.make_ad(ad_id, station)
         return self.ad_out(self._ad(ad_id))
 
-    def update_ad(self, ad_id, data):
-        old = self._ad(ad_id)
+    def update_ad(self, ad_id, data, station_id=None, station=None):
+        old = self._ad(ad_id, station_id)
         self.check_ad(data)
         data["upload"] = old["data"].get("upload")
         with self.catalogue.db() as db:
             db.execute("UPDATE fm_ads SET data=?, updated=? WHERE id=?",
                        (json.dumps(data), self.clock(), ad_id))
         if version_of(data) != old["state"].get("version") and data["kind"] != "audio":
-            self.make_ad(ad_id)
+            self.make_ad(ad_id, station, fresh=True)
         return self.ad_out(self._ad(ad_id))
 
-    def delete_ad(self, ad_id):
-        ad = self._ad(ad_id)
+    def delete_ad(self, ad_id, station_id=None):
+        ad = self._ad(ad_id, station_id)
         task = self.tasks.pop(ad_id, None)
         if task:
             task.cancel()
@@ -440,38 +491,55 @@ class Breaks:
         # Its audio stays until breaks already planned with it have aired.
         return ad
 
+    def delete_station_ads(self, station_id):
+        for ad in self._ads(station_id=station_id):
+            self.delete_ad(ad["id"])
+
     def _ad_state(self, ad_id, state):
         with self.catalogue.db() as db:
             db.execute("UPDATE fm_ads SET state=? WHERE id=?", (json.dumps(state), ad_id))
 
-    def make_ad(self, ad_id):
-        """Make the ad's audio again, in the background."""
+    def make_ad(self, ad_id, station=None, fresh=False):
+        """Make a new take of the ad, in the background (`fresh`: its old takes go, as its
+        settings changed)."""
         if ad_id in self.tasks:
             return
-        self.tasks[ad_id] = asyncio.create_task(self._make_ad(ad_id))
+        self.tasks[ad_id] = asyncio.create_task(self._make_ad(ad_id, station, fresh))
 
-    async def _make_ad(self, ad_id):
+    async def _make_ad(self, ad_id, station, fresh):
         try:
             ad = self._ad(ad_id)
             data, state = ad["data"], ad["state"]
-            state.update(error="")
-            version = version_of(data)
-            voice = (self.ai.voice(data.get("voice_id")) if data.get("voice_id") else None) \
-                or self.ai.default_voice()
+            station = station or self.station_of(ad["station_id"]) or {}
+            ads = ads_of(station)
+            rj = rj_of(station)
+            voice_id = data.get("voice_id") or ads["voice_id"] or rj["voice_id"]
+            voice = (self.ai.voice(voice_id) if voice_id else None) or self.ai.default_voice()
             if not voice:
                 raise HTTPException(409, "Make a voice for the ads first.")
-            text, sources = await self.ai.write_ad(data)
-            name = f"ads/{ad_id}-{version}-{int(self.clock())}.mp3"
+            keyword = ""
+            if data["kind"] == "ai" and data.get("web") and data.get("keywords"):
+                turn = state.get("turn", 0)
+                keyword = data["keywords"][turn % len(data["keywords"])]
+                state["turn"] = turn + 1
+            text, sources = await self.ai.write_ad({**data, "query": keyword or data.get(
+                "query", "")}, station)
+            name = f"ads/{ad_id}-{uuid.uuid4().hex[:10]}.mp3"
+            language = data.get("language") or rj["language"] or "English"
+            style = "morning" if data.get("spot") != "news" else rj["style"]
             said, _ = await self.ai.render(voice, text, self.audio_dir / name, None,
-                                           data.get("language") or "English", "morning")
+                                           language, style)
             if said > data["seconds"] * 1.3:  # far too long: once more, shorter
                 text = await self.ai.chat(
-                    "Shorten this radio ad to about the given number of words, keeping "
-                    "what it advertises and its call to action. Spoken words only.",
+                    "Shorten this radio spot to about the given number of words, keeping "
+                    "what it is about and its ending. Spoken words only.",
                     f"About {words_for(data['seconds'] * 0.9)} words:\n{text}")
                 said, _ = await self.ai.render(voice, text, self.audio_dir / name, None,
-                                               data.get("language") or "English", "morning")
-            self._ad_made(ad_id, state, name, said, version, text, sources)
+                                               language, style)
+            self._ad_made(ad_id, state, {"path": name, "seconds": round(said, 3),
+                                         "text": text, "sources": sources,
+                                         "keyword": keyword, "made": self.clock()},
+                          version_of(data), fresh)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -482,27 +550,42 @@ class Breaks:
                 state = self._ad(ad_id)["state"]
             except HTTPException:
                 return
-            # An ad that was ready stays on air with its old audio.
+            # An ad that has takes stays on air with them.
             state.update(error=error.detail if known else "The ad couldn't be made.",
                          tried=self.clock())
-            if state.get("status") != "ready":
+            if not takes_of(state):
                 state["status"] = "failed"
             self._ad_state(ad_id, state)
         finally:
             self.tasks.pop(ad_id, None)
 
-    def _ad_made(self, ad_id, state, name, said, version, text, sources):
-        old = state.get("path")
-        state.update(status="ready", path=name, seconds=round(said, 3), version=version,
-                     text=text, sources=sources, made=self.clock(), error="")
+    def station_of(self, station_id):
+        """A station's settings (for an ad made without them at hand)."""
+        if not station_id:
+            return None
+        with self.catalogue.db() as db:
+            row = db.execute("SELECT data FROM fm_stations WHERE id=?",
+                             (station_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _ad_made(self, ad_id, state, take, version, fresh=False):
         try:
-            self._ad(ad_id)
+            ad = self._ad(ad_id)
         except HTTPException:
-            (self.audio_dir / name).unlink(missing_ok=True)
+            (self.audio_dir / take["path"]).unlink(missing_ok=True)
             return
+        keep = max(1, int(ad["data"].get("keep") or 1))
+        old = [] if fresh else takes_of(state)
+        dropped = takes_of(state) if fresh else []
+        takes = old + [take]
+        dropped += takes[:-keep]
+        takes = takes[-keep:]
+        state.pop("path", None)
+        state.pop("seconds", None)
+        state.update(status="ready", takes=takes, version=version, error="")
         self._ad_state(ad_id, state)
-        if old and old != name:
-            self._drop_unused(old)
+        for gone in dropped:
+            self._drop_unused(gone["path"])
 
     def _drop_unused(self, path):
         with self.catalogue.db() as db:
@@ -510,9 +593,9 @@ class Breaks:
         if not used:
             (self.audio_dir / path).unlink(missing_ok=True)
 
-    async def upload_ad(self, ad_id, data):
+    async def upload_ad(self, ad_id, data, station_id=None):
         """An ad's own audio file."""
-        ad = self._ad(ad_id)
+        ad = self._ad(ad_id, station_id)
         if ad["data"]["kind"] != "audio":
             raise HTTPException(422, "Only an uploaded ad takes an audio file.")
         from .rj import decode, encode, length_of
@@ -526,26 +609,31 @@ class Breaks:
         ad["data"]["upload"] = version
         with self.catalogue.db() as db:
             db.execute("UPDATE fm_ads SET data=? WHERE id=?", (json.dumps(ad["data"]), ad_id))
-        self._ad_made(ad_id, ad["state"], name, said, version_of(ad["data"]), "", [])
+        self._ad_made(ad_id, ad["state"], {"path": name, "seconds": round(said, 3),
+                                           "text": "", "sources": [], "made": self.clock()},
+                      version_of(ad["data"]), fresh=True)
         return self.ad_out(self._ad(ad_id))
 
-    def ad_audio(self, ad_id):
-        state = self._ad(ad_id)["state"]
-        path = self.audio_dir / state["path"] if state.get("path") else None
-        if not path or not path.is_file():
+    def ad_audio(self, ad_id, station_id=None, take=0):
+        takes = takes_of(self._ad(ad_id, station_id)["state"])
+        if not takes or not 0 <= take < len(takes):
+            raise HTTPException(404, "That ad has no audio yet")
+        path = self.audio_dir / list(reversed(takes))[take]["path"]
+        if not path.is_file():
             raise HTTPException(404, "That ad has no audio yet")
         return path
 
     def refresh_ads(self):
-        """Search ads whose search is due again are made again, in the background."""
+        """Ads due a new take (made from the web every few hours, or a search ad due to be
+        searched again) are made again, in the background."""
         now = self.clock()
         for ad in self._ads():
-            data, state = ad["data"], ad["state"]
-            if data["kind"] not in ("search", "ai") or not data.get("refresh_days") \
-                    or ad["id"] in self.tasks:
+            every = every_hours(ad["data"])
+            if not every or ad["id"] in self.tasks:
                 continue
-            last = max(state.get("made") or 0, state.get("tried") or 0)
-            if last and last + data["refresh_days"] * 86400 <= now:
+            takes = takes_of(ad["state"])
+            last = max([t["made"] for t in takes] + [ad["state"].get("tried") or 0])
+            if last and last + every * 3600 <= now:
                 self.make_ad(ad["id"])
 
     async def settle(self):

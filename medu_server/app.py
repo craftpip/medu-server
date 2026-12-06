@@ -364,7 +364,10 @@ def create_app(settings: Settings | None = None, *, transport=None):
         if not request.url.path.startswith("/backend/docs"):
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; script-src 'self'; style-src 'self'; "
-                "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
+                # blob: for media: the dashboard plays FM voices, links and ads it fetched
+                # with the sign-in header.
+                "img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; "
+                "base-uri 'none'"
             )
         return response
 

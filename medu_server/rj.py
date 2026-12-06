@@ -782,29 +782,31 @@ class AI:
             return ""
         return "\n".join(f"- {r['title']}: {r['content']}" for r in found[:5])
 
-    async def write_ad(self, ad):
+    async def write_ad(self, ad, station=None):
         """An ad's script: as written; from its prompt (kind "ai"), looking things up on the
         web first if it says so; or from a web search (kind "search"). Returns (text,
         sources)."""
         if ad["kind"] == "ai":
             notes, sources = "", []
             if ad.get("web"):
-                query = ad.get("query") or await self.query_for(ad["prompt"], "a radio ad")
+                query = ad.get("query") or await self.query_for(
+                    ad["prompt"], "a radio news item" if ad.get("spot") == "news"
+                    else "a radio ad")
                 found = await self.search(query)
                 notes = "\n".join(f"- {r['title']} ({r['url']}): {r['content']}"
                                   for r in found)[:5000]
                 sources = [r["url"] for r in found if r.get("url")]
             text = await self.chat(
-                self._ad_system(ad),
+                self._ad_system(ad, station),
                 f"The ad, as the producer wants it (follow it closely, tone included):\n"
                 f"{ad['prompt']}" + (f"\n\nWhat the web says now (use it as the brief "
                                      f"asks):\n{notes}" if notes else ""),
                 max_tokens=2000)
-            return await self.tidy(text, [ad.get("name")]), sources
+            return await self.tidy(text, [ad.get("name"), (station or {}).get("name")]), sources
         if ad["kind"] == "script":
             if ad.get("rewrite"):
                 text = await self.chat(
-                    self._ad_system(ad), f"Turn this into the ad, keeping every fact:\n"
+                    self._ad_system(ad, station), f"Turn this into the ad, keeping every fact:\n"
                     f"{ad['text']}", max_tokens=2000)
                 return text, []
             return spoken(ad["text"]), []
@@ -813,23 +815,41 @@ class AI:
             raise HTTPException(502, f"Nothing was found for \"{ad['query']}\"")
         notes = "\n".join(f"- {r['title']} ({r['url']}): {r['content']}" for r in found)
         text = await self.chat(
-            self._ad_system(ad),
+            self._ad_system(ad, station),
             f"What the ad is for: {ad.get('brief') or ad['query']}\n"
             f"Use only facts from these web search results:\n{notes}",
             max_tokens=2000)
         return text, [r["url"] for r in found if r.get("url")]
 
     @staticmethod
-    def _ad_system(ad):
-        return (f"You write radio ads. Write one {ad['seconds']}-second radio ad, about "
-                f"{words_for(ad['seconds'])} words, in {ad.get('language') or 'English'}: "
-                "spoken words only, catchy and clear, naming what is advertised early and "
-                "ending with a call to action. A speech engine reads it aloud: normal "
-                "sentences with capital letters and full punctuation. No stage directions, "
-                "sound effects, emojis or quotation marks around it. Never invent prices, "
-                "addresses or offers for a real business that aren't in what you are given; "
-                "a made-up or parody product, when the brief asks for one, can be as absurd "
-                "as you like. Write numbers as words a person says.")
+    def _ad_system(ad, station=None):
+        station = station or {}
+        where = " ".join(filter(None, [station.get("frequency"), station.get("name")]))
+        rj, ads = station.get("rj") or {}, station.get("ads") or {}
+        style = " ".join(filter(None, [
+            f"It airs on {where}, a radio station." if where else "",
+            station.get("description"),
+            f"The station's show brief, whose style and humour the spot must match:\n"
+            f"{rj['prompt']}" if rj.get("prompt") else "",
+            f"How this station's ads sound: {ads['style']}" if ads.get("style") else ""]))
+        words = words_for(ad["seconds"])
+        language = ad.get("language") or rj.get("language") or "English"
+        if ad.get("spot") == "news":
+            job = (f"You write radio news items. Write one {ad['seconds']}-second news item, "
+                   f"about {words} words, in {language}, from what you are given, in the "
+                   "way the producer asks (straight, or poking fun). Only what the sources "
+                   "say: never invent facts, names or numbers.")
+        else:
+            job = (f"You write radio ads. Write one {ad['seconds']}-second radio ad, about "
+                   f"{words} words, in {language}: catchy and clear, naming what is "
+                   "advertised early and ending with a call to action. Never invent prices, "
+                   "addresses or offers for a real business that aren't in what you are "
+                   "given; a made-up or parody product, when the brief asks for one, can be "
+                   "as absurd as you like.")
+        return (f"{job} {style}\nSpoken words only. A speech engine reads it aloud: normal "
+                "sentences with capital letters and full punctuation, numbers as words a "
+                "person says. No stage directions, sound effects, emojis or quotation marks "
+                "around it.")
 
     async def render(self, voice, text, path, seconds=None, language="English",
                      style="classic"):

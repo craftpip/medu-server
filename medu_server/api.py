@@ -627,9 +627,13 @@ class Jockey(Input):
 
 
 class StationAds(Input):
-    """A station's ad breaks: after every `every` songs, `per_break` ads from `ids` (all
-    ads if empty)."""
+    """A station's ad breaks: after every `every` songs, `per_break` of its own ads (see
+    /v1/admin/fm/{id}/ads), and any it picks from the older shared library (`ids`). Its ads
+    are spoken in `voice_id`'s voice (else the RJ's) and sound like `style`, on top of the
+    show prompt."""
     enabled: bool = False
+    voice_id: str = Field(default="", pattern=r"^[0-9a-f]{0,32}$")
+    style: str = Field(default="", max_length=2000)
     every: int = Field(default=4, ge=1, le=12)
     per_break: int = Field(default=2, ge=1, le=3)
     ids: list[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]] = Field(
@@ -794,8 +798,10 @@ async def fm_sample_audio(request: Request,
 
 class Ad(Input):
     """An ad: `kind` "ai" (`prompt` says what it is and how it sounds, funny or serious; with
-    `web` the web is searched first, for `query` or a search the language model makes from
-    the prompt, and it is made again every `refresh_days`), "script" (`text`, spoken as
+    `web` the web is searched first, for its `keywords` in turn (or `query`, or a search the
+    language model makes from the prompt); a new take is made every `every_hours` from the
+    latest found, and the newest `keep` takes stay in rotation; `spot` "news" makes news
+    items instead of ads), "script" (`text`, spoken as
     written, or polished by the language model with `rewrite`),
     "search" (`query` searched on the web, and a `brief`; the language model
     writes the ad from what is found, again every `refresh_days`) or "audio" (a file sent to
@@ -812,6 +818,11 @@ class Ad(Input):
     language: Literal[tuple(LANGUAGES)] = "English"
     seconds: int = Field(default=20, ge=10, le=60)
     refresh_days: int = Field(default=7, ge=0, le=365)
+    every_hours: int | None = Field(default=None, ge=0, le=24 * 90)
+    keywords: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
+        default_factory=list, max_length=30)
+    keep: int = Field(default=1, ge=1, le=10)
+    spot: Literal["ad", "news"] = "ad"
     enabled: bool = True
 
 
@@ -931,3 +942,68 @@ async def fm_rundown(request: Request, station_id: str = FM_ID):
     `artist`, `album`; a link its `kind` and `label`, `status` (planned, making, ready,
     failed), the `text` once written and any `error`; an ad its `title` and `text`."""
     return await request.app.state.fm.rundown(await who(request, admin=True), station_id)
+
+
+
+# ---------------------------------------------------------------------- a station's own ads
+
+def station_data(request, station_id):
+    return json.loads(request.app.state.fm._row(station_id)["data"])
+
+
+@router.get("/v1/admin/fm/{station_id}/ads")
+async def fm_station_ads(request: Request, station_id: str = FM_ID):
+    """The station's own ads and news spots, each with its takes (newest first)."""
+    await who(request, admin=True)
+    station_data(request, station_id)
+    return {"ads": request.app.state.breaks.ads(station_id)}
+
+
+@router.post("/v1/admin/fm/{station_id}/ads", status_code=201)
+async def fm_station_ad_create(request: Request, body: Ad, station_id: str = FM_ID):
+    """A new ad for the station, written in its style; made in the background."""
+    await who(request, admin=True)
+    station = station_data(request, station_id)
+    return request.app.state.breaks.create_ad(body.model_dump(), station_id, station)
+
+
+@router.put("/v1/admin/fm/{station_id}/ads/{ad_id}")
+async def fm_station_ad_update(request: Request, body: Ad, station_id: str = FM_ID,
+                               ad_id: str = AD_ID):
+    await who(request, admin=True)
+    station = station_data(request, station_id)
+    return request.app.state.breaks.update_ad(ad_id, body.model_dump(), station_id, station)
+
+
+@router.delete("/v1/admin/fm/{station_id}/ads/{ad_id}", status_code=204)
+async def fm_station_ad_delete(request: Request, station_id: str = FM_ID, ad_id: str = AD_ID):
+    await who(request, admin=True)
+    request.app.state.breaks.delete_ad(ad_id, station_id)
+
+
+@router.post("/v1/admin/fm/{station_id}/ads/{ad_id}/make", status_code=202)
+async def fm_station_ad_make(request: Request, station_id: str = FM_ID, ad_id: str = AD_ID):
+    """A new take now (an ad from the web searches again)."""
+    await who(request, admin=True)
+    breaks = request.app.state.breaks
+    breaks._ad(ad_id, station_id)
+    breaks.make_ad(ad_id, station_data(request, station_id))
+    return breaks.ad_out(breaks._ad(ad_id))
+
+
+@router.post("/v1/admin/fm/{station_id}/ads/{ad_id}/audio")
+async def fm_station_ad_upload(request: Request, station_id: str = FM_ID, ad_id: str = AD_ID):
+    await who(request, admin=True)
+    data = await request.body()
+    if not data or len(data) > 50 * 1024 * 1024:
+        raise HTTPException(422, "Send an audio file of up to 50 MB.")
+    return await request.app.state.breaks.upload_ad(ad_id, data, station_id)
+
+
+@router.get("/v1/admin/fm/{station_id}/ads/{ad_id}/audio")
+async def fm_station_ad_audio(request: Request, station_id: str = FM_ID, ad_id: str = AD_ID,
+                              take: int = Query(default=0, ge=0, le=9)):
+    """A take of the ad (0: the newest)."""
+    await who(request, admin=True)
+    return FileResponse(request.app.state.breaks.ad_audio(ad_id, station_id, take),
+                        media_type="audio/mpeg")

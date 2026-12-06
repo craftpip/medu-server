@@ -140,7 +140,7 @@
       <section class="view" data-view="fm" hidden>
         <header class="page-head row">
           <div><p class="eyebrow">MĒDU FM</p><h1>FM stations</h1><p class="dim">Stations that are always on air. Everyone who tunes in in MĒDU hears the same song at the same moment, from wherever it has got to. Nobody can skip or seek.</p></div>
-          <div class="row-actions"><button type="button" id="fm-ai-open" class="ghost"><svg><use href="#i-sliders-horizontal"/></svg>AI &amp; voices</button><button type="button" id="fm-ads-open" class="ghost"><svg><use href="#i-audio-lines"/></svg>Ads</button><button type="button" id="fm-new" class="primary"><svg><use href="#i-radio"/></svg>New station</button></div>
+          <div class="row-actions"><button type="button" id="fm-ai-open" class="ghost"><svg><use href="#i-sliders-horizontal"/></svg>AI &amp; voices</button><button type="button" id="fm-new" class="primary"><svg><use href="#i-radio"/></svg>New station</button></div>
         </header>
         <section id="fm-ai" class="panel" hidden>
           <div class="panel-head"><span class="tile-icon"><svg><use href="#i-sliders-horizontal"/></svg></span><div><h2>AI &amp; voices</h2><p class="dim small">The radio jockey and the ads are written by a language model and spoken by ComfyUI.</p></div><button type="button" id="fm-ai-close" class="ghost small-btn">Close</button></div>
@@ -168,16 +168,17 @@
           <div class="tile-actions"><button type="button" id="voice-create" class="primary">Create voice</button><span class="faint small">Takes from a few seconds to two minutes, the first time ComfyUI loads the model.</span></div>
         </section>
         <section id="fm-ads" class="panel" hidden>
-          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span><div><h2>Ads</h2><p class="dim small">Ads play in a station's ad breaks. Write one, have one written from a web search, or upload one.</p></div><button type="button" id="fm-ads-close" class="ghost small-btn">Close</button></div>
+          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span><div><h2 id="fm-ads-title">Ads &amp; news</h2><p class="dim small">This station's own ads and news spots, written in its style. Give one keywords and it searches the web for the latest on them every few hours, and makes a fresh spot from what it finds, funny or serious, as its prompt says.</p></div><button type="button" id="fm-ads-close" class="ghost small-btn">Close</button></div>
           <ul id="fm-ad-list" class="fm-voices"></ul>
           <form id="fm-ad-form" class="fm-ad-form">
             <h3 class="sub" id="ad-form-title">New ad</h3>
             <div class="fm-grid">
               <label>Name<input id="ad-name" maxlength="80" placeholder="Spice Garden" required></label>
-              <label>Kind<select id="ad-kind"><option value="ai">AI, from a prompt</option><option value="script">I write it</option><option value="audio">Upload audio</option><option value="search">From a web search (older kind)</option></select></label>
+              <label>It's<select id="ad-spot"><option value="ad">An ad</option><option value="news">News</option></select></label>
+              <label>Made from<select id="ad-kind"><option value="ai">AI, from a prompt</option><option value="script">I write it</option><option value="audio">Upload audio</option><option value="search">From a web search (older kind)</option></select></label>
               <label class="wide ad-ai">Prompt <span class="faint small">what the ad is, and how: very funny, a parody, dead serious, a jingle…</span><textarea id="ad-prompt" rows="4" maxlength="4000" placeholder="A ridiculous parody ad for 'Snooze Button Pro', the alarm clock that negotiates with you. Over-the-top announcer, fake testimonials, a tiny fast disclaimer at the end."></textarea></label>
               <label class="check ad-ai"><input type="checkbox" id="ad-web"> Look things up on the web first <span class="faint small">e.g. "make fun of today's top tech news"</span></label>
-              <label class="wide ad-ai">Search for <span class="faint small">optional: left empty, the AI picks the search from the prompt</span><input id="ad-ai-query" maxlength="300" placeholder="weirdest tech news today"></label>
+              <label class="wide ad-ai ad-web">Keywords <span class="faint small">one search per new spot, in turn; separate them with commas. Left empty, the AI picks the search from the prompt</span><input id="ad-keywords" maxlength="2000" placeholder="weird tech news, viral pets, gadget fails"></label>
               <label class="wide ad-search">Search the web for<input id="ad-query" maxlength="300" placeholder="best biryani in Koramangala"></label>
               <label class="wide ad-search">What it advertises <span class="faint small">the brief</span><input id="ad-brief" maxlength="1000" placeholder="Spice Garden restaurant: open late, family meals"></label>
               <label class="wide ad-script">What it says<textarea id="ad-text" rows="3" maxlength="2000"></textarea></label>
@@ -186,7 +187,8 @@
               <label class="ad-voice">Voice<select id="ad-voice"></select></label>
               <label class="ad-voice">Language<select id="ad-language"></select></label>
               <label class="ad-voice">Length<select id="ad-seconds"><option value="15">About 15 seconds</option><option value="20" selected>About 20 seconds</option><option value="30">About 30 seconds</option><option value="45">About 45 seconds</option></select></label>
-              <label class="ad-search ad-ai">Write it again<select id="ad-refresh"><option value="0">Never</option><option value="1">Every day</option><option value="7" selected>Every week</option><option value="30">Every month</option></select></label>
+              <label class="ad-search ad-ai">A new one<select id="ad-every"><option value="0">Never</option><option value="1">Every hour</option><option value="3">Every 3 hours</option><option value="6">Every 6 hours</option><option value="12">Every 12 hours</option><option value="24" selected>Every day</option><option value="168">Every week</option></select></label>
+              <label class="ad-search ad-ai">Keep in rotation<select id="ad-keep"><option value="1">Only the newest</option><option value="2">The newest 2</option><option value="3">The newest 3</option><option value="5">The newest 5</option></select></label>
             </div>
             <div class="tile-actions"><button type="submit" id="ad-save" class="primary">Make the ad</button><button type="button" id="ad-cancel" class="ghost" hidden>Cancel</button></div>
           </form>
@@ -243,7 +245,9 @@
             <div class="fm-grid" id="ads-fields">
               <label>An ad break after every<select id="ads-every"><option value="2">2 songs</option><option value="3">3 songs</option><option value="4">4 songs</option><option value="5">5 songs</option><option value="6">6 songs</option><option value="8">8 songs</option><option value="10">10 songs</option><option value="12">12 songs</option></select></label>
               <label>Ads in a break<select id="ads-per"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
-              <div class="wide"><p class="small">Which ads <span class="faint">none ticked: all of them</span></p><div id="ads-pick" class="chips"></div></div>
+              <label>Ad voice<select id="ads-voice"></select></label>
+              <label class="wide">How this station's ads sound <span class="faint small">optional, on top of the show prompt</span><textarea id="ads-style" rows="2" maxlength="2000" placeholder="Over-the-top infomercials and fake products; news read straight but with one cheeky line at the end."></textarea></label>
+              <p class="wide faint small">The station's ads and news are under Ads &amp; news on its card, once it is saved.</p>
             </div>
           </fieldset>
           <div class="tile-actions"><button type="submit" id="fm-save" class="primary">Put on air</button><button type="button" id="fm-cancel" class="ghost">Cancel</button></div>

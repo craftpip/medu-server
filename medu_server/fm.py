@@ -548,6 +548,8 @@ class FM:
             db.execute("DELETE FROM fm_log WHERE station_id=?", (station_id,))
             if self.breaks:
                 self.breaks.forget(db, station_id)
+        if self.breaks:
+            self.breaks.delete_station_ads(station_id)
 
     def _replan(self, station_id):
         """Keep the song on air; forget what was planned after it."""
@@ -657,6 +659,7 @@ class FM:
         breaks = self.breaks
         if breaks:
             breaks.make_links(identity, station_id, data)
+            breaks.refresh_ads()
         songs = [e[1] for e in entries if not (breaks and breaks.is_break(e[1]))]
         # The whole plan is looked at whatever `ahead` is, so a station doesn't come and go
         # from a listener's list with each song they can't see.

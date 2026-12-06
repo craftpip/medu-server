@@ -254,7 +254,8 @@ async def test_ads_from_a_web_search_air_in_ad_breaks_on_the_rundown(tmp_path):
         assert ads["MĒDU"]["script"] == "MĒDU: all your music, everywhere."
         assert written.json()["id"] in ads["MĒDU"]["id"]
         station = await make(client, source="playlist", playlist_id="p1",
-                             ads={"enabled": True, "every": 2, "per_break": 2},
+                             ads={"enabled": True, "every": 2, "per_break": 2,
+                                  "ids": [made.json()["id"], written.json()["id"]]},
                              rj={"enabled": True, "every": 3, "seconds": 10,
                                  "kinds": ["station_id"]})
         rundown = (await client.get(f"/backend/v1/admin/fm/{station['id']}/rundown",
@@ -376,3 +377,58 @@ async def test_shouting_or_unpunctuated_text_is_tidied_before_it_is_spoken(tmp_p
         world.llm_down = True  # no model: still not shouting, and names keep their capitals
         fixed = await app.state.ai.tidy("GOOD MORNING HIT SQUAD. ZARA HERE", ["Zara"])
         assert fixed == "Good morning hit squad. Zara here"
+
+
+async def test_a_stations_own_ads_in_its_style_with_fresh_takes_from_web_keywords(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        clock = [1_000_000.0]
+        app.state.fm.clock = lambda: clock[0]
+        await set_up(client)
+        await client.put("/backend/v1/admin/fm/ai", headers=ADMIN, json={"search": {
+            "provider": "navigator", "url": "http://nav.test", "key": "nvg_test"}})
+        station = await make(client, source="playlist", playlist_id="p1", name="Hit Squad",
+                             rj={"enabled": False, "prompt": "Cheeky, terrible puns."},
+                             ads={"enabled": True, "every": 1, "per_break": 1,
+                                  "style": "Over-the-top infomercials."})
+        other = await make(client, source="playlist", playlist_id="p1", name="Calm FM",
+                           ads={"enabled": True, "every": 1, "per_break": 1})
+        made = await client.post(f"/backend/v1/admin/fm/{station['id']}/ads", headers=ADMIN,
+                                 json={"name": "Tech roast", "spot": "news", "web": True,
+                                       "prompt": "Roast the latest tech headline.",
+                                       "keywords": ["robot news", "gadget fails"],
+                                       "every_hours": 3, "keep": 2, "seconds": 15})
+        assert made.status_code == 201, made.text
+        await app.state.breaks.settle()
+        system = world.chats[-1]["messages"][0]["content"]
+        # In the station's style: its name, show prompt and how its ads sound.
+        assert "Hit Squad" in system and "terrible puns" in system
+        assert "Over-the-top infomercials" in system and "news item" in system
+        assert world.searches[-1] == "robot news"
+        # Every three hours a new take, from the next keyword; the newest two are kept.
+        for hours in (3, 6):
+            clock[0] += 3 * 3600 + 1
+            await client.get(f"/backend/v1/fm/{station['id']}")
+            await app.state.breaks.settle()
+        assert world.searches[-2:] == ["gadget fails", "robot news"]
+        ads = (await client.get(f"/backend/v1/admin/fm/{station['id']}/ads",
+                                headers=ADMIN)).json()["ads"]
+        assert len(ads) == 1 and len(ads[0]["takes"]) == 2
+        assert [t["keyword"] for t in ads[0]["takes"]] == ["robot news", "gadget fails"]
+        audio = await client.get(f"/backend/v1/admin/fm/{station['id']}/ads/{ads[0]['id']}"
+                                 "/audio?take=1", headers=ADMIN)
+        assert audio.status_code == 200
+        # It airs on its own station, as news, and not on the other one.
+        mine = (await client.get(f"/backend/v1/admin/fm/{station['id']}/rundown",
+                                 headers=ADMIN)).json()["entries"]
+        theirs = (await client.get(f"/backend/v1/admin/fm/{other['id']}/rundown",
+                                   headers=ADMIN)).json()["entries"]
+        assert any(e["type"] == "ad" for e in mine)
+        assert not any(e["type"] == "ad" for e in theirs)
+        heard = (await client.get(f"/backend/v1/fm/{station['id']}")).json()
+        spots = [e["item"] for e in [heard["now"], *heard["next"]] if e["item"].get("MeduFm")]
+        assert spots and spots[0]["Artists"] == ["News · Hit Squad"]
+        # Another station can't touch it; deleting the station deletes its ads.
+        assert (await client.delete(f"/backend/v1/admin/fm/{other['id']}/ads/{ads[0]['id']}",
+                                    headers=ADMIN)).status_code == 404
+        await client.delete(f"/backend/v1/admin/fm/{station['id']}", headers=ADMIN)
+        assert app.state.breaks._ads(station_id=station["id"]) == []

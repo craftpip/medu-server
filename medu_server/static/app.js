@@ -1329,6 +1329,8 @@ async function loadStations() {
   const ends = live.stations.map(s => s.now.start + s.now.seconds * 1000 - live.server_time).filter(ms => ms > 0);
   if (ends.length) fmTimer = setTimeout(() => { if (!document.querySelector('.view[data-view="fm"]').hidden && !document.hidden) loadStations(); }, Math.min(...ends) + 1000);
   $("fm-empty").hidden = settings.stations.length > 0;
+  // The ads panel lives in a station's card while open: keep it out of the way of the redraw.
+  $("fm-ai").after($("fm-ads"));
   $("fm-search").closest(".fm-search").hidden = settings.stations.length < 2;
   $("fm-stations").replaceChildren(...settings.stations.map(station => {
     const li = el("li", "fm-station");
@@ -1362,6 +1364,7 @@ async function loadStations() {
       audio.currentTime = Math.max(0, (fresh.server_time - fresh.now.start) / 1000);
     }));
     actions.append(button("Schedule", async () => fmToggleRundown(li, station)));
+    actions.append(button("Ads & news", async () => openStationAds(li, station)));
     if (station.rj?.enabled) actions.append(button("Hear the RJ", async () => {
       notice("Writing and speaking a link…");
       const said = await api(`/backend/v1/admin/fm/${station.id}/sample`, { method: "POST", body: "{}" });
@@ -1379,13 +1382,14 @@ async function loadStations() {
     }));
     li.append(el("span", "fm-dial", station.frequency || "FM"), info, actions);
     if (fmOpenRundowns.has(station.id)) fmToggleRundown(li, station, true);
+    if (adStation?.id === station.id && !$("fm-ads").hidden) { adStation = station; li.append($("fm-ads")); }
     return li;
   }));
   fmFilter();
 }
 
 // ------------------------------------------------------------ MĒDU FM: RJ, ads, schedule
-let fmAI = null, fmAdList = [];
+let fmAI = null, fmAdList = [], adStation = null;
 const fmOpenRundowns = new Set();
 // Audio from the backend (it needs the sign-in header), in the preview player.
 async function hear(url, title, artist = "") {
@@ -1406,7 +1410,7 @@ function voiceOptions(empty) {
   return [["", ready.length ? empty : "Make a voice first (AI & voices)"], ...ready.map(v => [v.id, v.name])];
 }
 async function loadAI() {
-  [fmAI, fmAdList] = await Promise.all([api("/backend/v1/admin/fm/ai"), api("/backend/v1/admin/fm/ads").then(r => r.ads)]);
+  fmAI = await api("/backend/v1/admin/fm/ai");
   const ai = fmAI;
   $("ai-llm-url").value = ai.llm.url; $("ai-llm-model").value = ai.llm.model;
   $("ai-llm-key").value = ""; $("ai-llm-key-state").textContent = ai.llm.key_set ? "set; leave empty to keep it" : "";
@@ -1439,9 +1443,8 @@ async function loadAI() {
     li.append(info, actions); return li;
   }));
   if (!ai.voices.length) $("fm-voices").append(el("li", "faint small", "No voices yet."));
-  fillSelect($("ad-voice"), voiceOptions("The first voice"), $("ad-voice").value);
-  if (!$("ad-language").options.length) fillSelect($("ad-language"), languages, "English");
-  renderAds();
+  fillSelect($("ad-voice"), voiceOptions("The station's ad voice"), $("ad-voice").value);
+  if (!$("ad-language").options.length) fillSelect($("ad-language"), [["", "The station's language"], ...languages], "");
 }
 function searchRows() {
   const provider = $("ai-search-provider").value;
@@ -1450,10 +1453,24 @@ function searchRows() {
   $("ai-search-key-label").textContent = provider === "navigator" ? "Navigator API key" : "Brave API key";
 }
 $("ai-search-provider").addEventListener("change", searchRows);
-$("fm-ai-open").addEventListener("click", () => { $("fm-ai").hidden = !$("fm-ai").hidden; $("fm-ads").hidden = true; });
-$("fm-ads-open").addEventListener("click", () => { $("fm-ads").hidden = !$("fm-ads").hidden; $("fm-ai").hidden = true; });
+$("fm-ai-open").addEventListener("click", () => { $("fm-ai").hidden = !$("fm-ai").hidden; });
 $("fm-ai-close").addEventListener("click", () => { $("fm-ai").hidden = true; });
-$("fm-ads-close").addEventListener("click", () => { $("fm-ads").hidden = true; });
+$("fm-ads-close").addEventListener("click", () => { $("fm-ads").hidden = true; adStation = null; });
+// A station's ads and news, in a panel that opens under its card.
+async function openStationAds(li, station) {
+  const panel = $("fm-ads");
+  if (adStation?.id === station.id && !panel.hidden) { panel.hidden = true; adStation = null; return; }
+  adStation = station; li.append(panel); panel.hidden = false;
+  $("fm-ads-title").textContent = `Ads & news · ${station.name}`;
+  adForm(); await loadStationAds();
+  panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+async function loadStationAds() {
+  if (!adStation) return;
+  fmAdList = (await api(`/backend/v1/admin/fm/${adStation.id}/ads`)).ads;
+  renderAds(); adPoll();
+}
+const adPath = (ad, rest = "") => `/backend/v1/admin/fm/${adStation.id}/ads/${ad.id}${rest}`;
 $("ai-save").addEventListener("click", event => action(event.currentTarget, async () => {
   const body = {
     llm: { url: $("ai-llm-url").value.trim(), model: $("ai-llm-model").value.trim(), key: $("ai-llm-key").value.trim() },
@@ -1511,16 +1528,13 @@ function fmBreaksForm(station) {
   }));
   $("ads-on").checked = Boolean(ads.enabled); $("ads-every").value = String(ads.every || 4); $("ads-per").value = String(ads.per_break || 2);
   if ($("ads-every").selectedIndex < 0) $("ads-every").value = "4";
-  const picked = new Set(ads.ids || []);
-  $("ads-pick").replaceChildren(...fmAdList.map(ad => {
-    const chip = el("label", "chip"); const box = document.createElement("input"); box.type = "checkbox"; box.value = ad.id; box.checked = picked.has(ad.id);
-    chip.append(box, ` ${ad.name}`); return chip;
-  }));
-  if (!fmAdList.length) $("ads-pick").append(el("span", "faint small", "No ads yet: make some under Ads."));
+  fillSelect($("ads-voice"), voiceOptions("The RJ's voice"), ads.voice_id || "");
+  $("ads-style").value = ads.style || ""; fmAdIds = ads.ids || [];
   breakFields();
 }
 function breakFields() { $("rj-fields").hidden = !$("rj-on").checked; $("ads-fields").hidden = !$("ads-on").checked; }
 $("rj-on").addEventListener("change", breakFields); $("ads-on").addEventListener("change", breakFields);
+let fmAdIds = [];
 function fmBreaksBody() {
   const kinds = [...$("rj-kinds").querySelectorAll("input:checked")].map(b => b.value);
   return {
@@ -1528,7 +1542,7 @@ function fmBreaksBody() {
       voice_id: $("rj-voice").value, language: $("rj-language").value || "English", every: Number($("rj-every").value),
       seconds: Number($("rj-seconds").value), persona: $("rj-persona").value.trim(), prompt: $("rj-prompt").value.trim(), kinds: kinds.length ? kinds : ["link"] },
     ads: { enabled: $("ads-on").checked, every: Number($("ads-every").value), per_break: Number($("ads-per").value),
-      ids: [...$("ads-pick").querySelectorAll("input:checked")].map(b => b.value) } };
+      ids: fmAdIds, voice_id: $("ads-voice").value, style: $("ads-style").value.trim() } };
 }
 
 // The ad library.
@@ -1538,21 +1552,25 @@ function adKindFields() {
   for (const node of document.querySelectorAll(".ad-search")) node.hidden = kind !== "search";
   for (const node of document.querySelectorAll(".ad-ai")) node.hidden = kind !== "ai";
   for (const node of document.querySelectorAll(".ad-search.ad-ai")) node.hidden = !["ai", "search"].includes(kind);
+  for (const node of document.querySelectorAll(".ad-web")) node.hidden = kind !== "ai" || !$("ad-web").checked;
   for (const node of document.querySelectorAll(".ad-script")) node.hidden = kind !== "script";
   for (const node of document.querySelectorAll(".ad-audio")) node.hidden = kind !== "audio";
   for (const node of document.querySelectorAll(".ad-voice")) node.hidden = kind === "audio";
 }
-$("ad-kind").addEventListener("change", adKindFields); adKindFields();
+$("ad-kind").addEventListener("change", adKindFields); $("ad-web").addEventListener("change", adKindFields); adKindFields();
 function adForm(ad = null) {
   adEditing = ad;
-  $("ad-form-title").textContent = ad ? `Change ${ad.name}` : "New ad";
-  $("ad-save").textContent = ad ? "Save" : "Make the ad"; $("ad-cancel").hidden = !ad;
+  $("ad-form-title").textContent = ad ? `Change ${ad.name}` : "New ad or news spot";
+  $("ad-save").textContent = ad ? "Save" : "Make it"; $("ad-cancel").hidden = !ad;
+  $("ad-spot").value = ad?.spot || "ad"; $("ad-keywords").value = (ad?.keywords || []).join(", ");
+  $("ad-every").value = String(ad?.every_hours ?? 24); if ($("ad-every").selectedIndex < 0) $("ad-every").value = "24";
+  $("ad-keep").value = String(ad?.keep || 1); if ($("ad-keep").selectedIndex < 0) $("ad-keep").value = "1";
   $("ad-name").value = ad?.name || ""; $("ad-kind").value = ad?.kind || "ai";
-  $("ad-prompt").value = ad?.prompt || ""; $("ad-web").checked = Boolean(ad?.web); $("ad-ai-query").value = ad?.kind === "ai" ? ad?.query || "" : "";
+  $("ad-prompt").value = ad?.prompt || ""; $("ad-web").checked = Boolean(ad?.web);
   $("ad-query").value = ad?.query || ""; $("ad-brief").value = ad?.brief || ""; $("ad-text").value = ad?.text || "";
   $("ad-rewrite").checked = Boolean(ad?.rewrite); $("ad-voice").value = ad?.voice_id || "";
-  $("ad-language").value = ad?.language || "English"; $("ad-seconds").value = String(ad?.seconds || 20);
-  $("ad-refresh").value = String(ad?.refresh_days ?? 7); $("ad-file").value = "";
+  $("ad-language").value = ad?.language || ""; $("ad-seconds").value = String(ad?.seconds || 20);
+  $("ad-file").value = "";
   adKindFields();
 }
 $("ad-cancel").addEventListener("click", () => adForm());
@@ -1560,32 +1578,36 @@ $("fm-ad-form").addEventListener("submit", event => {
   event.preventDefault();
   action($("ad-save"), async () => {
     const kind = $("ad-kind").value;
-    const body = { name: $("ad-name").value.trim(), kind, query: (kind === "ai" ? $("ad-ai-query") : $("ad-query")).value.trim(),
+    if (!adStation) throw new Error("Open a station's Ads & news first.");
+    const body = { name: $("ad-name").value.trim(), kind, spot: $("ad-spot").value, query: kind === "search" ? $("ad-query").value.trim() : "",
       prompt: $("ad-prompt").value.trim(), web: $("ad-web").checked,
+      keywords: $("ad-keywords").value.split(",").map(k => k.trim()).filter(Boolean),
+      every_hours: Number($("ad-every").value), keep: Number($("ad-keep").value),
       brief: $("ad-brief").value.trim(), text: $("ad-text").value.trim(), rewrite: $("ad-rewrite").checked,
-      voice_id: $("ad-voice").value, language: $("ad-language").value || "English",
-      seconds: Number($("ad-seconds").value), refresh_days: Number($("ad-refresh").value), enabled: adEditing ? adEditing.enabled : true };
+      voice_id: $("ad-voice").value, language: $("ad-language").value || adStation.rj?.language || "English",
+      seconds: Number($("ad-seconds").value), enabled: adEditing ? adEditing.enabled : true };
     const file = $("ad-file").files[0];
     if (body.kind === "audio" && !file && !adEditing) throw new Error("Choose the ad's audio file.");
-    let saved = await api(adEditing ? `/backend/v1/admin/fm/ads/${adEditing.id}` : "/backend/v1/admin/fm/ads",
+    let saved = await api(adEditing ? adPath(adEditing) : `/backend/v1/admin/fm/${adStation.id}/ads`,
       { method: adEditing ? "PUT" : "POST", body: JSON.stringify(body) });
-    if (file) saved = await api(`/backend/v1/admin/fm/ads/${saved.id}/audio`, { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
+    if (file) saved = await api(adPath(saved, "/audio"), { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
     notice(body.kind === "audio" ? `${saved.name} is ready.` : `Making ${saved.name}: ${body.web || body.kind === "search" ? "searching the web, writing and speaking it" : body.kind === "ai" ? "writing and speaking it" : "speaking it"}…`);
-    adForm(); await loadAI(); adPoll();
+    adForm(); await loadStationAds();
   });
 });
 let adTimer;
 function adPoll() {
   clearTimeout(adTimer);
-  if (fmAdList.some(ad => ad.making)) adTimer = setTimeout(async () => { try { await loadAI(); } finally { adPoll(); } }, 3000);
+  if (adStation && !$("fm-ads").hidden && fmAdList.some(ad => ad.making)) adTimer = setTimeout(() => loadStationAds().catch(() => {}), 3000);
 }
 function renderAds() {
   $("fm-ad-list").replaceChildren(...fmAdList.map(ad => {
     const li = el("li", "fm-voice");
     const info = el("div");
-    const kind = { ai: ad.web ? "AI, from a prompt, with the web" : "AI, from a prompt", search: `From a web search: "${ad.query}"`, script: "Written", audio: "Uploaded" }[ad.kind];
+    const kind = (ad.spot === "news" ? "News · " : "Ad · ") + { ai: ad.web ? `AI from the web${ad.keywords?.length ? `: ${ad.keywords.join(", ")}` : ""}` : "AI, from a prompt", search: `From a web search: "${ad.query}"`, script: "Written", audio: "Uploaded" }[ad.kind];
     const status = ad.making ? "being made…" : ad.status === "ready" ? `${Math.round(ad.length)}s` : ad.status === "failed" ? "failed" : "not made yet";
-    info.append(el("b", "", `${ad.name}${ad.enabled ? "" : " (off)"}`), el("p", "faint small", `${kind} · ${status}${ad.next_refresh ? ` · made again in ${fmSpan(ad.next_refresh - Date.now())}` : ""}`));
+    const takes = ad.takes?.length > 1 ? ` · ${ad.takes.length} in rotation` : "";
+    info.append(el("b", "", `${ad.name}${ad.enabled ? "" : " (off)"}`), el("p", "faint small", `${kind} · ${status}${takes}${ad.next_refresh ? ` · a new one in ${fmSpan(ad.next_refresh - Date.now())}` : ""}`));
     if (ad.script) info.append(el("p", "small ad-script-text", `"${ad.script}"`));
     if (ad.sources?.length) {
       const p = el("p", "faint small", "From: ");
@@ -1594,23 +1616,23 @@ function renderAds() {
     }
     if (ad.error) info.append(el("p", "small refresh-failed", ad.error));
     const actions = el("div", "row-actions");
-    if (ad.status === "ready") actions.append(button("Play", () => hear(`/backend/v1/admin/fm/ads/${ad.id}/audio`, ad.name, "Ad")));
+    if (ad.status === "ready") actions.append(button("Play", () => hear(adPath(ad, "/audio"), ad.name, ad.spot === "news" ? "News" : "Ad")));
     if (ad.kind === "ai") info.append(el("p", "faint small", `Prompt: ${ad.prompt}`));
-    if (ad.kind !== "audio") actions.append(button(ad.kind === "search" || ad.web ? "Search & make again" : "Make again", async () => {
-      await api(`/backend/v1/admin/fm/ads/${ad.id}/make`, { method: "POST" }); notice(`Making ${ad.name} again…`); await loadAI(); adPoll();
+    if (ad.kind !== "audio") actions.append(button(ad.kind === "search" || ad.web ? "Search & make a new one" : "Make a new one", async () => {
+      await api(adPath(ad, "/make"), { method: "POST" }); notice(`Making a new ${ad.name}…`); await loadStationAds();
     }));
     actions.append(button(ad.enabled ? "Turn off" : "Turn on", async () => {
-      const { id, status, script, sources, length, error, made, next_refresh, making, upload, ...settings } = ad;
-      await api(`/backend/v1/admin/fm/ads/${ad.id}`, { method: "PUT", body: JSON.stringify({ ...settings, enabled: !ad.enabled }) }); await loadAI();
+      const { id, station_id, status, script, sources, length, error, made, next_refresh, making, upload, takes, ...settings } = ad;
+      await api(adPath(ad), { method: "PUT", body: JSON.stringify({ ...settings, enabled: !ad.enabled }) }); await loadStationAds();
     }));
     actions.append(button("Change", async () => { adForm(ad); $("fm-ad-form").scrollIntoView({ block: "nearest", behavior: "smooth" }); }));
     actions.append(button("Delete", async () => {
       if (!confirm(`Delete the ad ${ad.name}? Breaks already planned with it still play it.`)) return;
-      await api(`/backend/v1/admin/fm/ads/${ad.id}`, { method: "DELETE" }); await loadAI();
+      await api(adPath(ad), { method: "DELETE" }); await loadStationAds();
     }));
     li.append(info, actions); return li;
   }));
-  if (!fmAdList.length) $("fm-ad-list").append(el("li", "faint small", "No ads yet."));
+  if (!fmAdList.length) $("fm-ad-list").append(el("li", "faint small", "No ads or news yet. Make the first one below."));
 }
 
 // A station's schedule: what airs when, an hour or more ahead.
