@@ -26,6 +26,7 @@ from .devices import Devices, client_info
 from .echo import Echo
 from .echo import router as echo_router
 from .experience import Experience
+from .fm import FM
 from .jellyfin import Jellyfin, key, valid_id
 from .proxy import proxy_http, proxy_websocket
 from .recommendations import Recommendations
@@ -209,6 +210,7 @@ def create_app(settings: Settings | None = None, *, transport=None):
                             run["added"])
 
             app.state.catalogue.after_sync.append(audiomuse_after_sync)
+            app.state.fm = FM(app.state.catalogue, app.state.jellyfin, app.state.audiomuse)
             app.state.taste = Taste(app.state.jellyfin, app.state.audiomuse,
                                     app.state.experience)
             app.state.recommendations = Recommendations(
@@ -369,7 +371,7 @@ def create_app(settings: Settings | None = None, *, transport=None):
                 "local_acoustic": app.state.acoustic.available,
                 "personal_recommendations": True, "radio": True, "radio_sync": True,
                 "smart_mix": settings.enable_smart_mix,
-                "devices": True, "exclusive_playback": settings.exclusive_playback,
+                "devices": True, "fm": True, "exclusive_playback": settings.exclusive_playback,
                 "live_audio": {"udp": True, "relay": True, "codecs": ["pcm_s16le"]},
                 "availability_note": "Configured capabilities; check provider index readiness"}
 

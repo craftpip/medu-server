@@ -77,9 +77,9 @@ function failLoading() {
 function emptyText(text) { $("empty").querySelector("p").textContent = text; $("empty").hidden = !text; }
 
 // ------------------------------------------------------------ Views (sidebar)
-const VIEWS = ["status", "discover", "devices", "data"];
+const VIEWS = ["status", "discover", "fm", "devices", "data"];
 // Pages only administrators see; everyone else is sent to Discover.
-const ADMIN_VIEWS = ["status", "devices"];
+const ADMIN_VIEWS = ["status", "fm", "devices"];
 // Each page has a real URL (/backend/status, /backend/discover…). Old #hash links still work.
 const LEGACY = { server: "status", discover: "discover", devices: "devices", data: "data" };
 function requested() {
@@ -101,6 +101,7 @@ function showView() {
     if (link.dataset.view === view) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
   }
   if (location.pathname !== `/backend/${view}`) history.replaceState(null, "", `/backend/${view}`);
+  if (view === "fm" && user?.administrator) loadStations();
 }
 document.addEventListener("click", event => {
   const link = event.target.closest('a[href^="/backend/"]');
@@ -167,6 +168,7 @@ async function enter(name) {
   pollDevices();
   loadOptions().then(loadTaste);
   if (user.administrator) {
+    loadStations();
     await poll();
   }
 }
@@ -1089,3 +1091,118 @@ async function pollDevices() {
   if (token) devicePolling = setTimeout(pollDevices, 5000);
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden && token) pollDevices(); });
+
+// ------------------------------------------------------------ FM stations (admins)
+let fmEditing = null, fmSong = null, fmSource = "vibe";
+function fmShowSource(source) {
+  fmSource = source;
+  for (const tab of $("fm-source").children) tab.setAttribute("aria-selected", String(tab.dataset.source === source));
+  for (const part of $("fm-form").querySelectorAll("[data-for]")) part.hidden = !part.dataset.for.split(" ").includes(source);
+}
+$("fm-source").addEventListener("click", event => { const tab = event.target.closest("[data-source]"); if (tab) fmShowSource(tab.dataset.source); });
+async function fmPlaylists(selected = "") {
+  const select = $("fm-playlist");
+  try {
+    const page = await api(`/Users/${encodeURIComponent(user.user_id)}/Items?${new URLSearchParams({ IncludeItemTypes: "Playlist", Recursive: "true", SortBy: "SortName" })}`);
+    select.replaceChildren(new Option("Pick a playlist", ""), ...(page.Items || []).map(p => new Option(`${p.Name}${p.ChildCount ? ` (${p.ChildCount})` : ""}`, p.Id)));
+  } catch { select.replaceChildren(new Option("Your playlists couldn't be loaded", "")); }
+  select.value = selected;
+}
+function fmPickSong(item) {
+  fmSong = item ? { id: item.Id, label: [item.Name, item.Artists?.join(", ")].filter(Boolean).join(" · ") } : null;
+  $("fm-song-picked").textContent = fmSong ? `On a loop: ${fmSong.label}` : "";
+  for (const b of $("fm-song-results").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.id === fmSong?.id));
+}
+let fmSearchTimer;
+$("fm-song-query").addEventListener("input", () => {
+  clearTimeout(fmSearchTimer);
+  fmSearchTimer = setTimeout(async () => {
+    const term = $("fm-song-query").value.trim();
+    if (!term) { $("fm-song-results").replaceChildren(); return; }
+    const page = await api(`/Users/${encodeURIComponent(user.user_id)}/Items?${new URLSearchParams({ SearchTerm: term, IncludeItemTypes: "Audio", Recursive: "true", Limit: "20" })}`).catch(() => ({}));
+    $("fm-song-results").replaceChildren(...(page.Items || []).map(item => {
+      const li = el("li"), b = el("button", "", [item.Name, item.Artists?.join(", ")].filter(Boolean).join(" · "));
+      b.type = "button"; b.dataset.id = item.Id; b.setAttribute("aria-pressed", String(item.Id === fmSong?.id));
+      b.prepend(cover(trackImage(item), 48));
+      b.addEventListener("click", () => fmPickSong(item));
+      li.append(b); return li;
+    }));
+  }, 250);
+});
+function fmOpen(station = null) {
+  fmEditing = station;
+  $("fm-form-title").textContent = station ? `Change ${station.name}` : "New station";
+  $("fm-save").textContent = station ? "Save" : "Put on air";
+  $("fm-name").value = station?.name || ""; $("fm-frequency").value = station?.frequency || "";
+  $("fm-description").value = station?.description || ""; $("fm-query").value = station?.query || "";
+  $("fm-size").value = station?.size || 40; $("fm-order").value = station?.order || "shuffle";
+  $("fm-library").replaceChildren(...[...$("library").options].map(o => new Option(o.value ? o.text : "All libraries", o.value)));
+  $("fm-library").value = station?.library_id || "";
+  $("fm-song-query").value = ""; $("fm-song-results").replaceChildren();
+  fmPickSong(station?.item_id ? { Id: station.item_id, Name: "the song it plays now" } : null);
+  fmShowSource(station?.source || "vibe");
+  fmPlaylists(station?.playlist_id || "");
+  $("fm-form").hidden = false; $("fm-name").focus();
+}
+$("fm-new").addEventListener("click", () => fmOpen());
+$("fm-cancel").addEventListener("click", () => { $("fm-form").hidden = true; fmEditing = null; });
+$("fm-form").addEventListener("submit", event => {
+  event.preventDefault();
+  action($("fm-save"), async () => {
+    const body = { name: $("fm-name").value.trim(), frequency: $("fm-frequency").value.trim(),
+      description: $("fm-description").value.trim(), source: fmSource, order: $("fm-order").value };
+    if (fmSource === "vibe") Object.assign(body, { query: $("fm-query").value.trim(), size: Number($("fm-size").value) || 40, library_id: $("fm-library").value });
+    if (fmSource === "playlist") body.playlist_id = $("fm-playlist").value;
+    if (fmSource === "song") body.item_id = fmSong?.id || "";
+    if (fmSource === "vibe" && !body.query) throw new Error("Describe the station's sound.");
+    if (fmSource === "playlist" && !body.playlist_id) throw new Error("Pick a playlist.");
+    if (fmSource === "song" && !body.item_id) throw new Error("Search for a song and pick it.");
+    if (fmEditing?.steering) body.steering = fmEditing.steering;
+    const saved = await api(fmEditing ? `/backend/v1/admin/fm/${fmEditing.id}` : "/backend/v1/admin/fm",
+      { method: fmEditing ? "PUT" : "POST", body: JSON.stringify(body) });
+    $("fm-form").hidden = true; fmEditing = null;
+    notice(`${saved.name} is on air with ${saved.songs} ${saved.songs === 1 ? "song" : "songs"}.`);
+    await loadStations();
+  });
+});
+const FM_SOURCE = { vibe: "From a sound", playlist: "From a playlist", song: "One song on a loop" };
+async function loadStations() {
+  let settings, live;
+  try {
+    [settings, live] = await Promise.all([api("/backend/v1/admin/fm"), api("/backend/v1/fm")]);
+  } catch (error) { notice(error.message, true); return; }
+  const onAir = Object.fromEntries(live.stations.map(s => [s.id, s]));
+  $("fm-empty").hidden = settings.stations.length > 0;
+  $("fm-stations").replaceChildren(...settings.stations.map(station => {
+    const li = el("li", "fm-station");
+    const info = el("div");
+    info.append(el("h3", "", station.name));
+    const order = station.source === "song" ? "" : station.order === "in_order" ? " · in order" : " · shuffled";
+    info.append(el("p", "dim small", `${FM_SOURCE[station.source]}${station.query ? `: "${station.query}"` : ""} · ${station.songs} ${station.songs === 1 ? "song" : "songs"}, ${duration(station.seconds)}${order}`));
+    if (station.description) info.append(el("p", "faint small", station.description));
+    const now = onAir[station.id]?.now;
+    if (now) {
+      const row = el("div", "on-air");
+      const left = Math.max(0, now.seconds - (onAir[station.id].server_time - now.start) / 1000);
+      row.append(cover(trackImage(now.item), 72), el("span", "small", `On air: ${now.item.Name}${now.item.Artists?.length ? ` · ${now.item.Artists.join(", ")}` : ""} · ${clock(left)} left`));
+      info.append(row);
+    }
+    const actions = el("div", "row-actions");
+    if (now) actions.append(button("Listen", async () => {
+      const fresh = await api(`/backend/v1/fm/${station.id}`);
+      await preview(fresh.now.item);
+      audio.currentTime = Math.max(0, (fresh.server_time - fresh.now.start) / 1000);
+    }));
+    actions.append(button("Change", async () => fmOpen(station)));
+    actions.append(button("Read songs again", async () => {
+      const saved = await api(`/backend/v1/admin/fm/${station.id}/refresh`, { method: "POST" });
+      notice(`${saved.name}: ${saved.songs} ${saved.songs === 1 ? "song" : "songs"}.`); await loadStations();
+    }));
+    actions.append(button("Delete", async () => {
+      if (!confirm(`Take ${station.name} off air for good?`)) return;
+      await api(`/backend/v1/admin/fm/${station.id}`, { method: "DELETE" }); await loadStations();
+    }));
+    li.append(el("span", "fm-dial", station.frequency || "FM"), info, actions);
+    return li;
+  }));
+}

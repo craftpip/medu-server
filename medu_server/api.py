@@ -132,7 +132,7 @@ async def who(request, *, admin=False):
 
 # The dashboard's pages each have a real URL; they all load the same page, which shows
 # the one in the address bar.
-DASHBOARD_PAGES = ("status", "discover", "devices", "data")
+DASHBOARD_PAGES = ("status", "discover", "fm", "devices", "data")
 
 
 @router.get("/", include_in_schema=False)
@@ -565,3 +565,81 @@ async def start_neural(request: Request, body: Analysis):
         return await request.app.state.audiomuse.start(body.recent_albums)
     except ProviderUnavailable:
         raise HTTPException(503, "AudioMuse analysis could not be started") from None
+
+
+# ---------------------------------------------------------------------- MĒDU FM
+
+FM_ID = PathParam(pattern=r"^[0-9a-f]{32}$")
+
+
+class Station(Input):
+    """An FM station's settings. `source` says where its songs come from: a sound (`query`,
+    `steering`, `size` songs), a Jellyfin playlist (`playlist_id`) or one song on a loop
+    (`item_id`)."""
+    name: str = Field(min_length=1, max_length=80)
+    frequency: str = Field(default="", max_length=12)  # shown on the dial, as "98.3"
+    description: str = Field(default="", max_length=300)
+    source: Literal["vibe", "playlist", "song"] = "vibe"
+    query: str = Field(default="", max_length=500)
+    steering: list[Steer] = Field(default_factory=list, max_length=10)
+    size: int = Field(default=40, ge=5, le=200)
+    playlist_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,128}$")
+    item_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,128}$")
+    order: Literal["shuffle", "in_order"] = "shuffle"
+    library_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,128}$")
+
+    def settings(self):
+        need = {"vibe": "query", "playlist": "playlist_id", "song": "item_id"}[self.source]
+        if not getattr(self, need):
+            raise HTTPException(422, f"A station from a {self.source} needs {need}")
+        data = self.model_dump()
+        data["steering"] = [term.model_dump() for term in self.steering]
+        return data
+
+
+@router.get("/v1/fm")
+async def fm_stations(request: Request):
+    """The FM stations you can hear, each with what's on air: `{"stations": [{id, name,
+    frequency, description, source, order, library_id, songs, seconds, now: {item, start,
+    seconds}, next: [...], server_time}], "server_time"}`. Times are milliseconds of server
+    time: play `now.item` from `server_time - now.start`, then each of `next` at its
+    `start`."""
+    return await request.app.state.fm.listing(await who(request))
+
+
+@router.get("/v1/fm/{station_id}")
+async def fm_station(request: Request, station_id: str = FM_ID):
+    """One station on air, with the next four songs (as GET /v1/fm)."""
+    station = await request.app.state.fm.on_air(await who(request), station_id)
+    if not station:
+        raise HTTPException(404, "No such station")
+    return station
+
+
+@router.get("/v1/admin/fm")
+async def fm_admin_list(request: Request):
+    await who(request, admin=True)
+    return {"stations": request.app.state.fm.stations(admin=True)}
+
+
+@router.post("/v1/admin/fm", status_code=201)
+async def fm_create(request: Request, body: Station):
+    return await request.app.state.fm.create(await who(request, admin=True), body.settings())
+
+
+@router.put("/v1/admin/fm/{station_id}")
+async def fm_update(request: Request, body: Station, station_id: str = FM_ID):
+    return await request.app.state.fm.update(await who(request, admin=True), station_id,
+                                             body.settings())
+
+
+@router.post("/v1/admin/fm/{station_id}/refresh")
+async def fm_refresh(request: Request, station_id: str = FM_ID):
+    """Read the station's songs again (a playlist that changed, new songs for a sound)."""
+    return await request.app.state.fm.refresh(await who(request, admin=True), station_id)
+
+
+@router.delete("/v1/admin/fm/{station_id}", status_code=204)
+async def fm_delete(request: Request, station_id: str = FM_ID):
+    await who(request, admin=True)
+    request.app.state.fm.delete(station_id)

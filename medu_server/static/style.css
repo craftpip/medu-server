@@ -459,3 +459,18 @@ button.busy:disabled { opacity: 1; }
 .danger-ghost:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); }
 .muse-missing { display: grid; gap: 6px; }
 .muse-missing-list { margin: 0; padding-left: 18px; display: grid; gap: 3px; font-size: 13px; }
+
+/* FM stations */
+.fm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+.fm-grid .wide { grid-column: 1 / -1; }
+.fm-songs { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 260px; overflow: auto; }
+.fm-songs li button { width: 100%; justify-content: flex-start; text-align: left; background: transparent; border-color: transparent; }
+.fm-songs li button[aria-pressed="true"] { border-color: var(--accent); }
+.fm-stations { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.fm-station { display: grid; grid-template-columns: auto 1fr auto; gap: 16px; align-items: center; padding: 18px 20px; background: var(--panel); border: 1px solid var(--border); border-radius: 18px; }
+.fm-dial { font-size: 22px; font-weight: 750; font-variant-numeric: tabular-nums; min-width: 64px; color: var(--accent-ink); }
+.fm-station h3 { margin: 0; font-size: 17px; }
+.fm-station .on-air { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+.fm-station .on-air .cover { width: 36px; height: 36px; }
+.fm-station .row-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+@media (max-width: 640px) { .fm-station { grid-template-columns: 1fr; } }

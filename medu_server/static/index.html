@@ -66,6 +66,7 @@
       <nav class="nav" aria-label="Sections">
         <a href="/backend/status" data-view="status" id="nav-server" hidden><svg><use href="#i-server"/></svg><span>Status</span><b id="server-badge" class="badge pulse" hidden></b></a>
         <a href="/backend/discover" data-view="discover"><svg><use href="#i-compass"/></svg><span>Discover</span></a>
+        <a href="/backend/fm" data-view="fm" hidden><svg><use href="#i-radio"/></svg><span>FM stations</span></a>
         <a href="/backend/devices" data-view="devices" hidden><svg><use href="#i-cast"/></svg><span>Devices</span><b id="devices-badge" class="badge" hidden></b></a>
         <a href="/backend/data" data-view="data"><svg><use href="#i-shield"/></svg><span>Your data</span></a>
       </nav>
@@ -133,6 +134,46 @@
           <div id="empty" class="empty"><svg aria-hidden="true"><use href="#i-music"/></svg><p>Describe a sound, start from a song, or let MĒDU make a mix.</p></div>
           <ol id="results" class="tracks"></ol>
         </section>
+      </section>
+
+      <!-- FM stations (admins) -->
+      <section class="view" data-view="fm" hidden>
+        <header class="page-head row">
+          <div><p class="eyebrow">MĒDU FM</p><h1>FM stations</h1><p class="dim">Stations that are always on air. Everyone who tunes in in MĒDU hears the same song at the same moment, from wherever it has got to. Nobody can skip or seek.</p></div>
+          <button type="button" id="fm-new" class="primary"><svg><use href="#i-radio"/></svg>New station</button>
+        </header>
+        <form id="fm-form" class="panel fm-form" hidden>
+          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-sliders-horizontal"/></svg></span><div><h2 id="fm-form-title">New station</h2><p class="dim small">Changing its songs or order lets the song on air finish first.</p></div></div>
+          <div class="fm-grid">
+            <label>Name<input id="fm-name" maxlength="80" placeholder="Midnight FM" required></label>
+            <label>Frequency <span class="faint small">optional, shown on the dial</span><input id="fm-frequency" maxlength="12" placeholder="98.3"></label>
+            <label class="wide">Description <span class="faint small">optional</span><input id="fm-description" maxlength="300" placeholder="Slow jazz and soul, all night long"></label>
+          </div>
+          <div class="tabs" role="tablist" id="fm-source" aria-label="Where the songs come from">
+            <button type="button" class="tab" role="tab" aria-selected="true" data-source="vibe">A sound</button>
+            <button type="button" class="tab" role="tab" aria-selected="false" data-source="playlist">A playlist</button>
+            <button type="button" class="tab" role="tab" aria-selected="false" data-source="song">One song</button>
+          </div>
+          <div class="fm-grid" data-for="vibe">
+            <label class="wide">Sound<input id="fm-query" maxlength="500" placeholder="Describe it: late night jazz with soft saxophone"></label>
+            <label>Songs<input id="fm-size" type="number" min="5" max="200" value="40"></label>
+            <label>Library<select id="fm-library"><option value="">All libraries</option></select></label>
+          </div>
+          <div class="fm-grid" data-for="playlist" hidden>
+            <label class="wide">Playlist<select id="fm-playlist"><option value="">Loading your playlists…</option></select></label>
+          </div>
+          <div class="fm-grid" data-for="song" hidden>
+            <label class="wide">Song<input id="fm-song-query" maxlength="200" placeholder="Search for a song"></label>
+            <ol id="fm-song-results" class="fm-songs wide"></ol>
+            <p id="fm-song-picked" class="dim small wide"></p>
+          </div>
+          <div class="fm-grid" data-for="vibe playlist">
+            <label>Order<select id="fm-order"><option value="shuffle">Shuffled</option><option value="in_order">In order</option></select></label>
+          </div>
+          <div class="tile-actions"><button type="submit" id="fm-save" class="primary">Put on air</button><button type="button" id="fm-cancel" class="ghost">Cancel</button></div>
+        </form>
+        <div id="fm-empty" class="empty" hidden><svg aria-hidden="true"><use href="#i-radio"/></svg><p>No stations yet. Make one from a sound, a playlist or a single song.</p></div>
+        <ol id="fm-stations" class="fm-stations"></ol>
       </section>
 
       <!-- Devices -->
