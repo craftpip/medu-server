@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from datetime import datetime, timezone
 from urllib.parse import quote, unquote
 
@@ -129,6 +130,15 @@ def volume_level(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return value if 0 <= value <= 100 else None
+
+
+TUNE_SECONDS = 60
+
+
+def tune_request(memory, now):
+    """A station this device has been asked to tune in to, while the request is fresh."""
+    tune = memory.get("tune")
+    return tune if tune and now - tune["at"] < TUNE_SECONDS else None
 
 
 def fm_station(data):
@@ -413,6 +423,7 @@ class Devices:
                 "muted": bool(state.get("IsMuted")) if volume is not None
                 else bool(memory["muted"]),
                 "shuffle": bool(memory["shuffle"]), "repeat": memory["repeat"] or "off",
+                "tune": tune_request(memory, now),
             }
             if isinstance(item, dict) and item.get("Id"):
                 paused, position = self.clock(session, stored.get(device_id), now)
@@ -725,7 +736,8 @@ class Devices:
         self.hub.changed(identity.user_id)
 
     async def command(self, identity, device_id, action, *, position=None, volume=None,
-                      item_ids=None, start_index=0, on=None, mode=None, index=None, current=None):
+                      item_ids=None, start_index=0, on=None, mode=None, index=None, station=None,
+                      current=None):
         session = await self.target(identity, device_id)
         detail = {"position": position, "volume": volume, "on": on, "mode": mode, "index": index,
                   "items": len(item_ids) if item_ids else None}
@@ -756,6 +768,13 @@ class Devices:
             await self.general(identity, session, GENERAL[action])
         elif action == "queue_jump":
             await self.queue_jump(identity, session, device_id, index)
+        elif action == "tune":
+            # An FM station moves to the device as a station, not as its song: the MĒDU app
+            # there sees this request in the device list and tunes in itself.
+            if not station:
+                raise HTTPException(422, "tune needs a station_id")
+            memory = self.recall(identity.user_id, device_id)
+            memory["tune"] = {"station_id": station, "request": uuid.uuid4().hex, "at": time.time()}
         elif action in PLAY:
             if not item_ids:
                 raise HTTPException(422, f"{action} needs item_ids")

@@ -114,7 +114,7 @@ class Command(Input):
     device_id: str = Field(pattern=DEVICE_ID)
     action: Literal["play_pause", "pause", "resume", "next", "previous", "stop", "seek",
                     "volume", "mute", "unmute", "toggle_mute", "play", "play_next", "play_last",
-                    "shuffle", "repeat", "queue_jump"]
+                    "shuffle", "repeat", "queue_jump", "tune"]
     position_seconds: float | None = Field(default=None, ge=0, le=86400, allow_inf_nan=False)
     volume: int | None = Field(default=None, ge=0, le=100)
     item_ids: ID_LIST | None = Field(default=None, min_length=1, max_length=200)
@@ -122,6 +122,7 @@ class Command(Input):
     on: bool | None = None
     mode: Literal["off", "all", "one"] | None = None
     index: int | None = Field(default=None, ge=0)   # queue_jump: a queue index (see /queue)
+    station_id: str | None = Field(default=None, min_length=1, max_length=64)   # tune: an FM station
 
 
 class Analysis(Input):
@@ -303,7 +304,8 @@ async def command(request: Request, body: Command):
     return await request.app.state.devices.command(
         await who(request), body.device_id, body.action, position=body.position_seconds,
         volume=body.volume, item_ids=body.item_ids, start_index=body.start_index,
-        on=body.on, mode=body.mode, index=body.index, current=this_device(request))
+        on=body.on, mode=body.mode, index=body.index, station=body.station_id,
+        current=this_device(request))
 
 
 @router.post("/v1/playlists", status_code=201)

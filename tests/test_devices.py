@@ -851,3 +851,19 @@ async def test_a_device_on_an_fm_station_is_shown_live(tmp_path):
         data = (await client.get("/backend/v1/devices", headers=auth("phone"))).json()
         desk = next(d for d in data["devices"] if d["device_id"] == "desk")
         assert desk["now_playing"]["fm"] is None
+
+
+async def test_a_station_moves_to_another_device_as_a_station(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), session("s-phone", "phone", item="song")]
+        sent = await client.post("/backend/v1/devices/command", headers=auth("phone"),
+                                 json={"device_id": "desk", "action": "tune", "station_id": "st1"})
+        assert sent.status_code == 200
+        data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
+        desk = next(d for d in data["devices"] if d["device_id"] == "desk")
+        assert desk["tune"]["station_id"] == "st1" and desk["tune"]["request"]
+        phone = next(d for d in data["devices"] if d["device_id"] == "phone")
+        assert phone["tune"] is None
+        missing = await client.post("/backend/v1/devices/command", headers=auth("phone"),
+                                    json={"device_id": "desk", "action": "tune"})
+        assert missing.status_code == 422
