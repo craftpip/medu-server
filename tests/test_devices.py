@@ -835,3 +835,19 @@ async def test_party_events_are_logged_for_tracing_a_device_later(tmp_path, capl
     assert "command pause ->" in text and "(by desk)" in text
     assert "transfer phone ->" in text and "transfer: stopped" in text
     assert any(line.startswith("active device") and "desk" in line for line in lines)
+
+
+async def test_a_device_on_an_fm_station_is_shown_live(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk", item="song")]
+        station = {"Id": "st1", "Name": "Flash FM", "Frequency": "97.9"}
+        await client.post("/Sessions/Playing", json={"ItemId": "song", "MeduFm": station},
+                          headers=auth("desk"))
+        data = (await client.get("/backend/v1/devices", headers=auth("phone"))).json()
+        desk = next(d for d in data["devices"] if d["device_id"] == "desk")
+        assert desk["now_playing"]["fm"] == {"id": "st1", "name": "Flash FM", "frequency": "97.9"}
+        # An ordinary song after it: no longer live.
+        await client.post("/Sessions/Playing/Progress", json={"ItemId": "song"}, headers=auth("desk"))
+        data = (await client.get("/backend/v1/devices", headers=auth("phone"))).json()
+        desk = next(d for d in data["devices"] if d["device_id"] == "desk")
+        assert desk["now_playing"]["fm"] is None

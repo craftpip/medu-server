@@ -131,6 +131,14 @@ def volume_level(value):
     return value if 0 <= value <= 100 else None
 
 
+def fm_station(data):
+    """The FM station a MĒDU app reports it is tuned to: `{"Id", "Name", "Frequency"}`."""
+    if not isinstance(data, dict) or not isinstance(data.get("Id"), str) or not data["Id"]:
+        return None
+    text = lambda name: str(data.get(name) or "")[:80]
+    return {"id": data["Id"][:64], "name": text("Name"), "frequency": text("Frequency")}
+
+
 def shuffle_mode(data):
     """Shuffle on/off from a report or PlayState: `ShuffleMode` or newer `PlaybackOrder`."""
     for name in ("ShuffleMode", "PlaybackOrder"):
@@ -259,6 +267,8 @@ class Devices:
                 memory["shuffle"] = shuffle
             if repeat is not None:
                 memory["repeat"] = repeat
+            # A MĒDU app tuned to an FM station says which, so other devices show it as live.
+            memory["fm"] = None if kind == "stop" else fm_station(payload.get("MeduFm"))
             index = None
             window = memory.get("window")
             if ids and window:
@@ -408,6 +418,7 @@ class Devices:
                 paused, position = self.clock(session, stored.get(device_id), now)
                 entry["now_playing"] = {
                     "track": track(item), "paused": paused, "position_seconds": position,
+                    "fm": memory.get("fm"),
                     "queue_length": max(len(queue_ids(session.get("NowPlayingQueue"))),
                                         self.recorded_length(stored.get(device_id), item["Id"]))
                     or None,
