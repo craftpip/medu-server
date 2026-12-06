@@ -1,5 +1,5 @@
-import asyncio
 """MĒDU FM's radio jockey and ads, against a pretend ComfyUI, language model and SearXNG."""
+import asyncio
 import io
 import json
 import math
