@@ -474,3 +474,15 @@ button.busy:disabled { opacity: 1; }
 .fm-station .on-air .cover { width: 36px; height: 36px; }
 .fm-station .row-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 @media (max-width: 640px) { .fm-station { grid-template-columns: 1fr; } }
+
+/* Discover: play a song on one of your devices */
+.song .actions { position: relative; }
+.song.menu-open .actions { opacity: 1; }
+.song.menu-open { z-index: 5; position: relative; }
+.device-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 6; min-width: 300px; max-width: min(420px, 90vw); display: grid; gap: 10px; padding: 14px; border-radius: 14px; background: var(--menu); border: 1px solid var(--border2); box-shadow: var(--shadow); }
+.device-menu .label { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-menu p { margin: 0; }
+.device-line { display: grid; gap: 8px; }
+.device-name { display: flex; align-items: center; gap: 8px; }
+.device-name svg { width: 16px; height: 16px; }
+.device-ways { display: flex; gap: 6px; flex-wrap: wrap; }

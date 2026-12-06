@@ -789,6 +789,7 @@ function show(result, title, search = false) {
       const session = await api("/backend/v1/radio/sessions", { method: "POST", body: JSON.stringify({ seed_id: item.Id, ...scope() }) });
       radio = session.session_id; await nextRadio();
     }));
+    actions.append(act("cast", "Play on a device", async () => deviceMenu(row, actions, item)));
     const like = act("heart", "Like", async () => {
       await api("/backend/v1/feedback", { method: "POST", body: JSON.stringify({ item_id: item.Id, rating: "like" }) });
       like.classList.add("liked"); notice("Saved to your taste.");
@@ -1205,4 +1206,50 @@ async function loadStations() {
     li.append(el("span", "fm-dial", station.frequency || "FM"), info, actions);
     return li;
   }));
+}
+
+// ------------------------------------------------------------ Play a song on a device
+// From Discover: any of your devices that is online, to play the song now, next or last, or
+// to start a radio from it there.
+let openMenu = null;
+function closeDeviceMenu() {
+  if (!openMenu) return;
+  openMenu.row.classList.remove("menu-open"); openMenu.menu.remove(); openMenu = null;
+}
+document.addEventListener("click", event => { if (openMenu && !openMenu.menu.contains(event.target) && !event.target.closest(".act")) closeDeviceMenu(); });
+document.addEventListener("keydown", event => { if (event.key === "Escape") closeDeviceMenu(); });
+async function sendToDevice(device, item, how) {
+  let ids = [item.Id], action = how, said = { play: "Playing", play_next: "Playing next", play_last: "Added to the queue" }[how];
+  if (how === "radio") {
+    const session = await api("/backend/v1/radio/sessions", { method: "POST", body: JSON.stringify({ seed_id: item.Id, ...scope() }) });
+    const batch = await api(`/backend/v1/radio/sessions/${encodeURIComponent(session.session_id)}/next?limit=40`, { method: "POST" });
+    ids = [item.Id, ...(batch.items || []).map(i => i.Id).filter(id => id !== item.Id)];
+    action = "play"; said = `Radio from ${item.Name} started`;
+  }
+  await api("/backend/v1/devices/command", { method: "POST", body: JSON.stringify({ device_id: device.device_id, action, item_ids: ids }) });
+  notice(`${said} on ${device.name || "the device"}.`);
+  closeDeviceMenu(); setTimeout(pollDevices, 800);
+}
+async function deviceMenu(row, actions, item) {
+  const again = openMenu?.row === row;
+  closeDeviceMenu();
+  if (again) return;
+  // Fresh, so a device that just came online (or went away) is right.
+  try { lastDevices = (await api("/backend/v1/devices")).devices; } catch {}
+  const devices = (lastDevices || []).filter(d => d.online && d.controllable);
+  const menu = el("div", "device-menu"); menu.setAttribute("role", "menu");
+  menu.append(el("p", "label", devices.length ? `Play "${item.Name || "this song"}" on` : "No device is online"));
+  if (!devices.length) menu.append(el("p", "dim small", "Open MĒDU on a computer or phone, then try again."));
+  for (const device of devices) {
+    const line = el("div", "device-line");
+    const name = el("span", "device-name"); name.append(icon(kindIcon(device)), el("b", "", device.name || "Device"));
+    if (device.now_playing && !device.now_playing.paused) name.append(el("span", "faint small", "playing"));
+    const ways = el("div", "device-ways");
+    for (const [how, label] of [["play", "Play"], ["play_next", "Play next"], ["play_last", "Add to queue"], ["radio", "Start radio"]]) {
+      ways.append(button(label, () => sendToDevice(device, item, how)));
+    }
+    line.append(name, ways); menu.append(line);
+  }
+  actions.append(menu); row.classList.add("menu-open");
+  openMenu = { row, menu };
 }
