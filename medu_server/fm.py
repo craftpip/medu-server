@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_SONGS, MIN_SONGS, MAX_SONGS = 40, 5, 200
 # Tracks shorter than this (intros, skits) don't go on air from a sound or a playlist; longer
 # ones are cut off here.
-SHORTEST, LONGEST = 30.0, 60 * 60.0
+SHORTEST, LONGEST = 30.0, 24 * 60 * 60.0
 # How many songs ahead the log is planned, and how long played entries are kept.
 AHEAD = 4
 KEEP_SECONDS = 6 * 3600
