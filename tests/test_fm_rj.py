@@ -1,3 +1,4 @@
+import asyncio
 """MĒDU FM's radio jockey and ads, against a pretend ComfyUI, language model and SearXNG."""
 import io
 import json
@@ -432,3 +433,22 @@ async def test_a_stations_own_ads_in_its_style_with_fresh_takes_from_web_keyword
                                     headers=ADMIN)).status_code == 404
         await client.delete(f"/backend/v1/admin/fm/{station['id']}", headers=ADMIN)
         assert app.state.breaks._ads(station_id=station["id"]) == []
+
+
+async def test_an_ad_cut_off_by_a_restart_is_made_later(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1")
+        breaks = app.state.breaks
+        made = await client.post(f"/backend/v1/admin/fm/{station['id']}/ads", headers=ADMIN,
+                                 json={"name": "Snooze", "prompt": "A silly ad.", "seconds": 15})
+        for task in list(breaks.tasks.values()):
+            task.cancel()  # as if the server stopped
+        await asyncio.gather(*breaks.tasks.values(), return_exceptions=True)
+        breaks.tasks.clear()
+        assert breaks._ad(made.json()["id"])["state"]["status"] == "new"
+        ads = (await client.get(f"/backend/v1/admin/fm/{station['id']}/ads",
+                                headers=ADMIN)).json()["ads"]
+        assert ads[0]["making"]
+        await breaks.settle()
+        assert breaks.ad_out(breaks._ad(made.json()["id"]))["status"] == "ready"

@@ -52,22 +52,25 @@ Every link also ends or begins with the station's name now and then, as real RJs
 *Classic* (plain, friendly), *Minimal* (just the names). It sets the templates, the language
 model's instructions and the voice's delivery.
 
-### Ads
-- **An ad library** (dashboard → FM stations → Ads). Each ad is one of:
-  - **Written**: you type the script; it is spoken in the ad voice.
-  - **From a web search**: you give a search (e.g. "best biryani in Koramangala" or a product
-    name) and a brief; the server searches the web, a language model writes a 15 to 30 second
-    spot from the top results, and it is spoken. It is searched and written again every
-    *n* days, so it stays current.
+### Ads and news: each station its own
+- **Every station has its own ads and news spots** (dashboard → a station's card → Ads &
+  news), written in the station's style: the writer is given the station's name, its show
+  prompt and how its ads sound (`ads.style`), and they are spoken in the station's ad voice
+  (else the RJ's). Deleting a station deletes its ads.
+- Each spot is **an ad** or **news**, made from:
+  - **AI, from a prompt**: the prompt says what it is and how it sounds (serious, a roast,
+    a parody product…). With **from the web**, the web is searched first (Navigator, SearXNG
+    or Brave), for its **keywords** in turn (or a search the AI picks from the prompt), and
+    the spot is written from what it finds. A new one is made every *n* hours from the latest
+    results; the newest *n* stay in rotation.
+  - **Written**: spoken as typed (optionally polished by the AI).
   - **Uploaded**: an audio file, played as is.
-- **Voices**: ads use the ad voice (designed like the RJ's, from its own description, e.g. "a
-  deep, punchy announcer"), or the RJ's voice.
-- **Per station**: ads on or off, an ad break after every *n* songs, how many ads in a break
-  (1 to 3), and which ads (all, or some).
-- Ads don't depend on the songs around them, so each is made once and kept until its text
-  changes or its search is due again: an ad is always ready, at its real length, no fitting.
-- Web search: a SearXNG instance (self-hosted, no key) or the Brave Search API (a key).
-  Search ads and artist stories need a language model.
+- Per station: ads on or off, an ad break after every *n* songs, spots per break. A break
+  plays the newest take of each spot not heard lately.
+- Spots don't depend on the songs around them, so each take is made ahead and airs at its
+  real length, no fitting. A spot cut off half-made (the server restarted) is made again.
+- The older shared ad library (`/v1/admin/fm/ads`) still works; a station plays the ones it
+  lists in `ads.ids`.
 
 ### Writing the links
 - **Built-in lines** (always available): templates that use the songs before and after, the
@@ -142,14 +145,17 @@ similar to more of them come first. With `include`, the picks' own songs are mix
 6. ✅ Tried for real against a real ComfyUI (Qwen3-TTS design + clone) and a local
    llama.cpp model: links written by the model, spoken, fitted to 15 s with at most ~2 s
    of quiet at the end; a polished ad.
-7. Next: shows by time of day (a morning show and a late-night show on one station, each
-   with its own RJ, style and songs); a web search engine to try search ads for real;
-   listening in the apps.
+7. ✅ Each station's own ads and news, in its style; spots from web keywords, made again
+   every few hours, the newest kept in rotation; the AI's text tidied before it is spoken.
+8. Next: shows by time of day (a morning show and a late-night show on one station, each
+   with its own RJ, style and songs); listening in the apps.
 
 ## Backend
 Status: built (server only). Endpoints: `GET/PUT /v1/admin/fm/ai`,
 `POST /v1/admin/fm/ai/check`, `POST/PUT/DELETE /v1/admin/fm/voices[/{id}]`,
 `GET /v1/admin/fm/voices/{id}/audio`, `POST /v1/admin/fm/{id}/sample`,
 `GET /v1/admin/fm/{id}/rundown`, `GET/POST/PUT/DELETE /v1/admin/fm/ads[/{id}]`,
-`POST /v1/admin/fm/ads/{id}/make`, `GET/POST /v1/admin/fm/ads/{id}/audio`; stations take
+`POST /v1/admin/fm/ads/{id}/make`, `GET/POST /v1/admin/fm/ads/{id}/audio`; a station's
+own: `GET/POST /v1/admin/fm/{id}/ads`, `PUT/DELETE /v1/admin/fm/{id}/ads/{ad}`,
+`POST …/{ad}/make`, `GET …/{ad}/audio?take=n`, `POST …/{ad}/audio`; stations take
 `rj` and `ads`, and sources of `type` "like".

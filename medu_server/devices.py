@@ -576,6 +576,16 @@ class Devices:
             raise HTTPException(409, "That device can't be controlled remotely")
         return session
 
+    async def stop_source(self, identity, session, to):
+        """Stop the device the music moved away from."""
+        if session and session["DeviceId"] != to and session.get("NowPlayingItem") and session.get(
+                "SupportsRemoteControl"):
+            try:
+                await self.send(identity, session, "Stop")
+                party.info("transfer: stopped %s", described(session))
+            except HTTPException:
+                party.warning("transfer: moved playback but could not stop %s", described(session))
+
     async def transfer(self, identity, to, source=None, current=None):
         """Move what is playing (or was last playing) to another device."""
         requested = source
@@ -608,8 +618,20 @@ class Devices:
         if state is None:
             raise HTTPException(409, "Nothing is playing on that device")
         ids, index, position = state
-        start, window = window_of(ids, index)
         modes = self.recall(identity.user_id, source, stored.get(source))
+        if modes.get("fm") and source != to:
+            # A station moves as a station: the device it goes to tunes in itself (it sees the
+            # request in the device list), and joins it where it has got to, never as its song.
+            station = modes["fm"]
+            party.info("transfer %s -> %s: FM station %s", short(source), described(target),
+                       short(station["id"]))
+            self.recall(identity.user_id, to, stored.get(to))["tune"] = {
+                "station_id": station["id"], "request": uuid.uuid4().hex, "at": time.time()}
+            await self.stop_source(identity, by_device.get(source), to)
+            self.hub.changed(identity.user_id)
+            return {"from": source, "to": to, "item_id": ids[index], "station_id": station["id"],
+                    "position_seconds": 0.0, "queue_length": 0}
+        start, window = window_of(ids, index)
         shuffle, repeat = modes["shuffle"], modes["repeat"]
         party.info("transfer %s -> %s (requested from %s, by %s): item %s at %.0fs, %d of %d queued",
                    short(source), described(target), short(requested), short(current),
@@ -626,14 +648,7 @@ class Devices:
                     await self.general(identity, target, name, arguments)
                 except HTTPException:
                     party.warning("transfer: moved playback but could not set %s", name)
-        session = by_device.get(source)
-        if source != to and session and session.get("NowPlayingItem") and session.get(
-                "SupportsRemoteControl"):
-            try:
-                await self.send(identity, session, "Stop")
-                party.info("transfer: stopped %s", described(session))
-            except HTTPException:
-                party.warning("transfer: moved playback but could not stop %s", described(session))
+        await self.stop_source(identity, by_device.get(source), to)
         self.hub.changed(identity.user_id)
         return {"from": source, "to": to, "item_id": ids[index],
                 "position_seconds": round(position, 1), "queue_length": len(window)}

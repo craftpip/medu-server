@@ -625,13 +625,19 @@ class Breaks:
 
     def refresh_ads(self):
         """Ads due a new take (made from the web every few hours, or a search ad due to be
-        searched again) are made again, in the background."""
+        searched again), and ads whose making was cut off, are made, in the background."""
         now = self.clock()
         for ad in self._ads():
-            every = every_hours(ad["data"])
-            if not every or ad["id"] in self.tasks:
+            if ad["id"] in self.tasks:
                 continue
             takes = takes_of(ad["state"])
+            if (not takes and ad["data"]["kind"] != "audio"
+                    and ad["state"].get("status") == "new"):
+                self.make_ad(ad["id"])  # its making was cut off (the server restarted)
+                continue
+            every = every_hours(ad["data"])
+            if not every:
+                continue
             last = max([t["made"] for t in takes] + [ad["state"].get("tried") or 0])
             if last and last + every * 3600 <= now:
                 self.make_ad(ad["id"])
