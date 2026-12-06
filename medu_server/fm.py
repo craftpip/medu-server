@@ -249,22 +249,25 @@ class FM:
         return [e for e in log if e[0] + e[2] > now]
 
     async def on_air(self, identity, station_id, ahead=AHEAD):
-        """The station as this listener hears it, or None if they can't play its songs.
+        """The station as this listener hears it, or None if they can't play any song it
+        has planned.
 
         Each song comes as `{item, start, seconds}` with `start` in milliseconds of server
-        time; `server_time` lets a device correct its own clock."""
+        time; `server_time` lets a device correct its own clock. A song this listener can't
+        play is left out: `now` is then the first one they can, and its `start` is still to
+        come."""
         async with self.locks.setdefault(station_id, asyncio.Lock()):
-            entries = self.schedule(station_id)[:ahead + 1]
+            entries = self.schedule(station_id)
+        # The whole plan is looked at whatever `ahead` is, so a station doesn't come and go
+        # from a listener's list with each song they can't see.
         items = await self.jellyfin.hydrate(identity, [e[1] for e in entries])
         visible = {key(i["Id"]): i for i in items}
-        if key(entries[0][1]) not in visible:
+        heard = [{"item": visible[key(e[1])], "start": int(e[0] * 1000), "seconds": e[2]}
+                 for e in entries if key(e[1]) in visible]
+        if not heard:
             return None  # not in a library this listener can see
         station = self._describe(self._row(station_id))
-        station["now"] = {"item": visible[key(entries[0][1])],
-                          "start": int(entries[0][0] * 1000), "seconds": entries[0][2]}
-        # A song this listener can't play is left out; the device waits for the next one.
-        station["next"] = [{"item": visible[key(e[1])], "start": int(e[0] * 1000),
-                            "seconds": e[2]} for e in entries[1:] if key(e[1]) in visible]
+        station["now"], station["next"] = heard[0], heard[1:ahead + 1]
         station["server_time"] = int(self.clock() * 1000)
         return station
 

@@ -1167,12 +1167,17 @@ $("fm-form").addEventListener("submit", event => {
   });
 });
 const FM_SOURCE = { vibe: "From a sound", playlist: "From a playlist", song: "One song on a loop" };
+let fmTimer;
 async function loadStations() {
+  clearTimeout(fmTimer);
   let settings, live;
   try {
     [settings, live] = await Promise.all([api("/backend/v1/admin/fm"), api("/backend/v1/fm")]);
   } catch (error) { notice(error.message, true); return; }
   const onAir = Object.fromEntries(live.stations.map(s => [s.id, s]));
+  // "On air" is read again when the first of those songs ends, while this page is showing.
+  const ends = live.stations.map(s => s.now.start + s.now.seconds * 1000 - live.server_time).filter(ms => ms > 0);
+  if (ends.length) fmTimer = setTimeout(() => { if (!document.querySelector('.view[data-view="fm"]').hidden && !document.hidden) loadStations(); }, Math.min(...ends) + 1000);
   $("fm-empty").hidden = settings.stations.length > 0;
   $("fm-stations").replaceChildren(...settings.stations.map(station => {
     const li = el("li", "fm-station");
@@ -1251,5 +1256,11 @@ async function deviceMenu(row, actions, item) {
     line.append(name, ways); menu.append(line);
   }
   actions.append(menu); row.classList.add("menu-open");
+  // Near the bottom of the window, or behind the player bar or a phone's tab bar, it opens
+  // upwards instead.
+  const bars = [$("playerbar"), document.querySelector(".side")].filter(bar => !bar.hidden && getComputedStyle(bar).position === "fixed");
+  const floor = Math.min(innerHeight, ...bars.map(bar => bar.getBoundingClientRect().top));
+  const box = menu.getBoundingClientRect();
+  if (box.bottom > floor - 8 && actions.getBoundingClientRect().top - box.height > 8) menu.classList.add("up");
   openMenu = { row, menu };
 }

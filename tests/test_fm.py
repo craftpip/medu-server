@@ -23,6 +23,8 @@ class OnAir(World):
         if request.url.path == "/Playlists/p1/Items":
             return httpx.Response(200, json={"Items": [{"Id": "two"}, {"Id": "one"},
                                                        {"Id": "three"}]})
+        if request.url.path == "/Playlists/mixed/Items":
+            return httpx.Response(200, json={"Items": [{"Id": "hidden"}, {"Id": "one"}]})
         if request.url.path.endswith("/clap/search") and not self.down:
             rows = [{"item_id": i, "similarity": 0.5} for i in self.provider_ids]
             return httpx.Response(200, json={"results": rows})
@@ -130,6 +132,29 @@ async def test_shuffled_stations_from_a_sound_and_who_can_hear_them(tmp_path):
         response = await client.post("/backend/v1/admin/fm", headers=ADMIN,
                                      json={"name": "x", "query": "jazz"})
         assert response.status_code == 503
+
+
+async def test_a_song_a_listener_cant_see_is_left_out_not_the_station(tmp_path):
+    async with world_client(tmp_path) as (world, app, client):
+        clock = [1_000_000.0]
+        app.state.fm.clock = lambda: clock[0]
+        station = await make(client, source="playlist", playlist_id="mixed", order="in_order")
+        path = f"/backend/v1/fm/{station['id']}"
+        plan = (await client.get(path, headers=ADMIN)).json()
+        songs = [plan["now"]] + plan["next"]
+        hidden = next(s for s in songs if s["item"]["Id"] == "hidden")
+        # While the song alice can't see is on air, her station starts at the one after it.
+        clock[0] = hidden["start"] / 1000 + 5
+        alice = (await client.get(path)).json()
+        assert alice["now"]["item"]["Id"] == "one"
+        assert alice["now"]["start"] == hidden["start"] + hidden["seconds"] * 1000
+        assert alice["now"]["start"] > alice["server_time"]
+        assert all(n["item"]["Id"] == "one" for n in alice["next"]) and alice["next"]
+        listing = (await client.get("/backend/v1/fm")).json()["stations"]
+        assert [s["now"]["item"]["Id"] for s in listing] == ["one"]
+        assert len(listing[0]["next"]) == 1
+        admin = (await client.get(path, headers=ADMIN)).json()
+        assert admin["now"]["item"]["Id"] == "hidden" and len(admin["next"]) == 4
 
 
 async def test_changing_and_removing_stations(tmp_path):
