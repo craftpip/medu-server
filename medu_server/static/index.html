@@ -150,9 +150,9 @@
             <label>API key <span class="faint small" id="ai-llm-key-state"></span><input id="ai-llm-key" type="password" autocomplete="off" placeholder="Not needed for a local server"></label>
             <label>ComfyUI address<input id="ai-comfy-url" placeholder="http://localhost:8188"></label>
             <label class="check"><input type="checkbox" id="ai-comfy-keep"> Keep the voice model loaded between clips <span class="faint small">faster; uses GPU memory</span></label>
-            <label>Web search <span class="faint small">for ads from a search, and artist stories</span><select id="ai-search-provider"><option value="">None</option><option value="searxng">SearXNG (self-hosted)</option><option value="brave">Brave Search API</option></select></label>
-            <label id="ai-search-url-row">SearXNG address<input id="ai-search-url" placeholder="http://searxng:8080"></label>
-            <label id="ai-search-key-row">Brave API key <span class="faint small" id="ai-search-key-state"></span><input id="ai-search-key" type="password" autocomplete="off"></label>
+            <label>Web search <span class="faint small">for ads from a search, and artist stories</span><select id="ai-search-provider"><option value="">None</option><option value="navigator">Navigator (a real browser)</option><option value="searxng">SearXNG (self-hosted)</option><option value="brave">Brave Search API</option></select></label>
+            <label id="ai-search-url-row"><span id="ai-search-url-label">Address</span><input id="ai-search-url" placeholder="http://localhost:1994"></label>
+            <label id="ai-search-key-row"><span id="ai-search-key-label">API key</span> <span class="faint small" id="ai-search-key-state"></span><input id="ai-search-key" type="password" autocomplete="off"></label>
           </div>
           <div class="tile-actions"><button type="button" id="ai-save" class="primary">Save</button><button type="button" id="ai-check" class="ghost">Check connections</button></div>
           <div id="ai-check-result" class="ai-check" hidden></div>
@@ -174,7 +174,10 @@
             <h3 class="sub" id="ad-form-title">New ad</h3>
             <div class="fm-grid">
               <label>Name<input id="ad-name" maxlength="80" placeholder="Spice Garden" required></label>
-              <label>Kind<select id="ad-kind"><option value="search">Written from a web search</option><option value="script">I write it</option><option value="audio">Upload audio</option></select></label>
+              <label>Kind<select id="ad-kind"><option value="ai">AI, from a prompt</option><option value="script">I write it</option><option value="audio">Upload audio</option><option value="search">From a web search (older kind)</option></select></label>
+              <label class="wide ad-ai">Prompt <span class="faint small">what the ad is, and how: very funny, a parody, dead serious, a jingle…</span><textarea id="ad-prompt" rows="4" maxlength="4000" placeholder="A ridiculous parody ad for 'Snooze Button Pro', the alarm clock that negotiates with you. Over-the-top announcer, fake testimonials, a tiny fast disclaimer at the end."></textarea></label>
+              <label class="check ad-ai"><input type="checkbox" id="ad-web"> Look things up on the web first <span class="faint small">e.g. "make fun of today's top tech news"</span></label>
+              <label class="wide ad-ai">Search for <span class="faint small">optional: left empty, the AI picks the search from the prompt</span><input id="ad-ai-query" maxlength="300" placeholder="weirdest tech news today"></label>
               <label class="wide ad-search">Search the web for<input id="ad-query" maxlength="300" placeholder="best biryani in Koramangala"></label>
               <label class="wide ad-search">What it advertises <span class="faint small">the brief</span><input id="ad-brief" maxlength="1000" placeholder="Spice Garden restaurant: open late, family meals"></label>
               <label class="wide ad-script">What it says<textarea id="ad-text" rows="3" maxlength="2000"></textarea></label>
@@ -183,7 +186,7 @@
               <label class="ad-voice">Voice<select id="ad-voice"></select></label>
               <label class="ad-voice">Language<select id="ad-language"></select></label>
               <label class="ad-voice">Length<select id="ad-seconds"><option value="15">About 15 seconds</option><option value="20" selected>About 20 seconds</option><option value="30">About 30 seconds</option><option value="45">About 45 seconds</option></select></label>
-              <label class="ad-search">Search again<select id="ad-refresh"><option value="0">Never</option><option value="1">Every day</option><option value="7" selected>Every week</option><option value="30">Every month</option></select></label>
+              <label class="ad-search ad-ai">Write it again<select id="ad-refresh"><option value="0">Never</option><option value="1">Every day</option><option value="7" selected>Every week</option><option value="30">Every month</option></select></label>
             </div>
             <div class="tile-actions"><button type="submit" id="ad-save" class="primary">Make the ad</button><button type="button" id="ad-cancel" class="ghost" hidden>Cancel</button></div>
           </form>
@@ -230,7 +233,8 @@
               <label>Language<select id="rj-language"></select></label>
               <label>Talks after every<select id="rj-every"><option value="1">song</option><option value="2">2 songs</option><option value="3">3 songs</option><option value="4">4 songs</option><option value="5">5 songs</option><option value="6">6 songs</option></select></label>
               <label>Each link lasts<select id="rj-seconds"><option value="8">8 seconds</option><option value="10">10 seconds</option><option value="15">15 seconds</option><option value="20">20 seconds</option><option value="30">30 seconds</option></select></label>
-              <label class="wide">Persona <span class="faint small">optional: how they talk, what they're like</span><input id="rj-persona" maxlength="500" placeholder="Witty, loves 90s music, calls listeners night owls"></label>
+              <label class="wide">Show prompt <span class="faint small">everything about the show: who the RJ is, how they talk, what they joke about, what to look up on the web and talk about, seriously or poking fun</span><textarea id="rj-prompt" rows="5" maxlength="4000" placeholder="A cheeky breakfast show. The RJ calls listeners the Hit Squad, tells terrible puns, and in 'From the web' links roasts the day's weirdest tech headline before getting back to the hits."></textarea></label>
+              <label class="wide">Persona <span class="faint small">optional, one line</span><input id="rj-persona" maxlength="500" placeholder="Witty, loves 90s music, calls listeners night owls"></label>
               <div class="wide"><p class="small">What the RJ does <span class="faint">one of these in each break, never the same twice running</span></p><div id="rj-kinds" class="chips"></div></div>
             </div>
           </fieldset>

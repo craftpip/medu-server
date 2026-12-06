@@ -609,11 +609,14 @@ class Source(Input):
 
 class Jockey(Input):
     """A station's radio jockey: who they are, how they talk, the kinds of link they do, a
-    link after every `every` songs, each `seconds` long, spoken in `voice_id`'s voice."""
+    link after every `every` songs, each `seconds` long, spoken in `voice_id`'s voice.
+    `prompt`: the producer's brief for the show, which steers everything the RJ says (what
+    to talk about, what to joke about, what to look up on the web for "news" links)."""
     enabled: bool = False
     name: str = Field(default="", max_length=60)
     style: Literal[tuple(STYLES)] = "classic"
     persona: str = Field(default="", max_length=500)
+    prompt: str = Field(default="", max_length=4000)
     kinds: list[Literal[tuple(LINK_KINDS)]] = Field(
         default_factory=lambda: ["link", "that_was", "coming_up", "station_id", "time_check"],
         min_length=1, max_length=len(LINK_KINDS))
@@ -690,7 +693,7 @@ class ComfyConnection(Input):
 
 
 class SearchConnection(Input):
-    provider: Literal["", "searxng", "brave"] = ""
+    provider: Literal["", "navigator", "searxng", "brave"] = ""
     url: str = Field(default="", max_length=500, pattern=r"^(https?://\S+)?$")
     key: str = Field(default="", max_length=500)
     clear_key: bool = False
@@ -790,12 +793,17 @@ async def fm_sample_audio(request: Request,
 
 
 class Ad(Input):
-    """An ad: `kind` "script" (`text`, spoken as written, or polished by the language model
-    with `rewrite`), "search" (`query` searched on the web, and a `brief`; the language model
+    """An ad: `kind` "ai" (`prompt` says what it is and how it sounds, funny or serious; with
+    `web` the web is searched first, for `query` or a search the language model makes from
+    the prompt, and it is made again every `refresh_days`), "script" (`text`, spoken as
+    written, or polished by the language model with `rewrite`),
+    "search" (`query` searched on the web, and a `brief`; the language model
     writes the ad from what is found, again every `refresh_days`) or "audio" (a file sent to
     `/v1/admin/fm/ads/{id}/audio`). Spoken in `voice_id`'s voice, about `seconds` long."""
     name: str = Field(min_length=1, max_length=80)
-    kind: Literal["script", "search", "audio"] = "script"
+    kind: Literal["ai", "script", "search", "audio"] = "ai"
+    prompt: str = Field(default="", max_length=4000)
+    web: bool = False
     text: str = Field(default="", max_length=2000)
     rewrite: bool = False
     query: str = Field(default="", max_length=300)

@@ -42,6 +42,7 @@ def rj_of(data):
     rj.setdefault("name", "")
     rj.setdefault("style", "classic")
     rj.setdefault("persona", "")
+    rj.setdefault("prompt", "")
     rj.setdefault("kinds", ["link", "that_was", "coming_up", "station_id", "time_check"])
     rj.setdefault("every", 2)
     rj.setdefault("seconds", 15)
@@ -62,7 +63,7 @@ def ads_of(data):
 def version_of(ad):
     """What an ad's audio depends on: a new one is made when it changes."""
     data = {k: ad.get(k) for k in ("kind", "text", "rewrite", "query", "brief", "voice_id",
-                                   "language", "seconds", "upload")}
+                                   "language", "seconds", "upload", "prompt", "web")}
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
 
 
@@ -273,6 +274,14 @@ class Breaks:
         notes = ""
         if kind == "artist_story":
             notes = await self.ai.artist_notes(after or (before[-1] if before else None))
+        elif kind == "news":
+            brief = rj["prompt"] or station.get("description") or "music news"
+            try:
+                notes = await self.ai.web_notes(await self.ai.query_for(brief))
+            except HTTPException as error:
+                logger.warning("FM news link without the web: %s", error.detail)
+            if not notes:
+                kind = "joke"  # nothing found: something light instead
         words, text = None, None
         for attempt in range(TRIES):
             try:
@@ -371,7 +380,8 @@ class Breaks:
     def ad_out(self, ad):
         state = ad["state"]
         due = None
-        if ad["data"]["kind"] == "search" and ad["data"].get("refresh_days") and state.get("made"):
+        if ad["data"]["kind"] in ("search", "ai") and ad["data"].get("refresh_days") \
+                and state.get("made"):
             due = int((state["made"] + ad["data"]["refresh_days"] * 86400) * 1000)
         return {"id": ad["id"], **ad["data"], "status": state.get("status", "new"),
                 "script": state.get("text", ""), "sources": state.get("sources", []),
@@ -388,7 +398,12 @@ class Breaks:
             raise HTTPException(422, "Write what the ad says.")
         if data["kind"] == "search" and not data.get("query"):
             raise HTTPException(422, "Give what to search the web for.")
-        if data["kind"] in ("script", "search") and not (
+        if data["kind"] == "ai" and not data.get("prompt"):
+            raise HTTPException(422, "Say what the ad is and how it should sound.")
+        searching = self.ai.settings()["search"]["provider"]
+        if data["kind"] == "ai" and data.get("web") and not searching:
+            raise HTTPException(409, "Set up web search first (FM stations → AI & voices).")
+        if data["kind"] in ("script", "search", "ai") and not (
                 (data.get("voice_id") and self.ai.voice(data["voice_id"]))
                 or self.ai.default_voice()):
             raise HTTPException(409, "Make a voice for the ads first.")
@@ -526,7 +541,8 @@ class Breaks:
         now = self.clock()
         for ad in self._ads():
             data, state = ad["data"], ad["state"]
-            if data["kind"] != "search" or not data.get("refresh_days") or ad["id"] in self.tasks:
+            if data["kind"] not in ("search", "ai") or not data.get("refresh_days") \
+                    or ad["id"] in self.tasks:
                 continue
             last = max(state.get("made") or 0, state.get("tried") or 0)
             if last and last + data["refresh_days"] * 86400 <= now:

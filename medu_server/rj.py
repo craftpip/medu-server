@@ -94,6 +94,13 @@ LINK_KINDS = {
                      "artist of the song that just played or the next one (only facts you "
                      "are sure of, or from the search results given), then lead into the "
                      "next song."),
+    "joke": ("Joke", "Tell one short, clean, genuinely funny joke or witty bit (about music, "
+             "radio, the time of day, the songs or the listeners) with a proper punchline, "
+             "then lead into the next song."),
+    "news": ("From the web", "Talk about what the web search results given say (news, a "
+             "trend, anything the show's brief asks about), in the way the brief asks: "
+             "seriously, or poking fun. Only what the results say. Then lead into the next "
+             "song."),
     "dedication": ("Dedication / mood", "Talk to the listeners about the moment: the mood, "
                    "the time of day, what they might be doing; maybe dedicate the next song "
                    "to them. Then introduce it."),
@@ -438,6 +445,28 @@ class AI:
                 rows = response.json().get("results", [])
                 return [{"title": r.get("title", ""), "url": r.get("url", ""),
                          "content": r.get("content", "")} for r in rows[:count]]
+            if found["provider"] == "navigator":
+                if not found["url"] or not found.get("key"):
+                    raise HTTPException(503, "Give Navigator's address and an API key")
+                response = await self.http.post(
+                    found["url"].rstrip("/") + ("" if found["url"].rstrip("/").endswith("/mcp")
+                                                else "/mcp"),
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                        "name": "web_search",
+                        "arguments": {"queries": [query], "limit": count}}},
+                    headers={"Authorization": f"Bearer {found['key']}",
+                             "Accept": "application/json, text/event-stream"}, timeout=90)
+                response.raise_for_status()
+                body = response.json()
+                if body.get("error"):
+                    raise HTTPException(502, "Navigator: " + str(body["error"].get("message")))
+                text = "\n".join(c.get("text", "") for c in
+                                 (body.get("result") or {}).get("content", [])
+                                 if c.get("type") == "text").strip()
+                if not text or "No results returned" in text[:400] and "](" not in text:
+                    return []
+                return [{"title": "Navigator", "content": text[:5000],
+                         "url": next(iter(re.findall(r"https?://[^\s)>\]]+", text)), "")}]
             if found["provider"] == "brave":
                 if not found.get("key"):
                     raise HTTPException(503, "Give a Brave Search API key")
@@ -651,7 +680,9 @@ class AI:
         about = " ".join(filter(None, [
             f"You are {rj.get('name') or 'the RJ'}, the radio jockey on {where}, a music "
             "radio station.", station.get("description"), f"Your style: {style[1]}",
-            rj.get("persona")]))
+            rj.get("persona"),
+            f"The producer's brief for the show (follow it closely):\n{rj['prompt']}"
+            if rj.get("prompt") else ""]))
         system = (
             f"{about}\n"
             f"Write exactly what you say on air, in {rj.get('language') or 'English'}: "
@@ -672,6 +703,26 @@ class AI:
         return await self.chat(system, "\n".join(lines),
                                max_tokens=2000)
 
+    async def web_notes(self, query):
+        """What a web search finds, as notes for the writer; "" without search."""
+        if not query or not self.settings()["search"]["provider"]:
+            return ""
+        try:
+            found = await self.search(query)
+        except HTTPException as error:
+            logger.warning("FM web search failed: %s", error.detail)
+            return ""
+        return "\n".join(f"- {r['title']}: {r['content']}" for r in found[:6])[:5000]
+
+    async def query_for(self, brief, about="the next radio link"):
+        """A web search query for `about`, made by the language model from `brief`."""
+        said = await self.chat(
+            "You write one web search query. Reply with the query only, no quotes.",
+            f"Today is {time.strftime('%A %d %B %Y')}. Write the best web search query to "
+            f"find fresh material for {about}, following this brief:\n{brief}",
+            max_tokens=1500)
+        return said.strip().strip('"')[:200]
+
     async def artist_notes(self, item):
         """A few lines from the web about an artist, for an artist story; "" without
         search."""
@@ -687,7 +738,24 @@ class AI:
         return "\n".join(f"- {r['title']}: {r['content']}" for r in found[:5])
 
     async def write_ad(self, ad):
-        """An ad's script: as written, or from a web search. Returns (text, sources)."""
+        """An ad's script: as written; from its prompt (kind "ai"), looking things up on the
+        web first if it says so; or from a web search (kind "search"). Returns (text,
+        sources)."""
+        if ad["kind"] == "ai":
+            notes, sources = "", []
+            if ad.get("web"):
+                query = ad.get("query") or await self.query_for(ad["prompt"], "a radio ad")
+                found = await self.search(query)
+                notes = "\n".join(f"- {r['title']} ({r['url']}): {r['content']}"
+                                  for r in found)[:5000]
+                sources = [r["url"] for r in found if r.get("url")]
+            text = await self.chat(
+                self._ad_system(ad),
+                f"The ad, as the producer wants it (follow it closely, tone included):\n"
+                f"{ad['prompt']}" + (f"\n\nWhat the web says now (use it as the brief "
+                                     f"asks):\n{notes}" if notes else ""),
+                max_tokens=2000)
+            return text, sources
         if ad["kind"] == "script":
             if ad.get("rewrite"):
                 text = await self.chat(
@@ -712,9 +780,11 @@ class AI:
                 f"{words_for(ad['seconds'])} words, in {ad.get('language') or 'English'}: "
                 "spoken words only, catchy and clear, naming what is advertised early and "
                 "ending with a call to action. A speech engine reads it aloud: normal "
-                "sentences with capital letters and full punctuation. No stage directions, sound effects, emojis "
-                "or quotation marks around it. Never invent prices, addresses or offers "
-                "that aren't in what you are given. Write numbers as words a person says.")
+                "sentences with capital letters and full punctuation. No stage directions, "
+                "sound effects, emojis or quotation marks around it. Never invent prices, "
+                "addresses or offers for a real business that aren't in what you are given; "
+                "a made-up or parody product, when the brief asks for one, can be as absurd "
+                "as you like. Write numbers as words a person says.")
 
     async def render(self, voice, text, path, seconds=None, language="English",
                      style="classic"):

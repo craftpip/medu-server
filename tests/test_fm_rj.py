@@ -87,6 +87,14 @@ class Studio(OnAir):
             said = self.say or ("<think>plan it</think>RJ: Hey night owls, "
                                 + " ".join(["groove"] * max(1, words - 3)))
             return httpx.Response(200, json={"choices": [{"message": {"content": said}}]})
+        if host == "nav.test":
+            assert request.headers["authorization"] == "Bearer nvg_test"
+            body = json.loads(await request.aread())
+            assert body["params"]["name"] == "web_search"
+            self.searches.append(body["params"]["arguments"]["queries"][0])
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"content": [
+                {"type": "text", "text": "**Query:** x\n1. [Robot vacuums now write poetry]"
+                                         "(https://news.example/robots) Owners baffled."}]}})
         if host == "search.test":
             self.searches.append(request.url.params["q"])
             return httpx.Response(200, json={"results": [
@@ -317,3 +325,34 @@ async def test_a_station_of_songs_that_sound_like_a_playlist(tmp_path, monkeypat
         mixed = await make(client, sources=[{"type": "like", "of": "playlist", "ids": ["p2"],
                                              "size": 10, "include": True}])
         assert mixed["songs"] > station["songs"]
+
+
+async def test_prompts_steer_ads_and_links_with_navigator_on_the_web(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        voice = await set_up(client)
+        await client.put("/backend/v1/admin/fm/ai", headers=ADMIN, json={"search": {
+            "provider": "navigator", "url": "http://nav.test", "key": "nvg_test"}})
+        settings = (await client.get("/backend/v1/admin/fm/ai", headers=ADMIN)).json()
+        assert settings["search"]["key_set"] and "nvg_test" not in json.dumps(settings)
+        world.say = None
+        made = await client.post("/backend/v1/admin/fm/ads", headers=ADMIN, json={
+            "name": "Tech roast", "prompt": "A very funny parody ad roasting today's top tech "
+            "news.", "web": True, "seconds": 20, "voice_id": voice["id"]})
+        assert made.status_code == 201, made.text
+        await app.state.breaks.settle()
+        ad = (await client.get("/backend/v1/admin/fm/ads", headers=ADMIN)).json()["ads"][0]
+        assert ad["status"] == "ready", ad
+        assert ad["sources"] == ["https://news.example/robots"]
+        # The language model wrote the search, then the ad from what Navigator found.
+        assert world.searches and "roasting" in world.chats[-2]["messages"][1]["content"]
+        assert "Robot vacuums" in world.chats[-1]["messages"][1]["content"]
+        assert "very funny parody" in world.chats[-1]["messages"][1]["content"]
+        station = await make(client, source="playlist", playlist_id="p1", rj={
+            "enabled": True, "every": 1, "seconds": 10, "kinds": ["news"],
+            "prompt": "Roast the day's weirdest tech headline, then play the hits."})
+        sample = await client.post(f"/backend/v1/admin/fm/{station['id']}/sample",
+                                   headers=ADMIN, json={"kind": "news"})
+        assert sample.status_code == 200, sample.text
+        link_chat = world.chats[-1]["messages"]
+        assert "Roast the day's weirdest tech headline" in link_chat[0]["content"]
+        assert "Robot vacuums" in link_chat[1]["content"]

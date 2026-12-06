@@ -1445,7 +1445,9 @@ async function loadAI() {
 }
 function searchRows() {
   const provider = $("ai-search-provider").value;
-  $("ai-search-url-row").hidden = provider !== "searxng"; $("ai-search-key-row").hidden = provider !== "brave";
+  $("ai-search-url-row").hidden = !["searxng", "navigator"].includes(provider); $("ai-search-key-row").hidden = !["brave", "navigator"].includes(provider);
+  $("ai-search-url-label").textContent = provider === "navigator" ? "Navigator address" : "SearXNG address";
+  $("ai-search-key-label").textContent = provider === "navigator" ? "Navigator API key" : "Brave API key";
 }
 $("ai-search-provider").addEventListener("change", searchRows);
 $("fm-ai-open").addEventListener("click", () => { $("fm-ai").hidden = !$("fm-ai").hidden; $("fm-ads").hidden = true; });
@@ -1501,7 +1503,7 @@ function fmBreaksForm(station) {
   fillSelect($("rj-language"), ai.languages.map(l => [l, l]), rj.language || "English");
   $("rj-every").value = String(rj.every || 2); $("rj-seconds").value = String(rj.seconds || 15);
   if ($("rj-seconds").selectedIndex < 0) $("rj-seconds").value = "15";
-  $("rj-persona").value = rj.persona || "";
+  $("rj-persona").value = rj.persona || ""; $("rj-prompt").value = rj.prompt || "";
   const kinds = new Set(rj.kinds || ["link", "that_was", "coming_up", "station_id", "time_check"]);
   $("rj-kinds").replaceChildren(...Object.entries(ai.link_kinds).map(([k, label]) => {
     const chip = el("label", "chip"); const box = document.createElement("input"); box.type = "checkbox"; box.value = k; box.checked = kinds.has(k);
@@ -1524,7 +1526,7 @@ function fmBreaksBody() {
   return {
     rj: { enabled: $("rj-on").checked, name: $("rj-name").value.trim(), style: $("rj-style").value || "classic",
       voice_id: $("rj-voice").value, language: $("rj-language").value || "English", every: Number($("rj-every").value),
-      seconds: Number($("rj-seconds").value), persona: $("rj-persona").value.trim(), kinds: kinds.length ? kinds : ["link"] },
+      seconds: Number($("rj-seconds").value), persona: $("rj-persona").value.trim(), prompt: $("rj-prompt").value.trim(), kinds: kinds.length ? kinds : ["link"] },
     ads: { enabled: $("ads-on").checked, every: Number($("ads-every").value), per_break: Number($("ads-per").value),
       ids: [...$("ads-pick").querySelectorAll("input:checked")].map(b => b.value) } };
 }
@@ -1534,6 +1536,8 @@ let adEditing = null;
 function adKindFields() {
   const kind = $("ad-kind").value;
   for (const node of document.querySelectorAll(".ad-search")) node.hidden = kind !== "search";
+  for (const node of document.querySelectorAll(".ad-ai")) node.hidden = kind !== "ai";
+  for (const node of document.querySelectorAll(".ad-search.ad-ai")) node.hidden = !["ai", "search"].includes(kind);
   for (const node of document.querySelectorAll(".ad-script")) node.hidden = kind !== "script";
   for (const node of document.querySelectorAll(".ad-audio")) node.hidden = kind !== "audio";
   for (const node of document.querySelectorAll(".ad-voice")) node.hidden = kind === "audio";
@@ -1543,7 +1547,8 @@ function adForm(ad = null) {
   adEditing = ad;
   $("ad-form-title").textContent = ad ? `Change ${ad.name}` : "New ad";
   $("ad-save").textContent = ad ? "Save" : "Make the ad"; $("ad-cancel").hidden = !ad;
-  $("ad-name").value = ad?.name || ""; $("ad-kind").value = ad?.kind || "search";
+  $("ad-name").value = ad?.name || ""; $("ad-kind").value = ad?.kind || "ai";
+  $("ad-prompt").value = ad?.prompt || ""; $("ad-web").checked = Boolean(ad?.web); $("ad-ai-query").value = ad?.kind === "ai" ? ad?.query || "" : "";
   $("ad-query").value = ad?.query || ""; $("ad-brief").value = ad?.brief || ""; $("ad-text").value = ad?.text || "";
   $("ad-rewrite").checked = Boolean(ad?.rewrite); $("ad-voice").value = ad?.voice_id || "";
   $("ad-language").value = ad?.language || "English"; $("ad-seconds").value = String(ad?.seconds || 20);
@@ -1554,7 +1559,9 @@ $("ad-cancel").addEventListener("click", () => adForm());
 $("fm-ad-form").addEventListener("submit", event => {
   event.preventDefault();
   action($("ad-save"), async () => {
-    const body = { name: $("ad-name").value.trim(), kind: $("ad-kind").value, query: $("ad-query").value.trim(),
+    const kind = $("ad-kind").value;
+    const body = { name: $("ad-name").value.trim(), kind, query: (kind === "ai" ? $("ad-ai-query") : $("ad-query")).value.trim(),
+      prompt: $("ad-prompt").value.trim(), web: $("ad-web").checked,
       brief: $("ad-brief").value.trim(), text: $("ad-text").value.trim(), rewrite: $("ad-rewrite").checked,
       voice_id: $("ad-voice").value, language: $("ad-language").value || "English",
       seconds: Number($("ad-seconds").value), refresh_days: Number($("ad-refresh").value), enabled: adEditing ? adEditing.enabled : true };
@@ -1563,7 +1570,7 @@ $("fm-ad-form").addEventListener("submit", event => {
     let saved = await api(adEditing ? `/backend/v1/admin/fm/ads/${adEditing.id}` : "/backend/v1/admin/fm/ads",
       { method: adEditing ? "PUT" : "POST", body: JSON.stringify(body) });
     if (file) saved = await api(`/backend/v1/admin/fm/ads/${saved.id}/audio`, { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
-    notice(body.kind === "audio" ? `${saved.name} is ready.` : `Making ${saved.name}: ${body.kind === "search" ? "searching the web, writing and speaking it" : "speaking it"}…`);
+    notice(body.kind === "audio" ? `${saved.name} is ready.` : `Making ${saved.name}: ${body.web || body.kind === "search" ? "searching the web, writing and speaking it" : body.kind === "ai" ? "writing and speaking it" : "speaking it"}…`);
     adForm(); await loadAI(); adPoll();
   });
 });
@@ -1576,9 +1583,9 @@ function renderAds() {
   $("fm-ad-list").replaceChildren(...fmAdList.map(ad => {
     const li = el("li", "fm-voice");
     const info = el("div");
-    const kind = { search: `From a web search: "${ad.query}"`, script: "Written", audio: "Uploaded" }[ad.kind];
+    const kind = { ai: ad.web ? "AI, from a prompt, with the web" : "AI, from a prompt", search: `From a web search: "${ad.query}"`, script: "Written", audio: "Uploaded" }[ad.kind];
     const status = ad.making ? "being made…" : ad.status === "ready" ? `${Math.round(ad.length)}s` : ad.status === "failed" ? "failed" : "not made yet";
-    info.append(el("b", "", `${ad.name}${ad.enabled ? "" : " (off)"}`), el("p", "faint small", `${kind} · ${status}${ad.next_refresh ? ` · searched again in ${fmSpan(ad.next_refresh - Date.now())}` : ""}`));
+    info.append(el("b", "", `${ad.name}${ad.enabled ? "" : " (off)"}`), el("p", "faint small", `${kind} · ${status}${ad.next_refresh ? ` · made again in ${fmSpan(ad.next_refresh - Date.now())}` : ""}`));
     if (ad.script) info.append(el("p", "small ad-script-text", `"${ad.script}"`));
     if (ad.sources?.length) {
       const p = el("p", "faint small", "From: ");
@@ -1588,7 +1595,8 @@ function renderAds() {
     if (ad.error) info.append(el("p", "small refresh-failed", ad.error));
     const actions = el("div", "row-actions");
     if (ad.status === "ready") actions.append(button("Play", () => hear(`/backend/v1/admin/fm/ads/${ad.id}/audio`, ad.name, "Ad")));
-    if (ad.kind !== "audio") actions.append(button(ad.kind === "search" ? "Search & make again" : "Make again", async () => {
+    if (ad.kind === "ai") info.append(el("p", "faint small", `Prompt: ${ad.prompt}`));
+    if (ad.kind !== "audio") actions.append(button(ad.kind === "search" || ad.web ? "Search & make again" : "Make again", async () => {
       await api(`/backend/v1/admin/fm/ads/${ad.id}/make`, { method: "POST" }); notice(`Making ${ad.name} again…`); await loadAI(); adPoll();
     }));
     actions.append(button(ad.enabled ? "Turn off" : "Turn on", async () => {
