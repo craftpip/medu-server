@@ -84,8 +84,10 @@ class Studio(OnAir):
                         if part.isdigit():
                             words = int(part)
                             break
+            filler = ["groove"] * max(1, words - 3)
+            filler = [w + ("," if n % 5 == 4 else "") for n, w in enumerate(filler)]
             said = self.say or ("<think>plan it</think>RJ: Hey night owls, "
-                                + " ".join(["groove"] * max(1, words - 3)))
+                                + " ".join(filler) + ".")
             return httpx.Response(200, json={"choices": [{"message": {"content": said}}]})
         if host == "nav.test":
             assert request.headers["authorization"] == "Bearer nvg_test"
@@ -220,7 +222,7 @@ async def test_too_long_a_link_is_written_again_shorter(tmp_path):
         await set_up(client)
         station = await make(client, source="playlist", playlist_id="p1",
                              rj={"enabled": True, "every": 1, "seconds": 8})
-        world.say = " ".join(["word"] * 60)  # 24 seconds at the pretend voice's pace
+        world.say = " ".join(["word,"] * 60)  # 24 seconds at the pretend voice's pace
         chats = len(world.chats)
         await client.post(f"/backend/v1/admin/fm/{station['id']}/sample", headers=ADMIN,
                           json={})
@@ -356,3 +358,21 @@ async def test_prompts_steer_ads_and_links_with_navigator_on_the_web(tmp_path):
         link_chat = world.chats[-1]["messages"]
         assert "Roast the day's weirdest tech headline" in link_chat[0]["content"]
         assert "Robot vacuums" in link_chat[1]["content"]
+
+
+async def test_shouting_or_unpunctuated_text_is_tidied_before_it_is_spoken(tmp_path):
+    from medu_server.rj import sentence_case, spoken, untidy
+    assert untidy("SNOOZE BUTTON PRO IS HERE THE ALARM CLOCK THAT NEGOTIATES WITH YOU")
+    assert untidy("MĒDU Is The Music App That Is Advertising Itself Right Now Today")
+    assert untidy(" ".join(["word"] * 30))
+    assert not untidy("Good morning, Hit Squad! That was Adele. Coming up: Coldplay.")
+    assert sentence_case("HELLO THERE. I AM ZARA") == "Hello there. I am zara"
+    assert spoken("Call Left Sock Rescue today. (sigh)") == "Call Left Sock Rescue today."
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        world.say = "Good morning, Hit Squad! Snooze Button Pro is here."
+        fixed = await app.state.ai.tidy("GOOD MORNING HIT SQUAD SNOOZE BUTTON PRO IS HERE")
+        assert fixed == "Good morning, Hit Squad! Snooze Button Pro is here."
+        world.llm_down = True  # no model: still not shouting, and names keep their capitals
+        fixed = await app.state.ai.tidy("GOOD MORNING HIT SQUAD. ZARA HERE", ["Zara"])
+        assert fixed == "Good morning hit squad. Zara here"

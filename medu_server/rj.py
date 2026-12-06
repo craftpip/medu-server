@@ -144,12 +144,33 @@ def spoken(text):
     text = re.sub(r"<think>.*", "", text, flags=re.S | re.I)
     text = re.sub(r"\[[^\]]*\]|\*[^*]*\*|\([^)]*(music|sfx|sound|pause|laugh)[^)]*\)", " ",
                   text, flags=re.I)
+    text = re.sub(r"\((\s*[\w'-]+){1,4}\s*\)", " ", text)  # "(sigh)", "(laughs softly)"
     # A speaker's label: "RJ Sam: ...", "Announcer: ...".
     text = re.sub(r"^\s*(rj|dj|host|announcer|narrator|voice ?over|speaker|ad)\b[^:\n]{0,30}:\s+",
                   "", text.strip(), flags=re.I)
     text = re.sub(r"[#_~`>]|https?://\S+", " ", text)
     text = re.sub(r"\s+", " ", text).strip().strip('"“”\'')
     # Capitals at the start of sentences, and "I", for a model that writes all lower case.
+    text = re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m[1] + m[2].upper(), text)
+    return re.sub(r"\bi\b", "I", text)
+
+
+def untidy(text):
+    """Whether a model's text would read badly aloud: shouting in capitals, Every Word
+    Capitalised, or long runs without punctuation."""
+    letters = [c for c in text if c.isalpha()]
+    words = text.split()
+    if not words:
+        return False
+    if letters and sum(c.isupper() for c in letters) / len(letters) > 0.5:
+        return True
+    if len(words) >= 8 and sum(w[:1].isupper() for w in words) / len(words) > 0.7:
+        return True
+    return len(words) / max(1, len(re.findall(r"[.!?,;:]", text))) > 18
+
+
+def sentence_case(text):
+    text = text.lower()
     text = re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m[1] + m[2].upper(), text)
     return re.sub(r"\bi\b", "I", text)
 
@@ -700,8 +721,32 @@ class AI:
                  f"Playing next: {describe_song(after)}."]
         if notes:
             lines.append(f"Search results you may use:\n{notes}")
-        return await self.chat(system, "\n".join(lines),
-                               max_tokens=2000)
+        text = await self.chat(system, "\n".join(lines), max_tokens=2000)
+        songs = [i for i in [*before, after] if i]
+        names = [station.get("name"), rj.get("name"),
+                 *[n for i in songs for n in [i.get("Name"), *(i.get("Artists") or [])]]]
+        return await self.tidy(text, names)
+
+    async def tidy(self, text, names=()):
+        """Text the speech engine can read well: one that is shouting, Title Cased or
+        unpunctuated goes back to the language model to be fixed, word for word."""
+        if not untidy(text):
+            return text
+        try:
+            fixed = await self.chat(
+                "Fix the capitalisation and punctuation of this text for a speech engine: "
+                "normal sentence case (capitals only for sentence starts, names and "
+                "brands), full stops, commas, question and exclamation marks. Keep every "
+                "word. Reply with the fixed text only.", text, max_tokens=2000)
+            if not untidy(fixed) and abs(len(fixed.split()) - len(text.split())) <= 6:
+                return fixed
+        except HTTPException:
+            pass
+        out = sentence_case(text)
+        for name in names:
+            if name:
+                out = re.sub(re.escape(name), name, out, flags=re.I)
+        return out
 
     async def web_notes(self, query):
         """What a web search finds, as notes for the writer; "" without search."""
@@ -755,7 +800,7 @@ class AI:
                 f"{ad['prompt']}" + (f"\n\nWhat the web says now (use it as the brief "
                                      f"asks):\n{notes}" if notes else ""),
                 max_tokens=2000)
-            return text, sources
+            return await self.tidy(text, [ad.get("name")]), sources
         if ad["kind"] == "script":
             if ad.get("rewrite"):
                 text = await self.chat(
