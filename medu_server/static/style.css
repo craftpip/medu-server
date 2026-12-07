@@ -566,3 +566,8 @@ textarea { width: 100%; font: inherit; color: inherit; background: var(--panel2,
 .cohost, .station-music .fm-grid { margin-top: 6px; }
 .music-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 8px; }
 .music-row .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+/* The player without a cover (voices, links, ads): its parts keep their own columns. */
+.playerbar:has(.pb-art[hidden]) { grid-template-columns: minmax(120px, 260px) auto 1fr auto auto; }
+@media (max-width: 860px) { .playerbar:has(.pb-art[hidden]) { grid-template-columns: 1fr auto auto; } }
+/* Room under the page for the player, so it never covers the last rows. */
+body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }

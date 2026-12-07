@@ -637,6 +637,7 @@ class Jockey(Input):
     music: bool = True
     music_style: str = Field(default="", max_length=500)
     ident_voice_id: str = Field(default="", pattern=r"^[0-9a-f]{0,32}$")
+    bed_mood: str = Field(default="", pattern=r"^[a-z0-9_-]{0,40}$")
 
 
 class StationAds(Input):
@@ -763,6 +764,16 @@ async def fm_voice_create(request: Request, body: Voice):
     when the model has to load). Its sample is at `/v1/admin/fm/voices/{id}/audio`."""
     await who(request, admin=True)
     return await request.app.state.ai.make_voice(**body.model_dump())
+
+
+@router.get("/v1/admin/fm/beds")
+async def fm_beds(request: Request):
+    """The bed library: how many music tracks each mood has (files in the server's
+    `fm_audio/beds/<mood>/` folder). A station's links and ads play over them."""
+    await who(request, admin=True)
+    breaks = request.app.state.breaks
+    return {"folder": str(breaks.audio_dir / "beds"),
+            "moods": {mood: len(files) for mood, files in breaks.bed_library().items()}}
 
 
 @router.get("/v1/admin/fm/voices/cast")

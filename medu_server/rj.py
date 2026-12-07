@@ -30,6 +30,7 @@ SETTINGS_KEY = "fm_ai"
 SAMPLE_RATE = 44100
 # Spoken words per second, to ask the writer for about the right length.
 WORDS_PER_SECOND = 2.6
+DIALOGUE_WPS = 1.6
 # How far a link may be sped up or slowed down to fit its slot.
 TEMPO = (0.9, 1.12)
 # How long ComfyUI may take over one clip (a cold model load is slow).
@@ -180,10 +181,20 @@ MUSIC = {
     "classic": "feel-good pop rock, clean guitars, steady drums, bright and friendly",
     "minimal": "minimal ambient electronic, soft pads, light pulse, calm",
 }
+# The bed library: music files in <audio>/beds/<mood>/ (royalty-free tracks the administrator
+# put there). A station's links and ads each play over a random stretch of a random one.
+BED_MOODS = {"morning": "upbeat", "classic": "upbeat", "late_night": "chill",
+             "minimal": "chill"}
 BED_SECONDS = 32
 STING_SECONDS = 5
 BED_LEVEL = 0.32  # the bed's level under the voices (and full in the gaps between them)
 LEAD_IN = 1.2  # the bed alone before the voices start
+# How radio processes a voice: rumble cut, a compressor that keeps it up front, presence and
+# a little air (the speech model stops at 12 kHz), a limiter. Then as loud as pop records.
+VOICE_CHAIN = ("highpass=f=90,acompressor=threshold=-22dB:ratio=4:attack=4:release=90:"
+               "makeup=5,equalizer=f=180:t=q:w=1:g=1.5,equalizer=f=3200:t=q:w=1.2:g=3,"
+               "treble=g=2:f=9000,alimiter=limit=0.95:level=false")
+LOUDNESS = "loudnorm=I=-14:TP=-1:LRA=9"
 TAIL = 1.8  # the bed alone after they finish, fading out
 
 
@@ -196,8 +207,10 @@ def default_settings():
     }
 
 
-def words_for(seconds):
-    return max(8, round(seconds * WORDS_PER_SECOND))
+def words_for(seconds, hosts=1):
+    """About how many words fit in `seconds`: fewer in a conversation, whose turns,
+    reactions and pauses take time (three hosts spoke 52 words in 31 seconds)."""
+    return max(8, round(seconds * (WORDS_PER_SECOND if hosts < 2 else DIALOGUE_WPS)))
 
 
 def spoken(text):
@@ -285,10 +298,10 @@ def trimmed(ffmpeg, pcm):
     return run.stdout if run.returncode == 0 and run.stdout else pcm
 
 
-def encode(ffmpeg, pcm, path, seconds=None, tempo=1.0):
+def encode(ffmpeg, pcm, path, seconds=None, tempo=1.0, voice=True):
     """PCM to an MP3 at `path`, `tempo` times as fast, padded or cut to exactly `seconds`.
     Loudness is evened out so links and ads sit level with the music."""
-    filters = ["loudnorm=I=-16:TP=-1.5:LRA=11"]
+    filters = [VOICE_CHAIN, LOUDNESS] if voice else [LOUDNESS]  # music isn't a voice
     if abs(tempo - 1) > 0.005:
         filters.insert(0, f"atempo={tempo:.4f}")
     if seconds is not None:
@@ -324,11 +337,13 @@ def fit(seconds, spoken_seconds):
     return max(TEMPO[0], need) if need < 1 else need
 
 
-def produce(ffmpeg, voice_pcm, path, seconds=None, tempo=1.0, bed=None, sting=None):
+def produce(ffmpeg, voice_pcm, path, seconds=None, tempo=1.0, bed=None, sting=None,
+            bed_at=0.0):
     """The link as it airs: the voices (PCM), `tempo` times as fast, over a music `bed` (a
     file, looped) that ducks under them and swells between them, after a `sting` (a
     jingle: a file) if given; exactly `seconds` long if given (else as long as it takes),
-    fading out at the end."""
+    fading out at the end. `bed_at`: where in the bed's file to start (a track from the bed
+    library is used from somewhere in its middle)."""
     if bed is None:
         return encode(ffmpeg, voice_pcm, path, seconds, tempo)
     start = lead_of(ffmpeg, sting)
@@ -339,21 +354,22 @@ def produce(ffmpeg, voice_pcm, path, seconds=None, tempo=1.0, bed=None, sting=No
     bed_from = max(0, int((sting_len - 0.8) * 1000)) if sting is not None else 0
     stereo = f"aformat=sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
     speed = f",atempo={tempo:.4f}" if abs(tempo - 1) > 0.005 else ""
-    graph = [f"[0:a]{stereo}{speed},adelay={delay}|{delay},apad[v]", "[v]asplit[v1][vk]",
-             f"[1:a]{stereo},volume={BED_LEVEL},afade=t=in:d=0.5,"
+    graph = [f"[0:a]{VOICE_CHAIN}{speed},{stereo},adelay={delay}|{delay},apad[v]",
+             "[v]asplit[v1][vk]",
+             f"[1:a]{stereo},dynaudnorm=f=250:g=15:p=0.7,volume={BED_LEVEL},afade=t=in:d=0.5,"
              f"adelay={bed_from}|{bed_from}[bed]",
              "[bed][vk]sidechaincompress=threshold=0.015:ratio=10:attack=30:release=600[duck]"]
     mix = "[duck][v1]"
     inputs = ["-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0",
-              "-stream_loop", "-1", "-i", str(bed)]
+              "-stream_loop", "-1", *(["-ss", f"{bed_at:.2f}"] if bed_at else []),
+              "-i", str(bed)]
     if sting is not None:
         inputs += ["-i", str(sting)]
         graph.append(f"[2:a]{stereo}[st]")
         mix += "[st]"
     fade = max(0.0, total - TAIL)
     graph.append(f"{mix}amix=inputs={mix.count('[')}:normalize=0:duration=longest,"
-                 f"atrim=0:{total:.3f},afade=t=out:st={fade:.3f}:d={TAIL},"
-                 "loudnorm=I=-16:TP=-1.5:LRA=11")
+                 f"atrim=0:{total:.3f},afade=t=out:st={fade:.3f}:d={TAIL},{LOUDNESS}")
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(".part")
     run = subprocess.run([ffmpeg, "-v", "error", "-y", *inputs, "-filter_complex",
@@ -953,7 +969,7 @@ class AI:
     # ------------------------------------------------------------------ links and ads
 
     async def write_link(self, station, rj, kind, before, after, moment=None, notes="",
-                         words=None):
+                         words=None, recent=()):
         """What the RJ says in a break of `kind`, between the songs `before` (the run that
         just played, oldest first) and the song `after`."""
         seconds = rj.get("seconds", 15)
@@ -976,6 +992,7 @@ class AI:
                 f"You write the on-air banter of the hosts of {where}, a music radio "
                 f"station. {station.get('description') or ''} Style: {style[1]}\n"
                 f"The hosts: {cast}.\n{brief}\n"
+                "Running jokes from the brief are for now and then, not every link. "
                 f"Write a real FM link for {names}, in {rj.get('language') or 'English'}: "
                 f"about {words} words in all ({seconds} seconds), as a quick, lively "
                 "conversation: short lines, real back-and-forth, interruptions, reactions "
@@ -1005,6 +1022,10 @@ class AI:
                  f"Playing next: {describe_song(after)}."]
         if notes:
             lines.append(f"Search results you may use:\n{notes}")
+        if recent:
+            lines.append("The last links on air (say something new: never repeat their jokes, "
+                         "lines or catchphrases, and leave out any running joke they used):\n"
+                         + "\n---\n".join(recent))
         text = await self.chat(system, "\n".join(lines), max_tokens=2000)
         songs = [i for i in [*before, after] if i]
         names = [station.get("name"), rj.get("name"), *[h["name"] for h in hosts],
@@ -1139,7 +1160,7 @@ class AI:
                 "around it.")
 
     async def render(self, voice, text, path, seconds=None, language="English",
-                     style="classic", bed=None, sting=None, voices=None):
+                     style="classic", bed=None, sting=None, voices=None, bed_at=0.0):
         """Speak `text` in `voice` into an MP3 at `path`, over a music `bed` (after a
         `sting`) if given; `voices` {name: voice}: `text` is a script for several hosts
         ("Name: line" a line). With `seconds`, fitted to exactly that long. Returns (how
@@ -1153,7 +1174,8 @@ class AI:
         pcm = await asyncio.to_thread(trimmed, self.ffmpeg, pcm)
         said = length_of(pcm)
         if seconds is None:
-            await asyncio.to_thread(produce, self.ffmpeg, pcm, path, None, 1.0, bed, sting)
+            await asyncio.to_thread(produce, self.ffmpeg, pcm, path, None, 1.0, bed, sting,
+                                    bed_at)
             return said, True
         if bed is None:
             tempo = fit(seconds, said)
@@ -1162,7 +1184,8 @@ class AI:
             tempo = 1.0 if said <= room else (said / room if said / room <= TEMPO[1] else None)
         if tempo is None:
             return said, False
-        await asyncio.to_thread(produce, self.ffmpeg, pcm, path, seconds, tempo, bed, sting)
+        await asyncio.to_thread(produce, self.ffmpeg, pcm, path, seconds, tempo, bed, sting,
+                                bed_at)
         return said, True
 
     async def audio_length(self, data):

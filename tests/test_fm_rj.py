@@ -562,3 +562,33 @@ async def test_a_link_not_ready_plays_the_stations_music_and_is_made_again(tmp_p
         with app.state.catalogue.db() as db:
             assert db.execute("SELECT status FROM fm_breaks WHERE id=?",
                               (failed,)).fetchone()[0] == "planned"
+
+
+async def test_links_play_over_tracks_of_the_bed_library(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        lead = await set_up(client)
+        breaks = app.state.breaks
+        folder = breaks.audio_dir / "beds" / "upbeat"
+        folder.mkdir(parents=True)
+        for name in ("one.wav", "two.wav"):
+            (folder / name).write_bytes(tone(120))
+        beds = (await client.get("/backend/v1/admin/fm/beds", headers=ADMIN)).json()
+        assert beds["moods"] == {"upbeat": 2}
+        station = await make(client, source="playlist", playlist_id="p1", name="Hit Squad",
+                             frequency="95.5",
+                             rj={"enabled": True, "voice_id": lead["id"], "seconds": 20,
+                                 "style": "morning", "kinds": ["station_id"]})
+        data = app.state.fm._row(station["id"])["data"]
+        bed, at, sting = breaks.music_for(json.loads(data), "link", station["id"])
+        assert bed.parent == folder and 18 <= at <= 66 and sting is None
+        # Its jingles: no music model, just the start of library tracks and the voice.
+        await client.post(f"/backend/v1/admin/fm/{station['id']}/music", headers=ADMIN)
+        await breaks.settle()
+        state = breaks.music(station["id"])
+        assert state["status"] == "ready" and state["beds"] == [] and len(state["jingles"]) == 3
+        assert not any(n["class_type"].startswith("EmptyAceStep")
+                       for g in world.prompts for n in g.values())
+        # A station that asks for generated music doesn't use the library.
+        data = json.loads(data)
+        data["rj"]["bed_mood"] = "generated"
+        assert breaks.library_bed(data) is None

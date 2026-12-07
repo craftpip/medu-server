@@ -25,6 +25,7 @@ from fastapi import HTTPException
 
 from .jellyfin import key
 from .rj import (
+    BED_MOODS,
     LEAD_IN,
     LINK_KINDS,
     MUSIC,
@@ -67,6 +68,9 @@ def rj_of(data):
     rj.setdefault("music", True)  # the station's music under the hosts, once it is made
     rj.setdefault("music_style", "")  # what its music sounds like (else from its style)
     rj.setdefault("ident_voice_id", "")  # who shouts the station's name in its jingles
+    # The music under the hosts: a mood of the bed library ("": the one for its style), or
+    # "generated": music made for the station with ACE-Step.
+    rj.setdefault("bed_mood", "")
     # Everyone on air, the lead first.
     rj["hosts"] = [{"name": rj["name"] or "the RJ", "voice_id": rj["voice_id"],
                     "persona": rj["persona"]},
@@ -147,6 +151,29 @@ def spoken_frequency(frequency):
     return out[0].upper() + out[1:]
 
 
+def duration_of(ffmpeg, path):
+    """An audio file's length in seconds (0 if it can't be read)."""
+    run = subprocess.run([ffmpeg, "-hide_banner", "-i", str(path)], capture_output=True,
+                         timeout=60)
+    match = re.search(rb"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", run.stderr)
+    return int(match[1]) * 3600 + int(match[2]) * 60 + float(match[3]) if match else 0.0
+
+
+def sting_from(ffmpeg, track, path, seconds=STING_SECONDS):
+    """A jingle's sting from a music track: its first `seconds` (after any silence), fading
+    out."""
+    run = subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(track), "-vn", "-af",
+                          "silenceremove=start_periods=1:start_threshold=-40dB,"
+                          f"atrim=0:{seconds},afade=t=out:st={seconds - 1.4}:d=1.4,"
+                          "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", str(SAMPLE_RATE), "-ac", "2",
+                          "-b:a", "192k", "-f", "mp3", str(path)], capture_output=True,
+                         timeout=120)
+    if run.returncode:
+        raise HTTPException(500, "A jingle's music couldn't be cut: "
+                            + run.stderr.decode(errors="replace")[-200:])
+    return path
+
+
 def jingle(ffmpeg, voice_pcm, sting, path):
     """A jingle: `sting` (music) with the voice shouting the station's name over it."""
     stereo = f"aformat=sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
@@ -193,7 +220,8 @@ def fallback_link(station, before, after, seconds=0):
 class Breaks:
     def __init__(self, catalogue, jellyfin, ai):
         self.catalogue, self.jellyfin, self.ai = catalogue, jellyfin, ai
-        self.tasks = {}        # break or ad id -> the task making it
+        self.tasks = {}  # break or ad id -> the task making it
+        self.lengths = {}  # bed library files' lengths in seconds
         self.rng = random.Random()
         self.clock = time.time  # tests move it (FM shares its clock)
         with catalogue.db() as db:
@@ -294,6 +322,17 @@ class Breaks:
             start += seconds
         return out
 
+    def recent_links(self, station_id, count=4):
+        """What the station's last links said (newest first), so the next says something
+        new."""
+        if not station_id:
+            return []
+        with self.catalogue.db() as db:
+            rows = db.execute("SELECT text FROM fm_breaks WHERE station_id=? AND kind='link' "
+                              "AND status='ready' AND text!='' ORDER BY start DESC LIMIT ?",
+                              (station_id, count)).fetchall()
+        return [r[0] for r in rows]
+
     def recent_ads(self, db, station_id):
         """The ad takes heard lately on the station (their audio)."""
         rows = db.execute("SELECT path FROM fm_breaks WHERE station_id=? AND kind='ad' "
@@ -393,7 +432,7 @@ class Breaks:
             if other and other.get("ready") and host["name"] not in voices:
                 voices[host["name"]] = other
         rj["hosts"] = [h for h in rj["hosts"] if h["name"] in voices]
-        bed, sting = self.music_for(station, data.get("kind", "link"), station_id)
+        bed, bed_at, sting = self.music_for(station, data.get("kind", "link"), station_id)
         ids = [*data.get("before", []), *([data["after"]] if data.get("after") else [])]
         items = {key(i["Id"]): i for i in await self.jellyfin.hydrate(identity, ids)} \
             if ids else {}
@@ -415,25 +454,28 @@ class Breaks:
         for attempt in range(TRIES):
             # With music, it plays alone a moment before and after the hosts.
             talk = seconds - (rj_music_room(sting) if bed else 0)
-            words = words or words_for(talk)
+            words = words or words_for(talk, len(voices))
             try:
                 text = await self.ai.write_link(station, {**rj, "seconds": round(talk)}, kind,
-                                                before, after, notes=notes, words=words)
+                                                before, after, notes=notes, words=words,
+                                                recent=self.recent_links(station_id))
             except HTTPException as error:
                 logger.warning("FM link written without the language model: %s", error.detail)
                 text = fallback_link(station, before, after, talk)
             said, made = await self.ai.render(voice, text, self.audio_dir / name, seconds,
                                               rj["language"], rj["style"], bed, sting,
-                                              voices if len(voices) > 1 else None)
+                                              voices if len(voices) > 1 else None, bed_at)
             # Too short is fine over music (it plays on); without, it leaves a silence.
             if made and (bed or said >= seconds * 0.7 or attempt == TRIES - 1):
                 return text, name
             # Too long to fit, or so short it would leave a long silence: again, nearer.
             words = max(6, round(len(text.split()) * talk * 0.92 / max(said, 0.5)))
         # Still too long after every try: just the names, which always fit.
+        logger.warning("FM link too long after %d tries (%.0f s of talk for %.0f s): names "
+                       "only", TRIES, said, talk)
         text = fallback_link(station, before[-1:], after)
         _, made = await self.ai.render(voice, text, self.audio_dir / name, seconds,
-                                       rj["language"], rj["style"], bed, sting)
+                                       rj["language"], rj["style"], bed, sting, bed_at=bed_at)
         if not made:
             raise HTTPException(500, "The link doesn't fit its slot; make the slot longer.")
         return text, name
@@ -470,17 +512,29 @@ class Breaks:
             tags = rj["music_style"] or MUSIC.get(rj["style"], MUSIC["classic"])
             self._music_state(station_id, {**old, "status": "making", "error": "",
                                            "tags": tags})
-            pieces = await self.ai.music(tags, beds=1, stings=2)
             stamp = uuid.uuid4().hex[:8]
             folder = f"music/{station_id}"
             (self.audio_dir / folder).mkdir(parents=True, exist_ok=True)
             beds, stings = [], []
-            for n, data in enumerate(pieces):
-                kind = "bed" if n < 1 else "sting"
-                path = f"{folder}/{kind}-{stamp}-{n}.mp3"
-                pcm = await asyncio.to_thread(decode, self.ai.ffmpeg, data)
-                await asyncio.to_thread(encode, self.ai.ffmpeg, pcm, self.audio_dir / path)
-                (beds if kind == "bed" else stings).append(path)
+            if self.library_bed(station):
+                # From the bed library: the hosts' beds are picked link by link; here only
+                # the stings of its jingles, the opening seconds of three of its tracks.
+                tags = "from the bed library"
+                for n in range(3):
+                    track, _ = self.library_bed(station)
+                    path = f"{folder}/sting-{stamp}-{n}.mp3"
+                    await asyncio.to_thread(sting_from, self.ai.ffmpeg, track,
+                                            self.audio_dir / path)
+                    stings.append(path)
+            else:
+                pieces = await self.ai.music(tags, beds=1, stings=2)
+                for n, data in enumerate(pieces):
+                    kind = "bed" if n < 1 else "sting"
+                    path = f"{folder}/{kind}-{stamp}-{n}.mp3"
+                    pcm = await asyncio.to_thread(decode, self.ai.ffmpeg, data)
+                    await asyncio.to_thread(encode, self.ai.ffmpeg, pcm, self.audio_dir / path,
+                                            None, 1.0, False)
+                    (beds if kind == "bed" else stings).append(path)
             # Jingles: the station's name shouted over each sting.
             voice_id = rj["ident_voice_id"] or rj["voice_id"]
             voice = (self.ai.voice(voice_id) if voice_id else None) or self.ai.default_voice()
@@ -517,25 +571,61 @@ class Breaks:
         finally:
             self.tasks.pop(task, None)
 
-    def music_for(self, station, kind, station_id):
-        """The bed (and jingle, or None) for a link of `kind`: none if the station has no
-        music or doesn't want it under its hosts. A station ID always opens with a jingle;
-        other links now and then."""
+    def bed_library(self):
+        """The bed library: {mood: [files]} of <audio>/beds/<mood>/."""
+        root = self.audio_dir / "beds"
+        if not root.is_dir():
+            return {}
+        return {d.name: files for d in sorted(root.iterdir()) if d.is_dir()
+                and (files := sorted(f for f in d.iterdir()
+                                     if f.suffix.lower() in (".mp3", ".flac", ".ogg", ".m4a",
+                                                             ".opus", ".wav")))}
+
+    def library_bed(self, station):
+        """A random stretch of a random track of the station's mood in the bed library:
+        (file, where to start), or None if it uses generated music or there is none."""
         rj = rj_of(station)
+        mood = rj["bed_mood"] or BED_MOODS.get(rj["style"], "upbeat")
+        if mood == "generated":
+            return None
+        library = self.bed_library()
+        files = library.get(mood) or (not rj["bed_mood"] and next(iter(library.values()), None))
+        if not files:
+            return None
+        bed = self.rng.choice(files)
+        length = self.lengths.get(bed)
+        if length is None:
+            length = self.lengths[bed] = duration_of(self.ai.ffmpeg, bed)
+        # From somewhere in its middle, where a track is in full swing.
+        at = self.rng.uniform(0.15, 0.55) * length if length > 90 else 0.0
+        return bed, at
+
+    def music_for(self, station, kind, station_id):
+        """The bed, where in it to start, and jingle (or None) for a link of `kind`: (None,
+        0, None) if the station has no music or doesn't want it under its hosts. The bed is
+        from the bed library, else the music generated for the station. A station ID always
+        opens with a jingle; other links now and then."""
+        rj = rj_of(station)
+        if not rj["music"]:
+            return None, 0.0, None
         state = self.music(station_id) if station_id else {}
-        if not rj["music"] or not state.get("beds"):
-            return None, None
-        bed = self.audio_dir / self.rng.choice(state["beds"])
+        picked = self.library_bed(station)
+        if picked:
+            bed, at = picked
+        elif state.get("beds"):
+            bed, at = self.audio_dir / self.rng.choice(state["beds"]), 0.0
+        else:
+            return None, 0.0, None
         jingles = state.get("jingles") or []
         sting = None
         if jingles and (kind == "station_id" or self.rng.random() < 0.3):
             sting = self.audio_dir / self.rng.choice(jingles)["path"]
-        return bed, sting
+        return bed, at, sting
 
-    def ad_bed(self, station_id):
-        """The music under the station's ads: its last bed, if it has music."""
-        beds = self.music(station_id).get("beds") if station_id else None
-        return self.audio_dir / beds[-1] if beds else None
+    def ad_bed(self, station_id, station):
+        """The music under one of the station's ads: (file, where to start), or (None, 0)."""
+        bed, at, _ = self.music_for(station or {}, "ad", station_id)
+        return bed, at
 
     def delete_music(self, station_id):
         state = self.music(station_id)
@@ -577,18 +667,19 @@ class Breaks:
             return self.audio_dir / row["path"]
         # Not ready: the station's own music for the slot (a jingle, then its bed), never
         # dead air; silence only for a station without music.
-        state = self.music(row["station_id"])
-        if state.get("beds"):
-            jingles = state.get("jingles") or []
+        station = self.station_of(row["station_id"]) or {}
+        bed, bed_at, _ = self.music_for({**station, "rj": {**(station.get("rj") or {}),
+                                                            "music": True}},
+                                        "link", row["station_id"])
+        if bed:
+            jingles = self.music(row["station_id"]).get("jingles") or []
             sting = self.audio_dir / jingles[0]["path"] if jingles else None
-            path = (self.audio_dir / "filler"
-                    / f"{row['station_id']}-{state.get('made')}-{round(row['seconds'] * 1000)}.mp3")
+            path = self.audio_dir / "filler" / f"{row['id']}.mp3"
             if path.is_file():
                 return path
             try:
                 await asyncio.to_thread(produce, self.ai.ffmpeg, b"\0\0" * 4410, path,
-                                        row["seconds"], 1.0, self.audio_dir / state["beds"][0],
-                                        sting)
+                                        row["seconds"], 1.0, bed, sting, bed_at)
                 return path
             except HTTPException as error:
                 logger.warning("FM filler music couldn't be made: %s", error.detail)
@@ -759,16 +850,16 @@ class Breaks:
             name = f"ads/{ad_id}-{uuid.uuid4().hex[:10]}.mp3"
             language = data.get("language") or rj["language"] or "English"
             style = "morning" if data.get("spot") != "news" else rj["style"]
-            bed = self.ad_bed(ad["station_id"])
+            bed, bed_at = self.ad_bed(ad["station_id"], station)
             said, _ = await self.ai.render(voice, text, self.audio_dir / name, None,
-                                           language, style, bed)
+                                           language, style, bed, bed_at=bed_at)
             if said > data["seconds"] * 1.3:  # far too long: once more, shorter
                 text = await self.ai.chat(
                     "Shorten this radio spot to about the given number of words, keeping "
                     "what it is about and its ending. Spoken words only.",
                     f"About {words_for(data['seconds'] * 0.9)} words:\n{text}")
                 said, _ = await self.ai.render(voice, text, self.audio_dir / name, None,
-                                               language, style, bed)
+                                               language, style, bed, bed_at=bed_at)
             self._ad_made(ad_id, state, {"path": name, "seconds": round(said, 3),
                                          "text": text, "sources": sources,
                                          "keyword": keyword, "made": self.clock()},

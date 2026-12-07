@@ -244,10 +244,11 @@
                 <div class="fm-grid cohost"><label>Name<input id="co1-name" maxlength="60" placeholder="Max"></label><label>Voice<select id="co1-voice"></select></label><label>Who they are<input id="co1-persona" maxlength="500" placeholder="The cheeky hype man who teases everyone"></label></div>
                 <div class="fm-grid cohost"><label>Name<input id="co2-name" maxlength="60" placeholder="Dev"></label><label>Voice<select id="co2-voice"></select></label><label>Who they are<input id="co2-persona" maxlength="500" placeholder="The deadpan producer, one dry line at a time"></label></div>
               </div>
-              <div class="wide station-music"><p class="small">Music &amp; jingles <span class="faint">a music bed under the hosts, and jingles with the station's name, made for this station with ACE-Step</span></p>
+              <div class="wide station-music"><p class="small">Music &amp; jingles <span class="faint">music under the hosts, a different track each link, from the bed library (music files in the server's fm_audio/beds folder), and jingles with the station's name</span></p>
                 <div class="fm-grid"><label class="check"><input type="checkbox" id="rj-music" checked> Music under the hosts and ads</label>
+                <label>Music from<select id="rj-bed-mood"></select></label>
                 <label>Jingle voice<select id="rj-ident-voice"></select></label>
-                <label class="wide">Sound of the music <span class="faint small">optional: else from the style</span><input id="rj-music-style" maxlength="500" placeholder="upbeat modern pop, bright synths, punchy drums, feel-good"></label></div>
+                <label class="wide">Sound of generated music <span class="faint small">only when the music is generated</span><input id="rj-music-style" maxlength="500" placeholder="upbeat modern pop, bright synths, punchy drums, feel-good"></label></div>
                 <div class="music-row"><span id="music-state" class="faint small"></span><div class="row-actions" id="music-actions"></div></div>
               </div>
               <div class="wide"><p class="small">What the RJ does <span class="faint">one of these in each break, never the same twice running</span></p><div id="rj-kinds" class="chips"></div></div>

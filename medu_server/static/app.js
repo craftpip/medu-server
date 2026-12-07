@@ -1409,8 +1409,10 @@ function voiceOptions(empty) {
   const ready = (fmAI?.voices || []).filter(v => v.ready);
   return [["", ready.length ? empty : "Make a voice first (AI & voices)"], ...ready.map(v => [v.id, v.name])];
 }
+let fmBeds = {};
 async function loadAI() {
   fmAI = await api("/backend/v1/admin/fm/ai");
+  fmBeds = (await api("/backend/v1/admin/fm/beds")).moods;
   const ai = fmAI;
   $("ai-llm-url").value = ai.llm.url; $("ai-llm-model").value = ai.llm.model;
   $("ai-llm-key").value = ""; $("ai-llm-key-state").textContent = ai.llm.key_set ? "set; leave empty to keep it" : "";
@@ -1546,6 +1548,7 @@ function fmBreaksForm(station) {
   });
   $("rj-music").checked = rj.music !== false; $("rj-music-style").value = rj.music_style || "";
   fillSelect($("rj-ident-voice"), voiceOptions("The RJ's voice"), rj.ident_voice_id || "");
+  fillSelect($("rj-bed-mood"), [["", "Bed library: the mood for the style"], ...Object.entries(fmBeds).map(([mood, n]) => [mood, `Bed library: ${mood} (${n} tracks)`]), ["generated", "Generated for this station (ACE-Step)"]], rj.bed_mood || "");
   stationMusic(station);
   const kinds = new Set(rj.kinds || ["link", "that_was", "coming_up", "station_id", "time_check"]);
   $("rj-kinds").replaceChildren(...Object.entries(ai.link_kinds).map(([k, label]) => {
@@ -1567,12 +1570,12 @@ async function stationMusic(station) {
   const music = await api(`/backend/v1/admin/fm/${station.id}/music`);
   const file = path => `/backend/v1/admin/fm/${station.id}/music/${path.split("/").pop()}`;
   $("music-state").textContent = music.making || music.status === "making" ? "Making the music… a few minutes, mostly loading the music model."
-    : music.status === "ready" ? `${music.beds.length} beds, ${music.jingles.length} jingles${music.error ? ` · last try: ${music.error}` : ""}`
-    : music.status === "failed" ? `Couldn't make it: ${music.error}` : "No music yet: the hosts talk without a bed.";
+    : music.status === "ready" ? `${music.beds.length ? `${music.beds.length} generated bed, ` : ""}${music.jingles.length} jingles${music.error ? ` · last try: ${music.error}` : ""}`
+    : music.status === "failed" ? `Couldn't make it: ${music.error}` : "No jingles yet.";
   const items = [];
   (music.beds || []).forEach((bed, i) => items.push(button(`Bed ${i + 1}`, () => hear(file(bed), station.name, `Music bed ${i + 1}`))));
   (music.jingles || []).forEach((j, i) => items.push(button(`Jingle ${i + 1}`, () => hear(file(j.path), station.name, j.text))));
-  if (!music.making) items.push(button(music.status === "ready" ? "Make new music" : "Make the music", async () => {
+  if (!music.making) items.push(button(music.status === "ready" ? "Make new jingles" : "Make the jingles", async () => {
     await api(`/backend/v1/admin/fm/${station.id}/music`, { method: "POST" }); notice("Making the station's music: a few minutes…"); stationMusic(station);
   }));
   actions.replaceChildren(...items);
@@ -1588,7 +1591,7 @@ function fmBreaksBody() {
       voice_id: $("rj-voice").value, language: $("rj-language").value || "English", every: Number($("rj-every").value),
       seconds: Number($("rj-seconds").value), persona: $("rj-persona").value.trim(), prompt: $("rj-prompt").value.trim(), kinds: kinds.length ? kinds : ["link"],
       cohosts: [1, 2].map(n => ({ name: $(`co${n}-name`).value.trim(), voice_id: $(`co${n}-voice`).value, persona: $(`co${n}-persona`).value.trim() })).filter(h => h.name && h.voice_id),
-      music: $("rj-music").checked, music_style: $("rj-music-style").value.trim(), ident_voice_id: $("rj-ident-voice").value },
+      music: $("rj-music").checked, music_style: $("rj-music-style").value.trim(), ident_voice_id: $("rj-ident-voice").value, bed_mood: $("rj-bed-mood").value },
     ads: { enabled: $("ads-on").checked, every: Number($("ads-every").value), per_break: Number($("ads-per").value),
       ids: fmAdIds, voice_id: $("ads-voice").value, style: $("ads-style").value.trim() } };
 }
