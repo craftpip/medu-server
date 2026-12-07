@@ -319,6 +319,10 @@ async def test_links_are_only_made_for_listeners_and_soon(tmp_path):
         await app.state.fm.settle()
         assert len(world.prompts) == before  # the dashboard looking makes nothing
         assert sum(e["type"] == "link" for e in rundown) > 5
+        # Nor does listing the stations (an app's FM page): nobody is tuned in.
+        await client.get("/backend/v1/fm")
+        await app.state.fm.settle()
+        assert len(world.prompts) == before
         await client.get(f"/backend/v1/fm/{station['id']}")
         await app.state.fm.settle()
         made = len(world.prompts) - before

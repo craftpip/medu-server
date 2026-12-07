@@ -653,14 +653,18 @@ class FM:
                            [(station_id, *e) for e in added])
         return [e for e in log if e[0] + e[2] > now]
 
-    async def on_air(self, identity, station_id, ahead=AHEAD, refresh=True):
+    async def on_air(self, identity, station_id, ahead=AHEAD, refresh=True, listed=False):
         """The station as this listener hears it, or None if they can't play any song it
         has planned.
 
         Each song comes as `{item, start, seconds}` with `start` in milliseconds of server
         time; `server_time` lets a device correct its own clock. A song this listener can't
         play is left out: `now` is then the first one they can, and its `start` is still to
-        come."""
+        come.
+
+        `listed`: the station is only being listed (an app's FM page, the dashboard), not
+        tuned in to. Its links and ads are then made only if some device is tuned to it, so
+        a station nobody hears costs no speech."""
         if refresh:
             self.keep_fresh(identity, [self._row(station_id)])
         async with self.locks.setdefault(station_id, asyncio.Lock()):
@@ -668,7 +672,8 @@ class FM:
         row = self._row(station_id)
         data = settings_of(json.loads(row["data"]))
         breaks = self.breaks
-        if breaks:
+        heard = not listed or bool(self.devices and self.devices.fm_listeners(station_id))
+        if breaks and heard:
             breaks.make_links(identity, station_id, data)
             breaks.refresh_ads()
         songs = [e[1] for e in entries if not (breaks and breaks.is_break(e[1]))]
@@ -908,7 +913,7 @@ class FM:
         rows = self._rows()
         self.keep_fresh(identity, rows)
         for row in rows:
-            station = await self.on_air(identity, row["id"], ahead=1, refresh=False)
+            station = await self.on_air(identity, row["id"], ahead=1, refresh=False, listed=True)
             if station:
                 found.append(station)
         return {"stations": found, "server_time": int(self.clock() * 1000)}
