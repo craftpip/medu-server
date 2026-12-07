@@ -1673,6 +1673,8 @@ async function loadAI() {
     li.append(info, actions); return li;
   }));
   if (!ai.voices.length) $("fm-voices").append(el("li", "faint small", "No voices yet."));
+  rjList();
+  loadFound();
   loadCast();
   fillSelect($("spot-voice"), voiceOptions("The station's ad voice"), $("spot-voice").value);
   if (!$("spot-language").options.length) fillSelect($("spot-language"), [["", "The station's language"], ...languages], "");
@@ -1749,6 +1751,61 @@ $("ai-check").addEventListener("click", event => action(event.currentTarget, asy
 // The voice workshop: generate a take, listen, change, generate again, then save.
 let voiceEdit = null, voiceTake = null;
 const VOICE_START = "A warm, upbeat FM radio host in their late twenties, smiling while they talk, energetic but smooth, clear studio microphone, lively radio delivery.";
+// What the connections offer right now, read from them: the language model server's models
+// (the Model field completes from them) and the speech models ComfyUI has.
+let fmFound = null;
+async function loadFound() {
+  try { fmFound = await api("/backend/v1/admin/fm/ai/found"); } catch { return; }
+  const { llm, comfyui } = fmFound;
+  fillSelect($("ai-llm-models"), llm.models.map(m => [m, m]));
+  setText("ai-llm-found", llm.error ? (fmAI.llm.url ? "The server's models couldn't be read. Check the address." : "")
+    : llm.models.length ? `${llm.models.length} model${llm.models.length === 1 ? "" : "s"} found on the server. Start typing to pick one.` : "The server lists no models.");
+  const ready = comfyui.engines.filter(e => e.ready);
+  setText("ai-comfy-found", comfyui.error ? (fmAI.comfyui.url ? "ComfyUI couldn't be reached. Check the address." : "")
+    : ready.length ? `Speech models found in this ComfyUI: ${[...ready.map(e => e.label), ...comfyui.others].join("; ")}.` : "This ComfyUI has no speech model MĒDU can use yet.");
+  voiceEngines();
+}
+// The voice models to pick from: the ones this ComfyUI really has (the rest are greyed out).
+let voiceHow = "design";
+function voiceEngines() {
+  const select = $("voice-engine"), chosen = select.value;
+  const found = fmFound && !fmFound.comfyui.error ? fmFound.comfyui : null;
+  const options = Object.entries(fmAI?.engines || {}).filter(([id]) => voiceHow !== "clone" || id !== "indic_parler").map(([id, e]) => {
+    const here = !found || found.engines.find(x => x.id === id)?.ready;
+    const option = new Option(here ? e.label : `${e.label} (not in your ComfyUI)`, id);
+    option.disabled = !here;
+    return option;
+  });
+  select.replaceChildren(...options);
+  const usable = options.filter(o => !o.disabled).map(o => o.value);
+  select.value = usable.includes(chosen) ? chosen : usable.includes(found?.recommended) ? found.recommended : usable[0] || chosen;
+  setText("voice-engine-about", fmAI?.engines?.[select.value]?.about || "");
+}
+$("voice-engine").addEventListener("change", () => setText("voice-engine-about", fmAI?.engines?.[$("voice-engine").value]?.about || ""));
+function voiceMode(how) {
+  voiceHow = how;
+  for (const tab of $("voice-how").children) tab.setAttribute("aria-selected", String(tab.dataset.how === how));
+  $("voice-design").hidden = how !== "design"; $("voice-clone").hidden = how !== "clone";
+  setText($("voice-generate"), how === "clone" ? "Clone this recording" : "Generate");
+  setText("voice-state", how === "clone" ? "The recording becomes the voice. It takes a few seconds." : "Takes from a few seconds to two minutes.");
+  $("voice-take").hidden = true; voiceTake = null;
+  voiceEngines();
+}
+$("voice-how").addEventListener("click", event => { const tab = event.target.closest("[data-how]"); if (tab) voiceMode(tab.dataset.how); });
+async function voiceClone() {
+  const file = $("voice-file").files[0];
+  if (!file) { $("voice-file").focus(); throw new Error("Choose a recording first."); }
+  if (file.size > 50 * 1024 * 1024) throw new Error("That file is too big: 50 MB at most.");
+  setText("voice-state", "Sending the recording…");
+  const query = new URLSearchParams({ said: $("voice-said").value.trim(), engine: $("voice-engine").value, language: $("voice-language").value });
+  const response = await fetch(`/backend/v1/admin/fm/voices/clone?${query}`, { method: "POST", body: file, headers: { Authorization: authorization(), "Content-Type": "application/octet-stream" } });
+  if (!response.ok) { setText("voice-state", "That didn't work."); throw new Error((await response.json().catch(() => ({}))).detail || "The recording couldn't be used."); }
+  voiceTake = await response.json();
+  $("voice-take").hidden = false; setText("voice-take-title", "Your recording, as the voice");
+  setText("voice-state", "Now type a line below and press Say it to hear the clone speak. Save when it sounds right.");
+  await voicePlay(`/backend/v1/admin/fm/voices/${voiceTake.id}/audio?t=${Date.now()}`);
+  $("voice-line").focus();
+}
 function voiceShop(voice) {
   voiceEdit = voice || null; voiceTake = null;
   $("voice-shop").hidden = false;
@@ -1759,6 +1816,9 @@ function voiceShop(voice) {
   $("voice-take").hidden = true; $("voice-rename").hidden = !voice;
   $("voice-save").textContent = voice ? `Save as ${voice.name}'s new voice` : "Save voice";
   $("voice-state").textContent = voice ? "Generate to hear the change. The voice on air stays as it is until you save." : "Takes from a few seconds to two minutes.";
+  voiceMode("design"); $("voice-file").value = ""; $("voice-said").value = "";
+  if (voice) setText("voice-state", "Generate to hear the change. The voice on air stays as it is until you save.");
+  if (voice?.engine) { $("voice-engine").value = voice.engine; setText("voice-engine-about", fmAI?.engines?.[voice.engine]?.about || ""); }
   $("voice-shop").scrollIntoView({ behavior: "smooth", block: "start" });
   (voice ? $("voice-description") : $("voice-name")).focus();
 }
@@ -1773,6 +1833,8 @@ async function voicePlay(path, options) {
 $("voice-new").addEventListener("click", () => voiceShop(null));
 $("voice-cancel").addEventListener("click", voiceShopClose);
 $("voice-generate").addEventListener("click", event => action(event.currentTarget, async () => {
+  if (voiceHow === "clone") return voiceClone();
+  setText("voice-take-title", "Your take");
   const description = $("voice-description").value.trim(), text = $("voice-text").value.trim();
   if (description.length < 10) { $("voice-description").focus(); throw new Error("Describe the voice first."); }
   const started = Date.now();
@@ -1805,6 +1867,123 @@ $("voice-save-name").addEventListener("click", event => action(event.currentTarg
   voiceShopClose(); await loadAI(); notice("Renamed.");
 }));
 
+// ------------------------------------------------------------ RJs (made on their own)
+// A name, a personality and a voice, heard before saving; stations pick from them.
+let rjEdit = null;
+function rjList() {
+  const ai = fmAI, rjs = ai.rjs || [];
+  setHidden($("rjw-none"), rjs.length > 0);
+  $("fm-rjs").replaceChildren(...rjs.map(rj => {
+    const voice = ai.voices.find(v => v.id === rj.voice_id);
+    const li = el("li", "fm-voice");
+    const info = el("div");
+    info.append(el("b", "", rj.name), el("p", "faint small", [ai.styles[rj.style] || rj.style, voice ? `voice: ${voice.name}` : "no voice yet", rj.language].join(" · ")));
+    if (rj.persona) info.append(el("p", "small dim", rj.persona));
+    const actions = el("div", "row-actions");
+    if (voice?.ready) actions.append(button("Play", () => hear(`/backend/v1/admin/fm/voices/${voice.id}/audio`, rj.name, "RJ's voice")));
+    actions.append(button("Edit", () => rjShop(rj)));
+    actions.append(button("Duplicate", async () => {
+      const copy = await api("/backend/v1/admin/fm/rjs", { method: "POST", body: JSON.stringify({ ...rjBody(rj), name: `${rj.name} copy`.slice(0, 60) }) });
+      await loadAI(); notice(`${copy.name} made. Press Edit to change them.`);
+    }));
+    actions.append(button("Delete", async () => {
+      if (!confirm(`Delete ${rj.name}? Stations that already use them keep what they have.`)) return;
+      await api(`/backend/v1/admin/fm/rjs/${rj.id}`, { method: "DELETE" }); await loadAI();
+    }));
+    li.append(info, actions);
+    return li;
+  }));
+  if (!$("rjw-shop").hidden) rjVoices($("rjw-voice").value);
+}
+function rjBody(rj) { return { name: rj.name, voice_id: rj.voice_id || "", persona: rj.persona || "", style: rj.style || "classic", language: rj.language || "English" }; }
+function rjForm() {
+  return { name: $("rjw-name").value.trim(), voice_id: $("rjw-voice").value, persona: $("rjw-persona").value.trim(), style: $("rjw-style").value || "classic", language: $("rjw-language").value || "English" };
+}
+function rjVoices(value) {
+  const ready = (fmAI?.voices || []).filter(v => v.ready);
+  fillSelect($("rjw-voice"), ready.length ? ready.map(v => [v.id, v.name]) : [["", "No voices yet: make one first"]], value || ready[0]?.id || "");
+  if ($("rjw-voice").selectedIndex < 0) $("rjw-voice").selectedIndex = 0;
+  rjVoiceAbout();
+}
+function rjVoiceAbout() {
+  const voice = (fmAI?.voices || []).find(v => v.id === $("rjw-voice").value);
+  setText("rjw-voice-about", voice ? voice.description : "A voice is made once from a description. Press Make a new voice, save it, and it appears here.");
+  $("rjw-voice-play").disabled = !voice;
+}
+function rjShop(rj) {
+  rjEdit = rj || null;
+  const ai = fmAI;
+  $("rjw-shop").hidden = false;
+  setText("rjw-title", rj ? `Edit ${rj.name}` : "New RJ");
+  fillSelect($("rjw-style"), Object.entries(ai.styles), rj?.style || "classic");
+  fillSelect($("rjw-language"), ai.languages.map(l => [l, l]), rj?.language || "English");
+  $("rjw-name").value = rj?.name || ""; $("rjw-persona").value = rj?.persona || ""; $("rjw-text").value = "";
+  rjVoices(rj?.voice_id);
+  $("rjw-take").hidden = true; $("rjw-audio").removeAttribute("src");
+  setText("rjw-state", "Takes from a few seconds to two minutes.");
+  setText($("rjw-save"), rj ? "Save changes" : "Save RJ");
+  $("rjw-shop").scrollIntoView({ behavior: "smooth", block: "start" });
+  $("rjw-name").focus();
+}
+function rjShopClose() { $("rjw-shop").hidden = true; rjEdit = null; $("rjw-audio").removeAttribute("src"); }
+function rjReady(needVoice = true) {
+  const body = rjForm();
+  if (!body.name) { $("rjw-name").focus(); throw new Error("Give them a name first."); }
+  if (needVoice && !body.voice_id) { $("rjw-voice").focus(); throw new Error("Pick a voice for them, or make a new one."); }
+  return body;
+}
+$("rjw-new").addEventListener("click", () => rjShop(null));
+$("rjw-cancel").addEventListener("click", rjShopClose);
+$("rjw-voice").addEventListener("change", rjVoiceAbout);
+$("rjw-voice-play").addEventListener("click", event => action(event.currentTarget, async () => {
+  const voice = fmAI.voices.find(v => v.id === $("rjw-voice").value);
+  if (voice) await hear(`/backend/v1/admin/fm/voices/${voice.id}/audio`, voice.name, "Voice sample");
+}));
+$("rjw-voice-new").addEventListener("click", () => voiceShop(null));
+$("rjw-hear").addEventListener("click", event => action(event.currentTarget, async () => {
+  const body = { ...rjReady(), text: $("rjw-text").value.trim() };
+  const started = Date.now();
+  const tick = setInterval(() => setText("rjw-state", `Writing and speaking… ${Math.round((Date.now() - started) / 1000)} s`), 500);
+  try {
+    const response = await fetch("/backend/v1/admin/fm/rjs/hear", { method: "POST", body: JSON.stringify(body), headers: { Authorization: authorization(), "Content-Type": "application/json" } });
+    if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || "They couldn't be heard just now.");
+    const audio = $("rjw-audio");
+    if (audio.src) URL.revokeObjectURL(audio.src);
+    audio.src = URL.createObjectURL(await response.blob());
+    setText("rjw-said", `“${decodeURIComponent(response.headers.get("X-Line") || "")}”`);
+    $("rjw-take").hidden = false;
+    setText("rjw-state", `Done in ${Math.round((Date.now() - started) / 1000)} s. Change anything and hear them again, or save.`);
+    await audio.play().catch(() => {});
+  } catch (error) {
+    setText("rjw-state", "That didn't work. Try again.");
+    throw error;
+  } finally { clearInterval(tick); }
+}));
+$("rjw-save").addEventListener("click", event => action(event.currentTarget, async () => {
+  const body = rjReady();
+  const saved = rjEdit
+    ? await api(`/backend/v1/admin/fm/rjs/${rjEdit.id}`, { method: "PUT", body: JSON.stringify(body) })
+    : await api("/backend/v1/admin/fm/rjs", { method: "POST", body: JSON.stringify(body) });
+  rjShopClose(); await loadAI(); notice(`${saved.name} saved. Pick them in a station's Radio jockey settings.`);
+}));
+// In a station's form: picking an RJ fills in the fields under it (which can still be changed).
+function rjPickers() {
+  const rjs = fmAI?.rjs || [];
+  const options = [["", rjs.length ? "Choose an RJ…" : "No RJs made yet"], ...rjs.map(r => [r.id, r.name])];
+  for (const id of ["rj-pick", "co1-pick", "co2-pick"]) fillSelect($(id), options, "");
+}
+function rjPicked(id) { return (fmAI?.rjs || []).find(r => r.id === id); }
+$("rj-pick").addEventListener("change", () => {
+  const rj = rjPicked($("rj-pick").value); if (!rj) return;
+  $("rj-name").value = rj.name; $("rj-persona").value = rj.persona || "";
+  $("rj-style").value = rj.style; $("rj-language").value = rj.language; $("rj-voice").value = rj.voice_id || "";
+  $("rj-on").checked = true; $("rj-on").dispatchEvent(new Event("change", { bubbles: true }));
+});
+[1, 2].forEach(n => $(`co${n}-pick`).addEventListener("change", () => {
+  const rj = rjPicked($(`co${n}-pick`).value); if (!rj) return;
+  $(`co${n}-name`).value = rj.name; $(`co${n}-persona`).value = rj.persona || ""; $(`co${n}-voice`).value = rj.voice_id || "";
+}));
+
 // The station form's radio jockey and ad breaks.
 function fmBreaksForm(station) {
   const ai = fmAI || { styles: {}, link_kinds: {}, languages: ["English"], voices: [] };
@@ -1812,6 +1991,7 @@ function fmBreaksForm(station) {
   $("rj-on").checked = Boolean(rj.enabled); $("rj-name").value = rj.name || "";
   fillSelect($("rj-style"), Object.entries(ai.styles), rj.style || "classic");
   fillSelect($("rj-voice"), voiceOptions("The first voice"), rj.voice_id || "");
+  rjPickers();
   fillSelect($("rj-language"), ai.languages.map(l => [l, l]), rj.language || "English");
   $("rj-every").value = String(rj.every || 2); $("rj-seconds").value = String(rj.seconds || 15);
   if ($("rj-seconds").selectedIndex < 0) $("rj-seconds").value = "15";

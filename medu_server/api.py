@@ -5,6 +5,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -719,6 +720,26 @@ async def fm_ai_requests_clear(request: Request):
     request.app.state.ai.forget_requests()
 
 
+@router.get("/v1/admin/fm/ai/found")
+async def fm_ai_found(request: Request):
+    """What the connections offer right now, read from them: the language model server's
+    models, and the speech models ComfyUI has (which of them MĒDU can use)."""
+    await who(request, admin=True)
+    ai = request.app.state.ai
+
+    async def ask(read):
+        try:
+            return await read(), ""
+        except HTTPException as error:
+            return None, str(error.detail)
+
+    (models, llm_error), (speech, comfy_error) = await asyncio.gather(
+        ask(ai.llm_models), ask(ai.models))
+    return {"llm": {"models": models or [], "error": llm_error},
+            "comfyui": {**(speech or {"engines": [], "others": [], "recommended": None}),
+                        "error": comfy_error}}
+
+
 @router.post("/v1/admin/fm/ai/check")
 async def fm_ai_check(request: Request):
     """Try each connection: the speech models ComfyUI has (and which MĒDU recommends), a
@@ -782,6 +803,25 @@ async def fm_voice_take(request: Request, body: VoiceTake):
     drop_takes(ai)
     made = await ai.make_voice("Take", body.description, body.engine, body.language,
                                text=body.text)
+    voice = ai.voice(made["id"])
+    voice["draft"] = True
+    ai._put_voice(voice)
+    return made
+
+
+@router.post("/v1/admin/fm/voices/clone")
+async def fm_voice_clone(request: Request, said: str = Query("", max_length=600),
+                         engine: Literal["qwen", "chatterbox"] = "qwen",
+                         language: Literal[tuple(LANGUAGES)] = "English"):
+    """A take cloned from a recording of someone speaking: the file as the request body.
+    `said`: the words in it, when known. Kept with `/voices/keep`, like a designed take."""
+    await who(request, admin=True)
+    data = await request.body()
+    if not data or len(data) > 50 * 1024 * 1024:
+        raise HTTPException(422, "Send an audio file of up to 50 MB.")
+    ai = request.app.state.ai
+    drop_takes(ai)
+    made = await ai.clone_voice("Take", data, said, engine, language)
     voice = ai.voice(made["id"])
     voice["draft"] = True
     ai._put_voice(voice)
@@ -856,6 +896,109 @@ async def fm_voice_say(request: Request, body: VoiceLine, voice_id: str = VOICE_
     pcm = await asyncio.to_thread(decode, ai.ffmpeg, audio)
     await asyncio.to_thread(encode, ai.ffmpeg, pcm, path)
     return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
+
+
+RJ_ID = PathParam(pattern=r"^[0-9a-f]{32}$")
+
+
+class RJBody(Input):
+    name: str = Field(min_length=1, max_length=60)
+    voice_id: str = Field("", max_length=64)
+    persona: str = Field("", max_length=500)
+    style: str = Field("classic", max_length=24)
+    language: str = Field("English", max_length=40)
+
+
+class RJHear(RJBody):
+    text: str = Field("", max_length=400)
+
+
+def rj_checked(ai, body):
+    """An RJ's settings as stored: its style, language and voice must exist."""
+    if body.style not in STYLES:
+        raise HTTPException(422, "No such style")
+    if body.language not in LANGUAGES:
+        raise HTTPException(422, "No such language")
+    if body.voice_id:
+        voice = ai.voice(body.voice_id)
+        if not voice or voice.get("draft") or not voice.get("ready"):
+            raise HTTPException(422, "Pick a voice that is made and saved")
+    return {"name": body.name.strip(), "voice_id": body.voice_id, "persona": body.persona.strip(),
+            "style": body.style, "language": body.language}
+
+
+def put_rjs(ai, change):
+    data = ai.settings()
+    data["rjs"] = change(list(data.get("rjs") or []))
+    ai._store(data)
+
+
+@router.post("/v1/admin/fm/rjs", status_code=201)
+async def fm_rj_create(request: Request, body: RJBody):
+    """A radio jockey made on its own: a name, a voice and who they are. Stations pick one."""
+    await who(request, admin=True)
+    ai = request.app.state.ai
+    made = {**rj_checked(ai, body), "id": uuid.uuid4().hex,
+            "created": int(datetime.now(timezone.utc).timestamp() * 1000)}
+    put_rjs(ai, lambda rjs: [*rjs, made])
+    return made
+
+
+@router.put("/v1/admin/fm/rjs/{rj_id}")
+async def fm_rj_change(request: Request, body: RJBody, rj_id: str = RJ_ID):
+    await who(request, admin=True)
+    ai = request.app.state.ai
+    old = next((r for r in ai.settings().get("rjs") or [] if r["id"] == rj_id), None)
+    if not old:
+        raise HTTPException(404, "No such RJ")
+    kept = {**old, **rj_checked(ai, body)}
+    put_rjs(ai, lambda rjs: [kept if r["id"] == rj_id else r for r in rjs])
+    return kept
+
+
+@router.delete("/v1/admin/fm/rjs/{rj_id}", status_code=204)
+async def fm_rj_delete(request: Request, rj_id: str = RJ_ID):
+    """Stations that picked this RJ keep what they copied: only the library entry goes."""
+    await who(request, admin=True)
+    ai = request.app.state.ai
+    if not any(r["id"] == rj_id for r in ai.settings().get("rjs") or []):
+        raise HTTPException(404, "No such RJ")
+    put_rjs(ai, lambda rjs: [r for r in rjs if r["id"] != rj_id])
+
+
+@router.post("/v1/admin/fm/rjs/hear")
+async def fm_rj_hear(request: Request, body: RJHear):
+    """Hear an RJ before saving them: `text`, or a few words of their own (written by the
+    language model in character when there is one), in their voice and style. The words
+    come back in `X-Line`."""
+    await who(request, admin=True)
+    ai = request.app.state.ai
+    rj = rj_checked(ai, body)
+    voice = ai.voice(rj["voice_id"]) if rj["voice_id"] else None
+    if not voice:
+        raise HTTPException(422, "Pick a voice for them first")
+    text = body.text.strip()
+    if not text and ai.ready()["writer"]:
+        try:
+            text = await ai.chat(
+                "You write what a radio jockey says on air. Only the words spoken, nothing else: "
+                "no stage directions, no quotes, no names before the line.",
+                f"The RJ is {rj['name']}. Who they are: {rj['persona'] or 'a radio host'}. "
+                f"Their delivery: {STYLES[rj['style']][1]} Write, in {rj['language']}, about 30 "
+                "words of them greeting their listeners and saying what kind of show this is, "
+                "fully in character.", max_tokens=400)
+        except HTTPException:
+            text = ""
+    if not text:
+        text = (f"Hey, this is {rj['name']}. Glad you're here. I've got something good lined "
+                "up for you, so stay right where you are.")
+    text = text[:400]
+    audio = await ai.speak(voice, text, rj["language"], rj["style"])
+    path = ai.audio_dir / "voices" / "rj-hear.mp3"
+    pcm = await asyncio.to_thread(decode, ai.ffmpeg, audio)
+    await asyncio.to_thread(encode, ai.ffmpeg, pcm, path)
+    return FileResponse(path, media_type="audio/mpeg", headers={
+        "Cache-Control": "no-store", "X-Line": quote(text)})
 
 
 BED_MOOD = PathParam(pattern=r"^[a-z0-9][a-z0-9_-]{0,23}$")

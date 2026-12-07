@@ -864,3 +864,61 @@ async def test_every_request_to_the_ai_services_is_kept_in_a_history(tmp_path):
         assert cleared.status_code == 204
         after = (await client.get("/backend/v1/admin/fm/ai/requests", headers=ADMIN)).json()
         assert after["requests"] == []
+
+
+async def test_an_rj_is_made_on_its_own_heard_and_kept_for_stations_to_pick(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        voice = (await client.get("/backend/v1/admin/fm/ai", headers=ADMIN)).json()["voices"][0]
+        who = {"name": "RJ Zara", "voice_id": voice["id"], "persona": "Dry, quick, kind",
+               "style": "late_night", "language": "English"}
+        # Heard before anything is saved: her own words, or the ones typed.
+        heard = await client.post("/backend/v1/admin/fm/rjs/hear", headers=ADMIN,
+                                  json={**who, "text": "Good evening, night owls."})
+        assert heard.status_code == 200 and heard.headers["content-type"] == "audio/mpeg"
+        assert "Good%20evening" in heard.headers["x-line"] and len(heard.content) > 500
+        own = await client.post("/backend/v1/admin/fm/rjs/hear", headers=ADMIN, json=who)
+        assert own.status_code == 200 and own.headers["x-line"]
+        assert (await client.get("/backend/v1/admin/fm/ai", headers=ADMIN)).json()["rjs"] == []
+        made = await client.post("/backend/v1/admin/fm/rjs", headers=ADMIN, json=who)
+        assert made.status_code == 201
+        rj = made.json()
+        changed = await client.put(f"/backend/v1/admin/fm/rjs/{rj['id']}", headers=ADMIN,
+                                   json={**who, "persona": "Warm and slow"})
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["persona"] == "Warm and slow" and changed.json()["id"] == rj["id"]
+        listed = (await client.get("/backend/v1/admin/fm/ai", headers=ADMIN)).json()["rjs"]
+        assert [r["name"] for r in listed] == ["RJ Zara"]
+        # A voice that doesn't exist, or a style there isn't, is refused.
+        bad = await client.post("/backend/v1/admin/fm/rjs", headers=ADMIN,
+                                json={**who, "voice_id": "0" * 32})
+        assert bad.status_code == 422
+        assert (await client.post("/backend/v1/admin/fm/rjs", headers=ADMIN,
+                                  json={**who, "style": "shouty"})).status_code == 422
+        gone = await client.delete(f"/backend/v1/admin/fm/rjs/{rj['id']}", headers=ADMIN)
+        assert gone.status_code == 204
+        assert (await client.get("/backend/v1/admin/fm/ai", headers=ADMIN)).json()["rjs"] == []
+
+
+async def test_a_voice_is_cloned_from_a_recording_and_kept_like_a_designed_take(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        before = len((await client.get("/backend/v1/admin/fm/ai", headers=ADMIN)).json()["voices"])
+        short = await client.post("/backend/v1/admin/fm/voices/clone", headers=ADMIN,
+                                  content=tone(1))
+        assert short.status_code == 422   # too short to clone
+        take = await client.post("/backend/v1/admin/fm/voices/clone?said=Hello%20there",
+                                 headers=ADMIN, content=tone(8))
+        assert take.status_code == 200, take.text
+        take = take.json()
+        assert take["ready"] and take["cloned"] and take["text"] == "Hello there"
+        # A take isn't one of the voices until it is kept.
+        listed = (await client.get("/backend/v1/admin/fm/ai", headers=ADMIN)).json()["voices"]
+        assert len(listed) == before
+        kept = await client.post("/backend/v1/admin/fm/voices/keep", headers=ADMIN,
+                                 json={"take": take["id"], "name": "My own voice"})
+        assert kept.status_code == 200
+        listed = (await client.get("/backend/v1/admin/fm/ai", headers=ADMIN)).json()["voices"]
+        assert len(listed) == before + 1 and "My own voice" in [v["name"] for v in listed]
+        found = (await client.get("/backend/v1/admin/fm/ai/found", headers=ADMIN)).json()
+        assert found["comfyui"]["error"] == "" and found["comfyui"]["engines"]

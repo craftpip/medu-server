@@ -922,3 +922,23 @@ async def test_a_station_stays_a_station_while_its_device_is_away(tmp_path):
         data = (await client.get("/backend/v1/devices", headers=auth("phone"))).json()
         phone = next(d for d in data["devices"] if d["device_id"] == "phone")
         assert phone["resume"]["fm"] is None
+
+
+async def test_changing_what_it_plays_does_not_hand_the_music_to_a_paused_device(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        # The desk is paused on something it played a little while ago; the phone plays.
+        world.sessions = [session("s-desk", "desk", item="old", paused=True),
+                          session("s-phone", "phone", item="one")]
+        await client.post("/Sessions/Playing", json={"ItemId": "old"}, headers=auth("desk"))
+        await client.post("/Sessions/Playing/Progress", json={"ItemId": "old", "IsPaused": True},
+                          headers=auth("desk"))
+        await client.post("/Sessions/Playing", json={"ItemId": "one"}, headers=auth("phone"))
+        data = (await client.get("/backend/v1/devices", headers=auth("phone"))).json()
+        assert data["active_device_id"] == "phone"
+        # The phone changes station: it stops one item, and starts the next a moment later.
+        await client.post("/Sessions/Playing/Stopped", json={"ItemId": "one"},
+                          headers=auth("phone"))
+        world.sessions = [session("s-desk", "desk", item="old", paused=True),
+                          session("s-phone", "phone")]
+        data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
+        assert data["active_device_id"] == "phone"   # not the desk, in the gap

@@ -40,6 +40,7 @@ EXTRA_COLUMNS = {"volume": "REAL", "muted": "INTEGER", "started": "REAL", "playe
 QUEUE_HISTORY = 10      # tracks before the current one in GET /devices/{id}/queue
 REPEAT = {"RepeatNone": "off", "RepeatAll": "all", "RepeatOne": "one"}
 TRUST_REPORT_SECONDS = 30         # our report counts unless Jellyfin saw one this much newer
+ACTIVE_HOLD_SECONDS = 5           # the active device stays so this long after it stops
 LAST_STATE_SECONDS = 7 * 86400    # `last_state` and offline devices in the list: this recent
 
 PLAYSTATE = {"play_pause": "PlayPause", "pause": "Pause", "resume": "Unpause",
@@ -499,6 +500,17 @@ class Devices:
             })
         active = self.pick_active(devices, times, now)
         user = key(identity.user_id)
+        # A device that stopped a moment ago is most likely changing what it plays (another
+        # FM station, another queue): it stays the active one for a few seconds, so the
+        # music isn't handed to a device that is only paused.
+        before = self.active_seen.get(user)
+        if before and active != before:
+            chosen = next((d for d in devices if d["device_id"] == active), None)
+            held = next((d for d in devices if d["device_id"] == before and d["online"]), None)
+            parked = bool(chosen and chosen["now_playing"] and chosen["now_playing"]["paused"])
+            played = times.get(before, {}).get("played") or 0
+            if held and parked and now - played < ACTIVE_HOLD_SECONDS:
+                active = before
         if self.active_seen.get(user, "unset") != active:
             if user in self.active_seen:
                 name = next((d["name"] for d in devices if d["device_id"] == active), None)

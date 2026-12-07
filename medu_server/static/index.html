@@ -67,7 +67,7 @@
         <a href="/backend/status" data-view="status" id="nav-server" hidden><svg><use href="#i-server"/></svg><span>Status</span><b id="server-badge" class="badge pulse" hidden></b></a>
         <a href="/backend/discover" data-view="discover"><svg><use href="#i-compass"/></svg><span>Discover</span></a>
         <a href="/backend/fm" data-view="fm" hidden><svg><use href="#i-radio"/></svg><span>FM stations</span></a>
-        <a href="/backend/voices" data-view="voices" hidden><svg><use href="#i-circle-user"/></svg><span>Voices</span></a>
+        <a href="/backend/voices" data-view="voices" hidden><svg><use href="#i-circle-user"/></svg><span>RJs &amp; voices</span></a>
         <a href="/backend/devices" data-view="devices" hidden><svg><use href="#i-cast"/></svg><span>Devices</span><b id="devices-badge" class="badge" hidden></b></a>
         <a href="/backend/settings" data-view="settings" hidden><svg><use href="#i-settings"/></svg><span>Settings</span></a>
         <a href="/backend/data" data-view="data"><svg><use href="#i-shield"/></svg><span>Your data</span></a>
@@ -140,26 +140,74 @@
 
       <!-- Voices (admins) -->
       <section class="view" data-view="voices" hidden>
-        <header class="page-head"><p class="eyebrow">MĒDU FM</p><h1>Voices</h1><p class="dim">The people on your stations: radio jockeys, co-hosts and ad voices. Make one, listen, change it until it is right, then save. Stations pick from these.</p></header>
+        <header class="page-head"><p class="eyebrow">MĒDU FM</p><h1>RJs &amp; voices</h1><p class="dim">The people on your stations. A voice is how someone sounds; an RJ is a person: a name, a voice and a personality. Make them here, listen, change them until they are right, then save. Stations pick from these.</p></header>
+        <section class="panel">
+          <div class="voices-head"><div><h2>Your RJs</h2><p class="faint small">Radio jockeys and co-hosts, ready to put on any station.</p></div><button type="button" id="rjw-new" class="primary">+ New RJ</button></div>
+          <p id="rjw-none" class="dim small" hidden>No RJs yet. Press New RJ to make your first one.</p>
+          <ul id="fm-rjs" class="fm-voices"></ul>
+        </section>
+        <section class="panel" id="rjw-shop" hidden>
+          <div class="voices-head"><div><h2 id="rjw-title">New RJ</h2><p class="faint small">Three steps: who they are, how they sound, then hear them. Nothing is saved until you press Save.</p></div><button type="button" id="rjw-cancel" class="ghost">Close</button></div>
+          <div class="wizard-step">
+            <span class="wizard-n">1</span>
+            <div class="wizard-body">
+              <h3>Who they are</h3>
+              <div class="conn-fields">
+                <label class="field"><span class="field-name">Name</span><input id="rjw-name" maxlength="60" placeholder="RJ Zara"></label>
+                <label class="field"><span class="field-name">Delivery</span><select id="rjw-style"></select></label>
+                <label class="field wide"><span class="field-name">Personality</span><textarea id="rjw-persona" rows="3" maxlength="500" placeholder="Dry and quick, loves 90s R&amp;B, calls her listeners night owls, never takes herself seriously"></textarea><span class="field-hint">How they talk, what they joke about, what they call the listeners. The writer keeps to this.</span></label>
+                <label class="field"><span class="field-name">Language</span><select id="rjw-language"></select></label>
+              </div>
+            </div>
+          </div>
+          <div class="wizard-step">
+            <span class="wizard-n">2</span>
+            <div class="wizard-body">
+              <h3>Their voice</h3>
+              <div class="wizard-row"><select id="rjw-voice" aria-label="Voice"></select><button type="button" id="rjw-voice-play">Play</button><button type="button" id="rjw-voice-new" class="ghost">Make a new voice</button></div>
+              <p class="field-hint" id="rjw-voice-about"></p>
+            </div>
+          </div>
+          <div class="wizard-step">
+            <span class="wizard-n">3</span>
+            <div class="wizard-body">
+              <h3>Hear them</h3>
+              <label class="field"><span class="field-name">What they say</span><textarea id="rjw-text" rows="2" maxlength="400" placeholder="Leave empty and they introduce themselves in their own words"></textarea></label>
+              <div class="voice-steps"><button type="button" id="rjw-hear" class="primary">Hear them</button><span id="rjw-state" class="faint small">Takes from a few seconds to two minutes.</span></div>
+              <div id="rjw-take" class="voice-take" hidden><p class="small" id="rjw-said"></p><audio id="rjw-audio" controls></audio></div>
+            </div>
+          </div>
+          <div class="tile-actions conn-actions"><button type="button" id="rjw-save" class="primary">Save RJ</button><span class="faint small">Not right yet? Change anything above and hear them again.</span></div>
+        </section>
         <section class="panel">
           <div class="voices-head"><div><h2>Your voices</h2><p class="faint small">A voice is designed once; everything it says afterwards is spoken from that take, so it always sounds like the same person.</p></div><button type="button" id="voice-new" class="primary">+ New voice</button></div>
           <ul id="fm-voices" class="fm-voices"></ul>
         </section>
         <section class="panel" id="voice-shop" hidden>
           <div class="voices-head"><div><h2 id="voice-form-title">New voice</h2><p class="faint small">Describe them, generate, listen. Change the words and generate again until you like it, then save.</p></div><button type="button" id="voice-cancel" class="ghost">Close</button></div>
-          <div class="fm-grid voice-form">
-            <label>Name<input id="voice-name" maxlength="60" placeholder="RJ Sam"></label>
-            <label>Voice model<select id="voice-engine"></select></label>
-            <label>Language<select id="voice-language"></select></label>
-            <label class="wide">Who they are and how they sound<textarea id="voice-description" rows="3" maxlength="1000"></textarea></label>
-            <label class="wide">What they say in the take <span class="faint small">optional: leave empty for a standard radio line</span><textarea id="voice-text" rows="2" maxlength="400" placeholder="Good morning! You're listening to the breakfast show, and oh, do we have a big one coming up…"></textarea></label>
+          <div class="tabs" id="voice-how" role="tablist">
+            <button type="button" class="tab" data-how="design" aria-selected="true">Describe a voice</button>
+            <button type="button" class="tab" data-how="clone" aria-selected="false">Clone from a recording</button>
+          </div>
+          <div class="conn-fields voice-fields">
+            <label class="field"><span class="field-name">Name</span><input id="voice-name" maxlength="60" placeholder="RJ Sam"></label>
+            <label class="field"><span class="field-name">Language</span><select id="voice-language"></select></label>
+            <label class="field wide"><span class="field-name">Voice model</span><select id="voice-engine"></select><span class="field-hint" id="voice-engine-about"></span></label>
+          </div>
+          <div class="conn-fields voice-fields" id="voice-design">
+            <label class="field wide"><span class="field-name">Who they are and how they sound</span><textarea id="voice-description" rows="3" maxlength="1000"></textarea></label>
+            <label class="field wide"><span class="field-name">What they say in the take</span><textarea id="voice-text" rows="2" maxlength="400" placeholder="Good morning! You're listening to the breakfast show, and oh, do we have a big one coming up…"></textarea><span class="field-hint">Optional. Leave empty for a standard radio line.</span></label>
+          </div>
+          <div class="conn-fields voice-fields" id="voice-clone" hidden>
+            <label class="field wide"><span class="field-name">A recording of the voice</span><input id="voice-file" type="file" accept="audio/*,video/*"><span class="field-hint">5 to 30 seconds of one person speaking clearly, no music behind them. Any audio file. Only clone a voice you have the right to use.</span></label>
+            <label class="field wide"><span class="field-name">What is said in the recording</span><textarea id="voice-said" rows="2" maxlength="600" placeholder="Type the exact words spoken in the recording"></textarea><span class="field-hint">Optional, but the clone is closer when the words are given.</span></label>
           </div>
           <div class="voice-steps">
             <button type="button" id="voice-generate" class="primary">Generate</button>
             <span id="voice-state" class="faint small">Takes from a few seconds to two minutes.</span>
           </div>
           <div id="voice-take" class="voice-take" hidden>
-            <p class="small"><b>Your take</b> <span class="faint">not saved yet</span></p>
+            <p class="small"><b id="voice-take-title">Your take</b> <span class="faint">not saved yet</span></p>
             <audio id="voice-audio" controls></audio>
             <div class="voice-say"><input id="voice-line" maxlength="400" placeholder="Type a line to hear them say it" aria-label="A line to hear"><button type="button" id="voice-say">Say it</button></div>
             <div class="voice-steps"><button type="button" id="voice-save" class="primary">Save voice</button><span class="faint small">Not happy? Change the description and generate again.</span></div>
@@ -181,7 +229,7 @@
             <div class="conn-about"><h3>Language model</h3><p class="dim small">Writes what the hosts say and the ads. Any OpenAI-compatible server.</p></div>
             <div class="conn-fields">
               <label class="field wide"><span class="field-name">Address</span><input id="ai-llm-url" placeholder="http://localhost:8080/v1"></label>
-              <label class="field"><span class="field-name">Model</span><input id="ai-llm-model" list="ai-llm-models" placeholder="qwen3"><datalist id="ai-llm-models"></datalist></label>
+              <label class="field"><span class="field-name">Model</span><input id="ai-llm-model" list="ai-llm-models" placeholder="Pick from the server's models" autocomplete="off"><datalist id="ai-llm-models"></datalist><span class="field-hint" id="ai-llm-found"></span></label>
               <label class="field"><span class="field-name">API key</span><input id="ai-llm-key" type="password" autocomplete="off" placeholder="Not needed for a local server"><span class="field-hint" id="ai-llm-key-state"></span></label>
             </div>
           </div>
@@ -190,6 +238,7 @@
             <div class="conn-fields">
               <label class="field wide"><span class="field-name">Address</span><input id="ai-comfy-url" placeholder="http://localhost:8188"></label>
               <label class="switch-row wide"><input type="checkbox" id="ai-comfy-keep"><span><b>Keep the voice model loaded between clips</b><span class="field-hint">Faster, but it holds on to GPU memory.</span></span></label>
+              <p class="field-hint wide" id="ai-comfy-found"></p>
             </div>
           </div>
           <div class="conn">
@@ -339,6 +388,7 @@
           <fieldset class="fm-part" data-part="show">
             <legend><label class="check"><input type="checkbox" id="rj-on"> Radio jockey <span class="faint small">talks between the songs</span></label></legend>
             <div class="fm-grid" id="rj-fields">
+              <label class="wide">Put one of your RJs on air <span class="faint small">fills in the name, voice, delivery and personality below; make RJs under RJs &amp; voices</span><select id="rj-pick"></select></label>
               <label>RJ's name<input id="rj-name" maxlength="60" placeholder="RJ Sam"></label>
               <label>Style<select id="rj-style"></select></label>
               <label>Voice<select id="rj-voice"></select></label>
@@ -348,8 +398,8 @@
               <label class="wide">Show prompt <span class="faint small">everything about the show: who the RJ is, how they talk, what they joke about, what to look up on the web and talk about, seriously or poking fun</span><textarea id="rj-prompt" rows="5" maxlength="4000" placeholder="A cheeky breakfast show. The RJ calls listeners the Hit Squad, tells terrible puns, and in 'From the web' links roasts the day's weirdest tech headline before getting back to the hits."></textarea></label>
               <label class="wide">Persona <span class="faint small">optional, one line</span><input id="rj-persona" maxlength="500" placeholder="Witty, loves 90s music, calls listeners night owls"></label>
               <div class="wide cohosts"><p class="small">Co-hosts <span class="faint">optional: with one or two, every link is a conversation between the hosts</span></p>
-                <div class="fm-grid cohost"><label>Name<input id="co1-name" maxlength="60" placeholder="Max"></label><label>Voice<select id="co1-voice"></select></label><label>Who they are<input id="co1-persona" maxlength="500" placeholder="The cheeky hype man who teases everyone"></label></div>
-                <div class="fm-grid cohost"><label>Name<input id="co2-name" maxlength="60" placeholder="Dev"></label><label>Voice<select id="co2-voice"></select></label><label>Who they are<input id="co2-persona" maxlength="500" placeholder="The deadpan producer, one dry line at a time"></label></div>
+                <div class="fm-grid cohost"><label>One of your RJs<select id="co1-pick"></select></label><label>Name<input id="co1-name" maxlength="60" placeholder="Max"></label><label>Voice<select id="co1-voice"></select></label><label>Who they are<input id="co1-persona" maxlength="500" placeholder="The cheeky hype man who teases everyone"></label></div>
+                <div class="fm-grid cohost"><label>One of your RJs<select id="co2-pick"></select></label><label>Name<input id="co2-name" maxlength="60" placeholder="Dev"></label><label>Voice<select id="co2-voice"></select></label><label>Who they are<input id="co2-persona" maxlength="500" placeholder="The deadpan producer, one dry line at a time"></label></div>
               </div>
               <div class="wide station-music" data-part="music"><p class="small">Music &amp; jingles <span class="faint">music under the hosts and ads, a different track each time, and jingles with the station's name</span></p>
                 <div class="fm-grid"><label class="check"><input type="checkbox" id="rj-music" checked> Music under the hosts and ads</label>

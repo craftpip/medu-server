@@ -46,6 +46,7 @@ DIALOGUE_WPS = 1.6
 TEMPO = (0.9, 1.12)
 # How long ComfyUI may take over one clip (a cold model load is slow).
 COMFY_TIMEOUT = 600
+CLONE_SECONDS = 30      # of a recording, kept as a cloned voice's reference
 REQUESTS_KEPT = 2000   # the newest requests kept for the dashboard's history
 MUSIC_TIMEOUT = 1800  # the music model can take many minutes to load from a slow disk
 LLM_TIMEOUT = 120
@@ -219,6 +220,9 @@ def default_settings():
         "comfyui": {"url": "", "keep_loaded": True},
         "search": {"provider": "", "url": "", "key": ""},
         "voices": [],
+        # Radio jockeys made on their own (dashboard → Voices), for stations to pick:
+        # [{id, name, voice_id, persona, style, language, created}].
+        "rjs": [],
     }
 
 
@@ -688,7 +692,7 @@ class AI:
     @staticmethod
     def _voice_out(voice):
         return {k: voice.get(k) for k in ("id", "name", "engine", "description", "text",
-                                          "ready", "created", "error")}
+                                          "ready", "created", "error", "cloned")}
 
     def save(self, changes):
         """Change the connections (llm, comfyui, search). A key left empty keeps the one
@@ -1212,6 +1216,34 @@ class AI:
             voice["reference"] = await self._upload(flac.stdout, f"voice-{voice['id']}.flac")
             voice["text"] = text
         pcm = await asyncio.to_thread(decode, self.ffmpeg, audio)
+        await asyncio.to_thread(encode, self.ffmpeg, pcm,
+                                self.audio_dir / "voices" / f"{voice['id']}.mp3")
+        voice["ready"] = True
+        self._put_voice(voice)
+        return self._voice_out(voice)
+
+    async def clone_voice(self, name, recording, said="", engine="qwen", language="English"):
+        """A voice cloned from a recording of someone speaking (any format FFmpeg reads):
+        its first 30 seconds are the voice's reference. `said`: the words spoken in it,
+        when known (the clone is closer with them)."""
+        if engine not in ("qwen", "chatterbox"):
+            raise HTTPException(422, "That voice model can't clone a recording")
+        try:
+            pcm = await asyncio.to_thread(decode, self.ffmpeg, recording)
+        except HTTPException:
+            raise HTTPException(422, "That file couldn't be read as audio") from None
+        if length_of(pcm) < 3:
+            raise HTTPException(422, "The recording is too short: give 5 to 30 seconds of "
+                                     "clear speech")
+        pcm = pcm[:CLONE_SECONDS * 2 * SAMPLE_RATE]
+        voice = {"id": uuid.uuid4().hex, "created": int(time.time() * 1000), "name": name,
+                 "description": "Cloned from a recording", "engine": engine,
+                 "language": language, "ready": False, "error": "", "cast": "",
+                 "cloned": True, "text": " ".join(said.split())}
+        flac = await asyncio.to_thread(subprocess.run, [
+            self.ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1",
+            "-i", "pipe:0", "-f", "flac", "pipe:1"], input=pcm, capture_output=True)
+        voice["reference"] = await self._upload(flac.stdout, f"voice-{voice['id']}.flac")
         await asyncio.to_thread(encode, self.ffmpeg, pcm,
                                 self.audio_dir / "voices" / f"{voice['id']}.mp3")
         voice["ready"] = True

@@ -789,3 +789,15 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
   .conn { grid-template-columns: 1fr; }
   .conn-fields { grid-template-columns: 1fr; }
 }
+
+.voice-fields { margin-top: 14px; }
+#voice-how { margin-top: 4px; }
+/* RJ wizard */
+.wizard-step { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 16px; padding: 20px 0; border-top: 1px solid var(--border); }
+.wizard-n { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 14px; }
+.wizard-body { display: grid; gap: 12px; min-width: 0; }
+.wizard-body h3 { margin: 4px 0 0; font-size: 15px; }
+.wizard-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.wizard-row select { flex: 1 1 240px; max-width: 420px; }
+.field textarea { width: 100%; box-sizing: border-box; }
+#rjw-said { margin: 0; font-style: italic; }
