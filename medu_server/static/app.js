@@ -1665,8 +1665,10 @@ function shopPlace(shop, list, key) {
   shop.dataset.at = key || ""; shop.dataset.list = list.id; shop.classList.add("inline");
 }
 function listDraw(list, shops, rows) {
-  const open = shops.map(id => $(id)).filter(shop => !shop.hidden && shop.dataset.list === list.id);
-  for (const shop of open) list.before(shop);  // out of the rows about to go
+  // Out of the rows about to go: a form inside one, closed or not, would go with it.
+  const inside = shops.map(id => $(id)).filter(shop => shop && list.contains(shop));
+  for (const shop of inside) list.before(shop);
+  const open = inside.filter(shop => !shop.hidden && shop.dataset.list === list.id);
   list.replaceChildren(...rows);
   for (const shop of open) shopPlace(shop, list, shop.dataset.at);
 }
