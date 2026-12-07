@@ -2143,7 +2143,20 @@ function fmBreaksForm(station) {
   // before fades under its start, and how its end goes over the song after.
   const kinds = new Set(rj.kinds || ["link", "that_was", "coming_up", "station_id", "time_check"]);
   const mix = rj.mix || {};
-  const number = (cls, max, value, label, min = 0) => { const box = el("input"); box.type = "number"; box.min = min; box.max = max; box.className = cls; box.placeholder = "–"; box.value = value ?? ""; box.setAttribute("aria-label", label); return box; };
+  // A slider, set by dragging or by the scroll wheel; its lowest stop is "auto" (as the station has it).
+  const number = (cls, max, value, label, min = 0, step = 1, unit = "s") => {
+    const wrap = el("div", "does-slide"), box = el("input"), out = el("output", "");
+    box.type = "range"; box.min = min - step; box.max = max; box.step = step; box.className = cls; box.dataset.min = min;
+    box.value = value ?? min - step; box.setAttribute("aria-label", label);
+    const show = () => { const auto = Number(box.value) < min; out.textContent = auto ? "auto" : `${box.value}${unit === "%" ? "%" : " s"}`; out.classList.toggle("faint", auto); };
+    box.addEventListener("input", show);
+    box.addEventListener("wheel", event => {
+      if (box.closest(".does-row")?.classList.contains("off")) return;
+      event.preventDefault();
+      box.value = Math.max(min - step, Math.min(max, Number(box.value) + (event.deltaY < 0 ? step : -step))); show();
+    }, { passive: false });
+    show(); wrap.append(box, out); return wrap;
+  };
   $("rj-kinds").replaceChildren(...Object.entries(ai.link_kinds).map(([k, label]) => {
     const row = el("div", "does-row"); row.dataset.kind = k;
     const name = el("label", "does-name"), box = el("input"); box.type = "checkbox"; box.value = k; box.checked = kinds.has(k);
@@ -2152,9 +2165,9 @@ function fmBreaksForm(station) {
     fillSelect(music, bedOptions("Same as all"), mix[k]?.music || ""); if (music.selectedIndex < 0) music.value = "";
     const cell = (text, ...nodes) => { const c = el("div", "does-cell"); c.append(el("span", "does-label faint small", text), ...nodes); return c; };
     row.append(name, cell("Music under it", music),
-      cell("Song before fades under it", number("mix-fade", 12, mix[k]?.fade, `${label}: seconds the song before fades under its start`), el("span", "faint small", "s")),
-      cell("Talks over the next song", number("mix-over", 15, mix[k]?.over, `${label}: seconds its end goes over the next song`), el("span", "faint small", "s")),
-      cell("Song's level meanwhile", number("mix-under", 100, mix[k]?.under, `${label}: the song's level under the talk, percent`, 5), el("span", "faint small", "%")));
+      cell("Song before fades under it", number("mix-fade", 12, mix[k]?.fade, `${label}: seconds the song before fades under its start`)),
+      cell("Talks over the next song", number("mix-over", 15, mix[k]?.over, `${label}: seconds its end goes over the next song`)),
+      cell("Song's level meanwhile", number("mix-under", 100, mix[k]?.under, `${label}: the song's level under the talk, percent`, 5, 5, "%")));
     const dim = () => row.classList.toggle("off", !box.checked); box.addEventListener("change", dim); dim();
     return row;
   }));
@@ -2253,7 +2266,8 @@ function fmBreaksBody() {
       cohosts: [1, 2].map(n => ({ name: $(`co${n}-name`).value.trim(), voice_id: $(`co${n}-voice`).value, persona: $(`co${n}-persona`).value.trim() })).filter(h => h.name && h.voice_id),
       music: $("rj-bed-mood").value !== "none", music_style: $("rj-music-style").value.trim(), ident_voice_id: $("rj-ident-voice").value, bed_mood: $("rj-bed-mood").value === "none" ? "" : $("rj-bed-mood").value,
       mix: Object.fromEntries([...$("rj-kinds").querySelectorAll(".does-row")].map(r => {
-        const over = r.querySelector(".mix-over").value, under = r.querySelector(".mix-under").value, music = r.querySelector(".mix-music").value, fade = r.querySelector(".mix-fade").value;
+        const set = cls => { const box = r.querySelector(cls); return Number(box.value) < Number(box.dataset.min) ? "" : box.value; };
+        const over = set(".mix-over"), under = set(".mix-under"), music = r.querySelector(".mix-music").value, fade = set(".mix-fade");
         return [r.dataset.kind, { ...(fade !== "" ? { fade: Math.max(0, Math.min(12, Math.round(Number(fade) || 0))) } : {}), ...(over !== "" ? { over: Math.max(0, Math.min(15, Math.round(Number(over) || 0))) } : {}), ...(under !== "" ? { under: Math.max(5, Math.min(100, Math.round(Number(under) || 35))) } : {}), ...(music ? { music } : {}) }];
       }).filter(([, m]) => Object.keys(m).length)) },
     ads: { enabled: $("brk-on").checked, every: Number($("brk-every").value), per_break: Number($("brk-per").value),
