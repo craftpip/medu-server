@@ -207,14 +207,16 @@
             <span id="voice-state" class="faint small">Takes from a few seconds to two minutes.</span>
           </div>
           <div id="voice-take" class="voice-take" hidden>
-            <p class="small"><b id="voice-take-title">Your take</b> <span class="faint">not saved yet</span></p>
-            <audio id="voice-audio" controls></audio>
-            <div class="voice-say"><input id="voice-line" maxlength="400" placeholder="Type a line to hear them say it" aria-label="A line to hear"><button type="button" id="voice-say">Say it</button></div>
-            <div class="voice-steps"><button type="button" id="voice-save" class="primary">Save voice</button><span class="faint small">Not happy? Change the description and generate again. Every take is kept below to choose from.</span></div>
-          </div>
-          <div id="voice-history" hidden>
-            <p class="small voice-history-head"><b>Your takes</b> <span class="faint" id="voice-history-note"></span></p>
-            <ul id="voice-takes" class="fm-voices"></ul>
+            <div class="takes-head">
+              <p class="small"><b id="voice-take-title">Takes</b> <span class="faint" id="voice-history-note"></span></p>
+              <div class="tabs" id="voice-takes-which" role="tablist">
+                <button type="button" class="tab" data-which="mine" aria-selected="true">This voice</button>
+                <button type="button" class="tab" data-which="all" aria-selected="false">All voices</button>
+              </div>
+            </div>
+            <label class="field"><span class="field-name">A line to hear a take say</span><input id="voice-line" maxlength="400" placeholder="Optional: type a line, then press Say it on any take"></label>
+            <ul id="voice-takes" class="takes"></ul>
+            <p class="faint small" id="voice-takes-none" hidden>No takes yet. Generate one above.</p>
           </div>
           <div id="voice-rename" class="voice-steps" hidden><button type="button" id="voice-save-name">Save the name only</button></div>
         </section>

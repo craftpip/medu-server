@@ -1772,7 +1772,7 @@ $("ai-check").addEventListener("click", event => action(event.currentTarget, asy
   line(check.search.ok, "Web search", check.search.ok ? `${check.search.results} results for a test search` : check.search.error);
 }));
 // The voice workshop: generate a take, listen, change, generate again, then save.
-let voiceEdit = null, voiceTake = null, voiceCast = "";
+let voiceEdit = null, voiceCast = "";
 const VOICE_START = "A warm, upbeat FM radio host in their late twenties, smiling while they talk, energetic but smooth, clear studio microphone, lively radio delivery.";
 // What the connections offer right now, read from them: the language model server's models
 // (the Model field completes from them) and the speech models ComfyUI has.
@@ -1812,7 +1812,6 @@ function voiceMode(how) {
   $("voice-design").hidden = how !== "design"; $("voice-clone").hidden = how !== "clone";
   setText($("voice-generate"), how === "clone" ? "Clone this recording" : "Generate");
   setText("voice-state", how === "clone" ? "The recording becomes the voice. It takes a few seconds." : "Takes from a few seconds to two minutes.");
-  $("voice-take").hidden = true; voiceTake = null;
   voiceEngines();
 }
 $("voice-how").addEventListener("click", event => { const tab = event.target.closest("[data-how]"); if (tab) voiceMode(tab.dataset.how); });
@@ -1824,21 +1823,18 @@ async function voiceClone() {
   const query = new URLSearchParams({ said: $("voice-said").value.trim(), engine: $("voice-engine").value, language: $("voice-language").value, of: voiceOf() });
   const response = await fetch(`/backend/v1/admin/fm/voices/clone?${query}`, { method: "POST", body: file, headers: { Authorization: authorization(), "Content-Type": "application/octet-stream" } });
   if (!response.ok) { setText("voice-state", "That didn't work."); throw new Error((await response.json().catch(() => ({}))).detail || "The recording couldn't be used."); }
-  voiceTake = await response.json();
-  $("voice-take").hidden = false; setText("voice-take-title", "Your recording, as the voice"); voiceTakes();
-  setText("voice-state", "Now type a line below and press Say it to hear the clone speak. Save when it sounds right.");
-  await voicePlay(`/backend/v1/admin/fm/voices/${voiceTake.id}/audio?t=${Date.now()}`);
-  $("voice-line").focus();
+  const take = await response.json();
+  voiceFresh = take.id; voiceAll = false; await voiceTakes(take.id);
+  setText("voice-state", "It is the first take below. Type a line and press Say it to hear the clone speak; save it when it sounds right.");
 }
 function voiceShop(voice) {
-  voiceEdit = voice || null; voiceTake = null; voiceCast = "";
+  voiceEdit = voice || null; voiceCast = ""; voiceAll = false; voiceFresh = "";
   $("voice-shop").hidden = false;
   $("voice-form-title").textContent = voice ? `Edit ${voice.name}` : "New voice";
   $("voice-name").value = voice?.name || ""; $("voice-description").value = voice?.description || VOICE_START;
   $("voice-engine").value = voice?.engine || fmAI?.comfyui?.engine || "qwen"; $("voice-language").value = voice?.language || "English";
   $("voice-text").value = ""; $("voice-line").value = "";
   $("voice-take").hidden = true; $("voice-rename").hidden = !voice;
-  $("voice-save").textContent = voice ? `Save as ${voice.name}'s new voice` : "Save voice";
   $("voice-state").textContent = voice ? "Generate to hear the change. The voice on air stays as it is until you save." : "Takes from a few seconds to two minutes.";
   voiceMode("design"); voiceTakes(); $("voice-file").value = ""; $("voice-said").value = "";
   if (voice) setText("voice-state", "Generate to hear the change. The voice on air stays as it is until you save.");
@@ -1846,38 +1842,71 @@ function voiceShop(voice) {
   $("voice-shop").scrollIntoView({ behavior: "smooth", block: "start" });
   (voice ? $("voice-description") : $("voice-name")).focus();
 }
-// Every take generated is kept (the last 30 for each voice), to hear again and choose
-// between. A voice being changed, a ready-made RJ being added and a new voice each have
-// their own.
+// Every take generated is kept (the last 30 for each voice), each with its own player, to
+// hear again and choose between. A voice being changed, a ready-made RJ being added and a
+// new voice each have their own; "All voices" lists every take, tagged with where it is from.
 const voiceOf = () => voiceEdit?.id || voiceCast || "";
-async function voiceTakes() {
+let voiceAll = false, voiceFresh = "";
+const takeSounds = new Map();  // take id -> object URL of its audio, fetched once
+async function takeSound(take) {
+  if (!takeSounds.has(take.id)) {
+    const response = await fetch(`/backend/v1/admin/fm/voices/${take.id}/audio`, { headers: { Authorization: authorization() } });
+    if (!response.ok) throw new Error("That take couldn't be read.");
+    takeSounds.set(take.id, URL.createObjectURL(await response.blob()));
+  }
+  return takeSounds.get(take.id);
+}
+async function voiceSaveTake(take) {
+  const name = $("voice-name").value.trim();
+  if (!name) { $("voice-name").focus(); throw new Error("Give the voice a name."); }
+  const saved = await api("/backend/v1/admin/fm/voices/keep", { method: "POST", body: JSON.stringify({ take: take.id, name, ...(voiceEdit ? { into: voiceEdit.id } : voiceCast ? { cast: voiceCast } : {}) }) });
+  voiceShopClose(); await loadAI(); notice(`${saved.name} is saved.`);
+}
+async function voiceTakes(play = "") {
+  const of = voiceOf(), all = voiceAll;
   let data;
-  const of = voiceOf();
-  try { data = await api(`/backend/v1/admin/fm/voices/takes?of=${of}`); } catch { return; }
-  if (of !== voiceOf()) return;  // another voice's form is open by now
-  setHidden("voice-history", !data.takes.length);
-  setText("voice-history-note", `${voiceEdit ? `made for ${voiceEdit.name}: ` : ""}${data.takes.length} kept, newest first. The last ${data.kept} are kept; the oldest go after that.`);
+  try { data = await api(`/backend/v1/admin/fm/voices/takes?${all ? "all=true" : `of=${of}`}`); } catch { return; }
+  if (of !== voiceOf() || all !== voiceAll || $("voice-shop").hidden) return;  // another form is open by now
+  for (const tab of $("voice-takes-which").children) tab.setAttribute("aria-selected", String((tab.dataset.which === "all") === all));
+  const whose = voiceEdit?.name || $("voice-name").value.trim() || "this voice";
+  $("voice-takes-which").firstElementChild.textContent = voiceEdit ? `${voiceEdit.name}'s` : "This voice";
+  setText("voice-take-title", all ? "Takes of every voice" : `Takes for ${whose}`);
+  setText("voice-history-note", data.takes.length ? `${data.takes.length}, newest first. The last ${data.kept} of each voice are kept.` : "");
+  setHidden("voice-takes-none", data.takes.length > 0);
+  $("voice-take").hidden = false;
+  const saveAs = voiceEdit ? `Save as ${voiceEdit.name}'s voice` : "Save as the voice";
   $("voice-takes").replaceChildren(...data.takes.map(take => {
-    const li = el("li", take.id === voiceTake?.id ? "chosen" : "");
-    const info = el("div"), when = new Date(take.created);
+    const li = el("li", take.id === voiceFresh ? "new" : "");
+    const when = new Date(take.created);
     const made = `${when.toLocaleDateString([], { day: "numeric", month: "short" })}, ${when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
-    info.append(el("b", "", `${take.cloned ? "Cloned" : "Designed"} · ${made}`),
-      el("span", "faint small", ` ${fmAI?.engines?.[take.engine]?.label || take.engine} · ${take.language}`),
+    const about = el("div", "take-about"), title = el("b", "");
+    if (take.id === voiceFresh) title.append(el("span", "take-tag fresh", "New"));
+    if (all) title.append(el("span", "take-tag", `From: ${take.from}`));
+    title.append(`${take.cloned ? "Cloned" : "Designed"} · ${made}`);
+    about.append(title, el("span", "faint small", `${fmAI?.engines?.[take.engine]?.label || take.engine} · ${take.language}`),
       el("p", "faint small", take.cloned ? (take.text ? `Recording: "${take.text}"` : "From a recording") : take.description || ""));
+    const audio = el("audio"); audio.controls = true; audio.preload = "none";
+    takeSound(take).then(url => { audio.src = url; if (play === take.id) audio.play().catch(() => {}); }).catch(() => {});
+    // One at a time.
+    audio.addEventListener("play", () => { for (const other of $("voice-takes").querySelectorAll("audio")) if (other !== audio) other.pause(); });
     const actions = el("div", "row-actions");
-    actions.append(button(take.id === voiceTake?.id ? "Chosen" : "Listen & choose", async () => {
-      voiceTake = take; $("voice-take").hidden = false; setText("voice-take-title", `Take from ${made}`);
-      voiceTakes();
-      await voicePlay(`/backend/v1/admin/fm/voices/${take.id}/audio?t=${Date.now()}`);
-    }), button("Delete", async () => {
+    const save = button(saveAs, () => voiceSaveTake(take)); save.classList.add("primary");
+    actions.append(button("Say it", async () => {
+      const text = $("voice-line").value.trim();
+      if (!text) { $("voice-line").focus(); throw new Error("Type a line for it to say first."); }
+      const response = await fetch(`/backend/v1/admin/fm/voices/${take.id}/say`, { method: "POST", body: JSON.stringify({ text }), headers: { Authorization: authorization(), "Content-Type": "application/json" } });
+      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || "That couldn't be said.");
+      audio.src = URL.createObjectURL(await response.blob()); await audio.play().catch(() => {});
+      audio.addEventListener("ended", async () => { audio.src = await takeSound(take); }, { once: true });  // back to the take itself
+    }), save, button("Delete", async () => {
       await api(`/backend/v1/admin/fm/voices/takes/${take.id}`, { method: "DELETE" });
-      if (voiceTake?.id === take.id) { voiceTake = null; $("voice-take").hidden = true; }
-      voiceTakes();
+      takeSounds.delete(take.id); voiceTakes();
     }));
-    li.append(info, actions);
+    li.append(about, actions, audio);
     return li;
   }));
 }
+$("voice-takes-which").addEventListener("click", event => { const tab = event.target.closest("[data-which]"); if (tab) { voiceAll = tab.dataset.which === "all"; voiceTakes(); } });
 // The default voice model is saved as soon as it is picked; and every voice can be moved to it.
 $("ai-comfy-engine").addEventListener("change", async () => {
   const engine = $("ai-comfy-engine").value;
@@ -1891,43 +1920,22 @@ $("ai-comfy-engine-all").addEventListener("click", event => action(event.current
   notice(changed ? `${changed} voice${changed === 1 ? "" : "s"} now speak${changed === 1 ? "s" : ""} with ${fmAI.engines[engine].label}.` : "Every voice already uses it.");
   loadAI();
 }));
-function voiceShopClose() { $("voice-shop").hidden = true; voiceEdit = voiceTake = null; $("voice-audio").removeAttribute("src"); }
-async function voicePlay(path, options) {
-  const response = await fetch(path, { ...options, headers: { Authorization: authorization(), ...(options ? { "Content-Type": "application/json" } : {}) } });
-  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || "That couldn't be played.");
-  const audio = $("voice-audio");
-  if (audio.src) URL.revokeObjectURL(audio.src);
-  audio.src = URL.createObjectURL(await response.blob()); await audio.play().catch(() => {});
-}
+function voiceShopClose() { $("voice-shop").hidden = true; voiceEdit = null; for (const audio of $("voice-takes").querySelectorAll("audio")) audio.pause(); }
 $("voice-new").addEventListener("click", () => voiceShop(null));
 $("voice-cancel").addEventListener("click", voiceShopClose);
 $("voice-generate").addEventListener("click", event => action(event.currentTarget, async () => {
   if (voiceHow === "clone") return voiceClone();
-  setText("voice-take-title", "Your take");
   const description = $("voice-description").value.trim(), text = $("voice-text").value.trim();
   if (description.length < 10) { $("voice-description").focus(); throw new Error("Describe the voice first."); }
   const started = Date.now();
   const tick = setInterval(() => { $("voice-state").textContent = `Designing the voice… ${Math.round((Date.now() - started) / 1000)} s`; }, 500);
   try {
-    voiceTake = await api("/backend/v1/admin/fm/voices/take", { method: "POST", body: JSON.stringify({ description, engine: $("voice-engine").value, language: $("voice-language").value, of: voiceOf(), ...(text ? { text } : {}) }) });
-    $("voice-take").hidden = false; $("voice-generate").textContent = "Generate again"; voiceTakes();
-    $("voice-state").textContent = "Listen below. Change the description and generate again until you like it.";
-    await voicePlay(`/backend/v1/admin/fm/voices/${voiceTake.id}/audio?t=${Date.now()}`);
+    const take = await api("/backend/v1/admin/fm/voices/take", { method: "POST", body: JSON.stringify({ description, engine: $("voice-engine").value, language: $("voice-language").value, of: voiceOf(), ...(text ? { text } : {}) }) });
+    $("voice-generate").textContent = "Generate again";
+    $("voice-state").textContent = "It is the first take below. Change the description and generate again until you like one, then save it.";
+    voiceFresh = take.id; voiceAll = false; await voiceTakes(take.id);
   } catch (error) { $("voice-state").textContent = "That didn't work."; throw error; }
   finally { clearInterval(tick); }
-}));
-$("voice-say").addEventListener("click", event => action(event.currentTarget, async () => {
-  if (!voiceTake) throw new Error("Generate a take first.");
-  const text = $("voice-line").value.trim();
-  if (!text) { $("voice-line").focus(); throw new Error("Type a line first."); }
-  await voicePlay(`/backend/v1/admin/fm/voices/${voiceTake.id}/say`, { method: "POST", body: JSON.stringify({ text }) });
-}));
-$("voice-save").addEventListener("click", event => action(event.currentTarget, async () => {
-  if (!voiceTake) throw new Error("Generate a take first.");
-  const name = $("voice-name").value.trim();
-  if (!name) { $("voice-name").focus(); throw new Error("Give the voice a name."); }
-  const saved = await api("/backend/v1/admin/fm/voices/keep", { method: "POST", body: JSON.stringify({ take: voiceTake.id, name, ...(voiceEdit ? { into: voiceEdit.id } : voiceCast ? { cast: voiceCast } : {}) }) });
-  voiceShopClose(); await loadAI(); notice(`${saved.name} is saved.`);
 }));
 $("voice-save-name").addEventListener("click", event => action(event.currentTarget, async () => {
   const name = $("voice-name").value.trim();

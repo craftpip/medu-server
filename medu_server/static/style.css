@@ -757,8 +757,18 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .voice-steps { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
 .voice-take { display: grid; gap: 12px; margin-top: 16px; padding: 16px; border-radius: 14px; background: var(--raised); }
 .voice-take p { margin: 0; }
-.voice-history-head { margin: 18px 0 8px; }
-#voice-takes li.chosen { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.takes-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; }
+.takes { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.takes li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 16px; align-items: center; padding: 14px 16px; border-radius: 12px; background: var(--panel); border: 1px solid var(--border); }
+.takes li.new { border-color: var(--accent); }
+.takes .take-about { min-width: 0; }
+.takes .take-about b { display: block; }
+.takes .take-about p { margin: 2px 0 0; overflow-wrap: anywhere; }
+.takes .take-tag { display: inline-block; margin-right: 6px; padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--hover); }
+.takes .take-tag.fresh { background: var(--accent); color: var(--accent-contrast, #fff); }
+.takes audio { grid-column: 1 / -1; width: 100%; height: 40px; }
+.takes .row-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+@media (max-width: 720px) { .takes li { grid-template-columns: 1fr; } .takes .row-actions { justify-content: flex-start; } }
 .voice-take audio { width: 100%; }
 .voice-say { display: flex; gap: 10px; }
 .voice-say input { flex: 1; min-width: 0; }

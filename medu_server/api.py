@@ -819,17 +819,30 @@ def drop_takes(ai, of="", room=1):
 
 @router.get("/v1/admin/fm/voices/takes")
 async def fm_voice_takes(
-        request: Request, of: str = Query("", pattern=r"^([0-9a-f]{32}|[a-z]{0,20})$")):
+        request: Request, of: str = Query("", pattern=r"^([0-9a-f]{32}|[a-z]{0,20})$"),
+        everything: bool = Query(False, alias="all")):
     """The takes generated for a voice (`of`: its id, a ready-made RJ's key, or "" for a
-    new voice) and not saved, newest first (the last 30 are kept): each can be heard at
+    new voice) and not saved, newest first (the last 30 of each are kept); with `all`, the
+    takes of every voice. Each says where it came from (`of`, `from`), can be heard at
     `/v1/admin/fm/voices/{id}/audio` and kept with `/voices/keep`."""
     await who(request, admin=True)
     ai = request.app.state.ai
-    takes = [v for v in ai.settings()["voices"]
-             if v.get("draft") and v.get("ready") and v.get("of", "") == of]
+    voices = ai.settings()["voices"]
+    names = {v["id"]: v.get("name") for v in voices if not v.get("draft")}
+    takes = [v for v in voices if v.get("draft") and v.get("ready")
+             and (everything or v.get("of", "") == of)]
     takes.sort(key=lambda v: v.get("created") or 0, reverse=True)
-    return {"takes": [{**ai._voice_out(v), "language": v.get("language") or "English"}
-                      for v in takes], "kept": TAKES_KEPT}
+
+    def origin(take):
+        made_for = take.get("of", "")
+        if made_for in names:
+            return names[made_for]
+        if made_for in CAST:
+            return f"{CAST[made_for][0]} (ready-made)"
+        return "A new voice" if not made_for else "A voice since deleted"
+    return {"takes": [{**ai._voice_out(v), "language": v.get("language") or "English",
+                       "of": v.get("of", ""), "from": origin(v)} for v in takes],
+            "kept": TAKES_KEPT}
 
 
 @router.delete("/v1/admin/fm/voices/takes/{voice_id}", status_code=204)
