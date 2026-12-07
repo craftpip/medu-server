@@ -1655,6 +1655,19 @@ function voiceOptions(empty) {
   return [["", ready.length ? empty : "Make a voice first (AI & voices)"], ...ready.map(v => [v.id, v.name])];
 }
 let fmBeds = {};
+// An edit form opens inside the row being edited (a new one: at the top of its list), and
+// stays there when the list is drawn again.
+function shopPlace(shop, list, key) {
+  const host = key && [...list.children].find(li => li.dataset.key === key);
+  if (host) host.append(shop); else list.before(shop);
+  shop.dataset.at = key || ""; shop.dataset.list = list.id; shop.classList.add("inline");
+}
+function listDraw(list, shops, rows) {
+  const open = shops.map(id => $(id)).filter(shop => !shop.hidden && shop.dataset.list === list.id);
+  for (const shop of open) list.before(shop);  // out of the rows about to go
+  list.replaceChildren(...rows);
+  for (const shop of open) shopPlace(shop, list, shop.dataset.at);
+}
 async function loadAI() {
   fmAI = await api("/backend/v1/admin/fm/ai");
   fmBeds = (await api("/backend/v1/admin/fm/beds")).moods;
@@ -1672,8 +1685,8 @@ async function loadAI() {
     fillSelect($("voice-engine"), Object.entries(ai.engines).map(([k, e]) => [k, e.label]), "qwen");
     fillSelect($("voice-language"), languages, "English");
   }
-  $("fm-voices").replaceChildren(...ai.voices.map(voice => {
-    const li = el("li", "fm-voice");
+  listDraw($("fm-voices"), ["voice-shop"], ai.voices.map(voice => {
+    const li = el("li", "fm-voice"); li.dataset.key = voice.id;
     const info = el("div");
     info.append(el("b", "", voice.name), el("p", "faint small", `${ai.engines[voice.engine]?.label || voice.engine} · ${voice.description}`));
     if (!voice.ready) info.append(el("p", "small refresh-failed", voice.error || "Not made yet"));
@@ -1700,8 +1713,8 @@ async function loadAI() {
 // The ready-made RJ cast.
 async function loadCast() {
   const { cast } = await api("/backend/v1/admin/fm/voices/cast");
-  $("fm-cast").replaceChildren(...cast.map(c => {
-    const li = el("li", "fm-voice");
+  listDraw($("fm-cast"), ["voice-shop"], cast.map(c => {
+    const li = el("li", "fm-voice"); li.dataset.key = c.key;
     const info = el("div");
     info.append(el("b", "", `${c.name} · ${c.role}`), el("p", "faint small", c.description));
     const actions = el("div", "row-actions");
@@ -1709,7 +1722,7 @@ async function loadCast() {
     // Opens the workshop filled in with this RJ: nothing is made or saved until you say so.
     actions.append(button(c.voice_id ? "Edit" : "Add", () => {
       const made = c.voice_id && fmAI.voices.find(v => v.id === c.voice_id);
-      voiceShop(made || null);
+      voiceShop(made || null, made ? null : [$("fm-cast"), c.key]);
       if (!made) {
         voiceCast = c.key; voiceTakes();
         $("voice-form-title").textContent = `Add ${c.name} · ${c.role}`;
@@ -1827,7 +1840,8 @@ async function voiceClone() {
   voiceFresh = take.id; voiceAll = false; await voiceTakes(take.id);
   setText("voice-state", "It is the first take below. Type a line and press Say it to hear the clone speak; save it when it sounds right.");
 }
-function voiceShop(voice) {
+function voiceShop(voice, where) {
+  shopPlace($("voice-shop"), ...(where || [$("fm-voices"), voice?.id || ""]));
   voiceEdit = voice || null; voiceCast = ""; voiceAll = false; voiceFresh = "";
   $("voice-shop").hidden = false;
   $("voice-form-title").textContent = voice ? `Edit ${voice.name}` : "New voice";
@@ -1839,7 +1853,7 @@ function voiceShop(voice) {
   voiceMode("design"); voiceTakes(); $("voice-file").value = ""; $("voice-said").value = "";
   if (voice) setText("voice-state", "Generate to hear the change. The voice on air stays as it is until you save.");
   if (voice?.engine) { $("voice-engine").value = voice.engine; setText("voice-engine-about", fmAI?.engines?.[voice.engine]?.about || ""); }
-  $("voice-shop").scrollIntoView({ behavior: "smooth", block: "start" });
+  $("voice-shop").scrollIntoView({ behavior: "smooth", block: "nearest" });
   (voice ? $("voice-description") : $("voice-name")).focus();
 }
 // Every take generated is kept (the last 30 for each voice), each with its own player, to
@@ -1950,9 +1964,9 @@ let rjEdit = null;
 function rjList() {
   const ai = fmAI, rjs = ai.rjs || [];
   setHidden($("rjw-none"), rjs.length > 0);
-  $("fm-rjs").replaceChildren(...rjs.map(rj => {
+  listDraw($("fm-rjs"), ["rjw-shop"], rjs.map(rj => {
     const voice = ai.voices.find(v => v.id === rj.voice_id);
-    const li = el("li", "fm-voice");
+    const li = el("li", "fm-voice"); li.dataset.key = rj.id;
     const info = el("div");
     info.append(el("b", "", rj.name), el("p", "faint small", [ai.styles[rj.style] || rj.style, voice ? `voice: ${voice.name}` : "no voice yet", rj.language].join(" · ")));
     if (rj.persona) info.append(el("p", "small dim", rj.persona));
@@ -1988,6 +2002,7 @@ function rjVoiceAbout() {
   $("rjw-voice-play").disabled = !voice;
 }
 function rjShop(rj) {
+  shopPlace($("rjw-shop"), $("fm-rjs"), rj?.id || "");
   rjEdit = rj || null;
   const ai = fmAI;
   $("rjw-shop").hidden = false;
@@ -1999,7 +2014,7 @@ function rjShop(rj) {
   $("rjw-take").hidden = true; $("rjw-audio").removeAttribute("src");
   setText("rjw-state", "Takes from a few seconds to two minutes.");
   setText($("rjw-save"), rj ? "Save changes" : "Save RJ");
-  $("rjw-shop").scrollIntoView({ behavior: "smooth", block: "start" });
+  $("rjw-shop").scrollIntoView({ behavior: "smooth", block: "nearest" });
   $("rjw-name").focus();
 }
 function rjShopClose() { $("rjw-shop").hidden = true; rjEdit = null; $("rjw-audio").removeAttribute("src"); }
