@@ -77,9 +77,9 @@ function failLoading() {
 function emptyText(text) { $("empty").querySelector("p").textContent = text; $("empty").hidden = !text; }
 
 // ------------------------------------------------------------ Views (sidebar)
-const VIEWS = ["status", "discover", "fm", "devices", "data"];
+const VIEWS = ["status", "discover", "fm", "voices", "settings", "devices", "data"];
 // Pages only administrators see; everyone else is sent to Discover.
-const ADMIN_VIEWS = ["status", "fm", "devices"];
+const ADMIN_VIEWS = ["status", "fm", "voices", "settings", "devices"];
 // Each page has a real URL (/backend/status, /backend/discover…). Old #hash links still work.
 const LEGACY = { server: "status", discover: "discover", devices: "devices", data: "data" };
 function requested() {
@@ -109,6 +109,7 @@ function showView() {
   }
   if (!(view === "fm" && stationInPath()) && location.pathname !== `/backend/${view}`) history.replaceState(null, "", `/backend/${view}`);
   if (view === "fm" && user?.administrator) stationRoute();
+  if ((view === "voices" || view === "settings") && user?.administrator) loadAI().catch(error => notice(error.message, true));
 }
 document.addEventListener("click", event => {
   const link = event.target.closest('a[href^="/backend/"]');
@@ -1281,7 +1282,7 @@ async function fmSave() {
   const saved = await api(editing ? `/backend/v1/admin/fm/${editing.id}` : "/backend/v1/admin/fm",
     { method: editing ? "PUT" : "POST", body: JSON.stringify(body) });
   notice(editing ? `${saved.name}: saved.` : `${saved.name} is on air with ${saved.songs} ${saved.songs === 1 ? "song" : "songs"}.`);
-  if (stPage) { stPage.filled = false; await loadStations(); return; }
+  if (stPage) { stPage.station = saved; stPage.filled = false; if (desk && !desk.els.text?.value) desk = null; stationPageShow(); return; }
   // A new station: straight to its own page.
   $("fm-form").hidden = true; fmEditing = null;
   history.pushState(null, "", `/backend/fm/${saved.id}/show`); showView(); scrollTo(0, 0);
@@ -1335,6 +1336,7 @@ $("fm-search").addEventListener("input", fmFilter);
 $("fm-search").addEventListener("keydown", e => { if (e.key === "Escape") { e.target.value = ""; fmFilter(); } });
 async function loadStations() {
   clearTimeout(fmTimer);
+  if (stPage) return;  // a station's own page reads only that station
   fmAIReady = loadAI().catch(error => notice(error.message, true));
   let settings, live;
   try {
@@ -1346,7 +1348,6 @@ async function loadStations() {
   if (ends.length) fmTimer = setTimeout(() => { if (!document.querySelector('.view[data-view="fm"]').hidden && !document.hidden) loadStations(); }, Math.min(...ends) + 1000);
   $("fm-empty").hidden = settings.stations.length > 0;
   fmStations = settings.stations; fmOnAir = onAir; fmServerTime = settings.server_time;
-  if (stPage) stationPageShow();
   $("fm-search").closest(".fm-search").hidden = settings.stations.length < 2;
   $("fm-stations").replaceChildren(...settings.stations.map(station => {
     const li = el("li", "fm-station");
@@ -1391,7 +1392,6 @@ async function loadStations() {
 // moved into the tabs while the page is open; Save on any tab saves them all.
 let stPage = null;  // {id, tab, filled, station}
 const ST_TITLE = document.title;
-let stLiveTimer = null;
 function stationRoute() {
   const at = stationInPath();
   if (!at) { stationPageClose(); loadStations(); return; }
@@ -1400,11 +1400,18 @@ function stationRoute() {
   const view = $("st-page").closest(".view");
   view.classList.add("station-open"); $("st-page").hidden = false;
   stationTab();
-  if (stPage.station) stationLive(); else loadStations();
+  if (stPage.station) { stationLive(); return; }
+  // Only this station is read: quick, however many stations there are.
+  const page = stPage;
+  if (!fmAI) fmAIReady = loadAI().catch(error => notice(error.message, true));
+  api(`/backend/v1/admin/fm/${page.id}/rundown`).then(plan => {
+    if (stPage !== page) return;
+    page.station = plan.station; page.plan = plan; stationPageShow();
+  }, error => { notice(error.message, true); history.replaceState(null, "", "/backend/fm"); showView(); });
 }
 function stationPageClose() {
   if (!stPage) return;
-  stPage = null; clearInterval(stLiveTimer); clearTimeout(musicTimer); document.title = ST_TITLE;
+  stPage = null; desk = null; stationSocket(); clearTimeout(musicTimer); document.title = ST_TITLE;
   const view = $("st-page").closest(".view");
   view.classList.remove("station-open"); $("st-page").hidden = true;
   // The form's parts and the panels go back where they live.
@@ -1424,20 +1431,13 @@ $("st-tabs").addEventListener("click", event => {
 });
 // Called whenever the stations are read: the header always, the rest when first opened or saved.
 function stationPageShow() {
-  const station = fmStations.find(s => s.id === stPage.id);
-  if (!station) { notice("That station isn't there any more.", true); history.replaceState(null, "", "/backend/fm"); showView(); return; }
-  stPage.station = station;
+  const station = stPage.station;
   document.title = `${station.name} · MĒDU FM`;
   $("st-dial").textContent = station.frequency || "FM"; $("st-name").textContent = station.name;
   $("st-desc").textContent = station.description || ""; $("st-desc").hidden = !station.description;
   const order = station.songs === 1 ? "" : station.order === "in_order" ? " · in order" : " · shuffled";
   $("st-from").textContent = `${fmFrom(station)} · ${station.songs} ${station.songs === 1 ? "song" : "songs"}, ${duration(station.seconds)}${order}`;
-  const live = fmOnAir[station.id], now = live?.now;
-  $("st-live-badge").hidden = !now;
-  $("st-now").textContent = now ? now.item.Name : "Off air";
-  $("st-now-more").textContent = now ? (now.item.Artists || []).join(", ") : "No song of this station can be played.";
-  const actions = [];
-  if (now) actions.push(button("Listen", () => fmListen(station)));
+  const actions = [button("Listen", () => fmListen(station))];
   if (station.rj?.enabled) actions.push(button("Hear the RJ", async () => {
     notice("Writing and speaking a link…");
     const said = await api(`/backend/v1/admin/fm/${station.id}/sample`, { method: "POST", body: "{}" });
@@ -1445,8 +1445,9 @@ function stationPageShow() {
     await hear(said.audio, station.rj.name || "RJ", station.name);
   }));
   $("st-actions").replaceChildren(...actions);
-  const refreshes = fmRefreshLine(station, fmServerTime);
+  const refreshes = fmRefreshLine(station, Date.now() - (desk?.shift || 0));
   $("st-refresh").textContent = [refreshes, station.refresh_error && `The last refresh couldn't read everything: ${station.refresh_error}`].filter(Boolean).join(" · ");
+  stationLive();
   if (stPage.filled) return;
   stPage.filled = true;
   stationFill(station);
@@ -1464,24 +1465,16 @@ async function stationFill(station) {
   adStation = null; bedsStation = null;
   openStationAds($("st-spots"), station).catch(error => notice(error.message, true));
   openStationBeds($("st-beds"), station).catch(error => notice(error.message, true));
-  stationLive();
 }
-async function stationLive() {
-  const page = stPage, box = $("st-live");
-  clearInterval(stLiveTimer);
-  const read = async () => {
-    if (stPage !== page || document.hidden) return;
-    // Not while something is being typed or picked in it.
-    if (box.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
-    try { fmRenderStudio(box, page.station, await request(`/backend/v1/admin/fm/${page.id}/rundown`, {})); } catch { /* next time */ }
-  };
-  stLiveTimer = setInterval(read, 4000);
-  await read();
+function stationLive() {
+  if (!desk || desk.station.id !== stPage.id) deskBuild(stPage.station); else desk.station = stPage.station;
+  if (stPage.plan && !desk.plan) deskUpdate(stPage.plan);
+  stationSocket();
 }
 $("st-reread").addEventListener("click", () => action($("st-reread"), async () => {
   const saved = await api(`/backend/v1/admin/fm/${stPage.id}/refresh`, { method: "POST" });
   notice(`${saved.name}: ${saved.songs} ${saved.songs === 1 ? "song" : "songs"}.${saved.refresh_error ? ` Some couldn't be read again. ${saved.refresh_error}` : ""}`, Boolean(saved.refresh_error));
-  await loadStations();
+  stPage.station = saved; stationPageShow();
 }));
 $("st-delete").addEventListener("click", () => action($("st-delete"), async () => {
   const station = stPage.station;
@@ -1534,6 +1527,13 @@ async function loadAI() {
     if (!voice.ready) info.append(el("p", "small refresh-failed", voice.error || "Not made yet"));
     const actions = el("div", "row-actions");
     if (voice.ready) actions.append(button("Play", () => hear(`/backend/v1/admin/fm/voices/${voice.id}/audio`, voice.name, "Voice sample")));
+    actions.append(button("Copy & edit", async () => {
+      $("voice-name").value = `${voice.name} copy`; $("voice-description").value = voice.description || "";
+      if (voice.engine) $("voice-engine").value = voice.engine;
+      if (voice.language) $("voice-language").value = voice.language;
+      $("voice-form-title").textContent = `A new voice from ${voice.name}`; $("voice-clear").hidden = false;
+      $("voice-form-title").scrollIntoView({ behavior: "smooth", block: "start" }); $("voice-description").focus();
+    }));
     actions.append(button("Make again", async () => {
       notice(`Designing ${voice.name} again…`);
       await api(`/backend/v1/admin/fm/voices/${voice.id}`, { method: "PUT", body: JSON.stringify({ name: voice.name, description: voice.description, engine: voice.engine, language: voice.language || "English" }) });
@@ -1574,8 +1574,6 @@ function searchRows() {
   $("ai-search-key-label").textContent = provider === "navigator" ? "Navigator API key" : "Brave API key";
 }
 $("ai-search-provider").addEventListener("change", searchRows);
-$("fm-ai-open").addEventListener("click", () => { $("fm-ai").hidden = !$("fm-ai").hidden; });
-$("fm-ai-close").addEventListener("click", () => { $("fm-ai").hidden = true; });
 $("fm-spots-close").addEventListener("click", () => { $("fm-spots").hidden = true; adStation = null; });
 // A station's ads and news, in a panel that opens under its card.
 async function openStationAds(li, station) {
@@ -1587,7 +1585,7 @@ async function openStationAds(li, station) {
 async function loadStationAds() {
   if (!adStation) return;
   fmAdList = (await api(`/backend/v1/admin/fm/${adStation.id}/ads`)).ads;
-  renderAds(); adPoll();
+  adsSig = ""; adsRefresh(); deskPlay(); adPoll();
 }
 const adPath = (ad, rest = "") => `/backend/v1/admin/fm/${adStation.id}/ads/${ad.id}${rest}`;
 $("ai-save").addEventListener("click", event => action(event.currentTarget, async () => {
@@ -1626,8 +1624,13 @@ $("voice-create").addEventListener("click", event => action(event.currentTarget,
   if (!name) throw new Error("Give the voice a name.");
   notice(`Designing ${name}'s voice in ComfyUI…`);
   const voice = await api("/backend/v1/admin/fm/voices", { method: "POST", body: JSON.stringify({ name, engine: $("voice-engine").value, language: $("voice-language").value, description: $("voice-description").value.trim() }) });
-  $("voice-name").value = ""; await loadAI(); notice(`${voice.name} is ready. Press Play to hear them.`);
+  $("voice-name").value = ""; $("voice-form-title").textContent = "Create an RJ voice"; $("voice-clear").hidden = true;
+  await loadAI(); notice(`${voice.name} is ready. Press Play to hear them.`);
 }));
+
+$("voice-clear").addEventListener("click", () => {
+  $("voice-name").value = ""; $("voice-description").value = ""; $("voice-form-title").textContent = "Create an RJ voice"; $("voice-clear").hidden = true;
+});
 
 // The station form's radio jockey and ad breaks.
 function fmBreaksForm(station) {
@@ -1664,23 +1667,29 @@ function fmBreaksForm(station) {
 let musicTimer;
 async function stationMusic(station) {
   clearTimeout(musicTimer);
-  const actions = $("music-actions");
-  if (!station?.id) { $("music-state").textContent = "Save the station first, then make its music here."; actions.replaceChildren(); return; }
+  if (!station?.id) { $("music-state").textContent = "Save the station first, then make its jingles here."; $("music-actions").replaceChildren(); return; }
   const music = await api(`/backend/v1/admin/fm/${station.id}/music`);
+  musicShow(station, music);
+  if (music.making && fmEditing?.id === station.id && stSocket?.readyState !== 1) musicTimer = setTimeout(() => stationMusic(station).catch(() => {}), 2000);
+}
+let musicSig = "";
+function musicShow(station, music) {
+  if (!station || fmEditing?.id !== station.id) return;
+  const sig = station.id + JSON.stringify({ ...music, progress: music.progress?.stage });
+  if (sig === musicSig) return; musicSig = sig;
   const file = path => `/backend/v1/admin/fm/${station.id}/music/${path.split("/").pop()}`;
-  $("music-state").textContent = music.making || music.status === "making" ? "Making the music… a few minutes, mostly loading the music model."
+  $("music-state").textContent = music.making || music.status === "making" ? "Making the jingles…"
     : music.status === "ready" ? `${music.beds.length ? `${music.beds.length} generated bed, ` : ""}${music.jingles.length} jingles${music.error ? ` · last try: ${music.error}` : ""}`
-    : music.status === "failed" ? `Couldn't make it: ${music.error}` : "No jingles yet.";
+    : music.status === "failed" ? `Couldn't make them: ${music.error}` : "No jingles yet.";
   const items = [];
   (music.beds || []).forEach((bed, i) => items.push(button(`Bed ${i + 1}`, () => hear(file(bed), station.name, `Music bed ${i + 1}`))));
   (music.jingles || []).forEach((j, i) => items.push(button(`Jingle ${i + 1}`, () => hear(file(j.path), station.name, j.text))));
   if (!music.making) items.push(button(music.status === "ready" ? "Make new jingles" : "Make the jingles", async () => {
-    await api(`/backend/v1/admin/fm/${station.id}/music`, { method: "POST" }); notice("Making the station's music: a few minutes…"); stationMusic(station);
+    await api(`/backend/v1/admin/fm/${station.id}/music`, { method: "POST" }); notice("Making the station's jingles…"); musicSig = ""; stationMusic(station);
   }));
-  actions.replaceChildren(...items);
+  $("music-actions").replaceChildren(...items);
   $("music-state").parentElement.querySelector(".progress-line")?.remove();
   if (music.making) $("music-state").after(progressLine(music.progress, "Making the jingles"));
-  if (music.making && fmEditing?.id === station.id) musicTimer = setTimeout(() => stationMusic(station).catch(() => {}), 2000);
 }
 function breakFields() { $("rj-fields").hidden = !$("rj-on").checked; $("brk-fields").hidden = !$("brk-on").checked; }
 $("rj-on").addEventListener("change", breakFields); $("brk-on").addEventListener("change", breakFields);
@@ -1763,7 +1772,15 @@ setInterval(progressTick, 1000);
 let adTimer;
 function adPoll() {
   clearTimeout(adTimer);
+  if (stSocket?.readyState === 1) return;  // the socket brings the news
   if (adStation && !$("fm-spots").hidden && fmAdList.some(ad => ad.making)) adTimer = setTimeout(() => loadStationAds().catch(() => {}), 1500);
+}
+// The list is redrawn only when something in it changed.
+let adsSig = "";
+function adsRefresh() {
+  const sig = JSON.stringify(fmAdList.map(ad => ({ ...ad, progress: ad.progress?.stage, next_refresh: null })));
+  if (sig === adsSig && $("fm-spot-list").children.length) return;
+  adsSig = sig; renderAds();
 }
 function renderAds() {
   $("fm-spot-list").replaceChildren(...fmAdList.map(ad => {
@@ -1801,149 +1818,219 @@ function renderAds() {
   if (!fmAdList.length) $("fm-spot-list").append(el("li", "faint small", "No ads or news yet. Make the first one below."));
 }
 
-// A station's studio: what airs when, an hour or more ahead, and running it by hand. Skip
-// the item on air, put an ad, a jingle, a song or your own words on air, move or remove what
-// is coming. Everyone tuned in follows.
-function fmRenderStudio(box, station, plan) {
-  const shift = Date.now() - plan.server_time;  // server time to this computer's
-  const at = ms => new Date(ms + shift).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const studio = body => async () => {
-    fmRenderStudio(box, station, await api(`/backend/v1/admin/fm/${station.id}/studio`, { method: "POST", body: JSON.stringify(body) }));
+// The desk is built once when a station's page opens and never redrawn: only what changed
+// is updated (what is on air, the clock, the schedule's rows), fed by the station's socket.
+let desk = null;  // {station, plan, shift, sig, tab, els}
+function deskBuild(station) {
+  const box = $("st-live");
+  const hosts = [station.rj?.name, ...(station.rj?.cohosts || []).map(c => c.name)].filter(Boolean);
+  desk = { station, plan: null, shift: 0, sig: "", tab: "spots", els: {} };
+  const e = desk.els;
+  const card = (cls, title, hint) => { const c = el("section", `desk-card ${cls}`); if (title) c.append(el("h3", "", title)); if (hint) c.append(el("p", "faint small", hint)); return c; };
+  const choice = (label, caption, work, extra = "") => {
+    const b = el("button", `desk-choice ${extra}`); b.type = "button";
+    b.append(el("b", "", label), el("span", "", caption));
+    b.addEventListener("click", () => action(b, work)); return b;
   };
-  const entries = plan.entries, current = entries[0];
-  const titleOf = e => e.type === "song" ? `${e.title}${e.artist ? ` · ${e.artist}` : ""}` : e.type === "link" ? `RJ · ${e.label || "On air"}` : e.title;
-  const keepOpen = box.querySelector(".studio-desk details[open]")?.dataset.name;
-  const typed = box.querySelector(".studio-say textarea")?.value || "";
 
-  // The desk: what is on air, and what to put on air.
-  const desk = el("div", "studio-desk");
-  const air = el("div", "studio-air");
-  const left = current ? Math.max(0, (current.start + current.seconds * 1000 - plan.server_time) / 1000) : 0;
-  const who = plan.listeners === 1 ? "1 device listening" : `${plan.listeners || 0} devices listening`;
-  air.append(el("span", "studio-live", "On air"), el("b", "", current ? titleOf(current) : "Nothing"), el("span", "dim small", `${clock(left)} left · ${who}`));
-  const skip = button("Skip to the next", studio({ action: "skip" })); skip.classList.add("studio-skip");
-  air.append(skip);
-  desk.append(air);
-  const tools = el("div", "studio-tools");
-  const drawer = (name, label, fill) => {
-    const d = el("details", "studio-drawer"); d.dataset.name = name; d.open = keepOpen === name;
-    d.append(el("summary", "", label));
-    const inner = el("div", "studio-inner"); d.append(inner);
-    let filled = false;
-    const load = () => { if (!filled) { filled = true; fill(inner); } };
-    d.addEventListener("toggle", () => { if (d.open) { load(); for (const o of tools.querySelectorAll("details")) if (o !== d) o.open = false; } });
-    if (d.open) load();
-    tools.append(d);
-  };
-  drawer("ad", "Play an ad or news", async inner => {
-    const ads = (await api(`/backend/v1/admin/fm/${station.id}/ads`)).ads.filter(a => a.takes?.length || a.status === "ready");
-    if (!ads.length) { inner.append(el("p", "faint small", "This station has no ads ready. Make some on the Ads & news tab.")); return; }
-    for (const ad of ads) {
-      const row = el("div", "studio-pick");
-      row.append(el("span", "", `${ad.name} `), el("span", "faint small", `${ad.spot === "news" ? "news" : "ad"} · ${clock(ad.length || ad.seconds)}`));
-      row.append(button("Hear", () => hear(`/backend/v1/admin/fm/${station.id}/ads/${ad.id}/audio`, ad.name, station.name)));
-      row.append(button("Next", studio({ action: "play", what: "ad", ref: ad.id, when: "next" })), button("Now", studio({ action: "play", what: "ad", ref: ad.id, when: "now" })));
-      inner.append(row);
+  // On air now.
+  const now = card("desk-now");
+  e.title = el("b", "desk-title", "…"); e.artist = el("span", "dim desk-artist");
+  e.bar = el("div", "desk-bar"); e.fill = el("span"); e.bar.append(e.fill);
+  e.at = el("span", ""); e.left = el("span", ""); const times = el("div", "desk-times"); times.append(e.at, e.left);
+  e.listeners = el("span", "desk-listeners");
+  const head = el("div", "desk-head"); head.append(el("span", "studio-live", "On air"), e.listeners);
+  e.next = el("p", "faint small desk-next");
+  now.append(head, e.title, e.artist, e.bar, times, e.next, choice("Skip to the next", "Ends what is on air and moves on", () => deskAct({ action: "skip" }), "dark"));
+
+  // The microphone.
+  const mic = card("desk-mic", "Microphone", station.rj?.enabled ? "Type it and the hosts say it, word for word." : "This station has no RJ yet: set one up under Hosts & show.");
+  if (station.rj?.enabled) {
+    e.text = el("textarea"); e.text.rows = 3; e.text.maxLength = 2000;
+    e.text.placeholder = hosts.length > 1 ? `${hosts[0]}: Big news, everyone!\n${hosts[1]}: Wait, what?` : "Big news, everyone! Tonight at nine…";
+    if (hosts.length > 1) {
+      const who = el("div", "desk-hosts"); who.append(el("span", "faint small", "Who speaks:"));
+      for (const name of hosts) {
+        const chip = el("button", "chip", name); chip.type = "button";
+        chip.addEventListener("click", () => { const t = e.text; t.value += `${t.value && !t.value.endsWith("\n") ? "\n" : ""}${name}: `; t.focus(); });
+        who.append(chip);
+      }
+      mic.append(who);
     }
-  });
-  drawer("jingle", "Play a jingle", async inner => {
-    const music = await api(`/backend/v1/admin/fm/${station.id}/music`);
-    if (!(music.jingles || []).length) { inner.append(el("p", "faint small", "This station has no jingles yet. Make them on the Music & jingles tab.")); return; }
-    music.jingles.forEach((j, n) => {
-      const row = el("div", "studio-pick");
-      row.append(el("span", "", `"${j.text}"`), el("span", ""));
-      row.append(button("Hear", () => hear(`/backend/v1/admin/fm/${station.id}/music/${j.path.split("/").pop()}`, "Jingle", station.name)));
-      row.append(button("Next", studio({ action: "play", what: "jingle", ref: String(n), when: "next" })), button("Now", studio({ action: "play", what: "jingle", ref: String(n), when: "now" })));
-      inner.append(row);
-    });
-  });
-  drawer("song", "Play a song", inner => {
-    const input = el("input"); input.type = "search"; input.placeholder = "Find a song: title or artist"; input.setAttribute("aria-label", "Find a song");
-    const found = el("div", "studio-found");
-    let timer;
-    input.addEventListener("input", () => {
-      clearTimeout(timer);
-      timer = setTimeout(async () => {
-        const term = input.value.trim();
-        if (term.length < 2) { found.replaceChildren(); return; }
-        const page = await request(fmSearchPath("song", term), {}).catch(() => ({ Items: [] }));
-        if (input.value.trim() !== term) return;
-        found.replaceChildren(...(page.Items || []).map(song => {
-          const row = el("div", "studio-pick");
-          row.append(el("span", "", song.Name), el("span", "faint small", `${(song.Artists || []).join(", ")} · ${clock((song.RunTimeTicks || 0) / 1e7)}`), el("span", ""));
-          row.append(button("Next", studio({ action: "play", what: "song", ref: song.Id, when: "next" })), button("Now", studio({ action: "play", what: "song", ref: song.Id, when: "now" })));
-          return row;
-        }));
-        if (!found.children.length) found.append(el("p", "faint small", "No song found."));
-      }, 300);
-    });
-    inner.append(input, found);
-  });
-  if (station.rj?.enabled) drawer("say", "Say something", inner => {
-    inner.classList.add("studio-say");
-    const text = el("textarea"); text.rows = 3; text.maxLength = 2000; text.value = typed;
-    const hosts = [station.rj.name, ...(station.rj.cohosts || []).map(c => c.name)].filter(Boolean);
-    text.placeholder = hosts.length > 1 ? `${hosts[0]}: Big news, everyone!\n${hosts[1]}: Wait, what?` : "Big news, everyone! Tonight at nine…";
-    inner.append(el("p", "faint small", hosts.length > 1 ? `Spoken exactly as written, over the station's music. Start a line with a host's name (${hosts.join(", ")}) to say who speaks it.` : "Spoken exactly as written, over the station's music."), text);
-    const row = el("div", "row-actions");
-    const go = when => async () => {
-      if (!text.value.trim()) throw new Error("Write what to say first.");
-      notice("Speaking it… this takes up to a minute.");
-      const body = { action: "play", what: "say", text: text.value, when };
-      text.value = "";
-      try { await studio(body)(); notice("It's on the schedule."); } catch (error) { text.value = body.text; throw error; }
+    const say = when => async () => {
+      const text = e.text.value.trim();
+      if (!text) { e.text.focus(); throw new Error("Type what to say first."); }
+      e.micState.replaceChildren(progressLine(null, "The hosts are saying it"));
+      try { await deskAct({ action: "play", what: "say", text, when }); e.text.value = ""; notice(when === "next" ? "It plays when this song ends." : "On air in a few seconds."); }
+      finally { e.micState.replaceChildren(); }
     };
-    row.append(button("Say it next", () => go("next")()), button("Say it now", () => go("now")()));
-    inner.append(row);
-  });
-  desk.append(tools);
+    e.micState = el("div", "");
+    const row = el("div", "desk-choices");
+    row.append(choice("Over the song", "The song dips under the hosts, then carries on", say("over"), "dark"),
+      choice("After this song", "Waits for the song to end", say("next")),
+      choice("Cut in now", "Stops the song and says it", say("now")));
+    mic.append(e.text, e.micState, row);
+  }
 
-  // What is coming.
-  const list = el("ol", "rundown");
+  // Put something on air.
+  const play = card("desk-play", "Put on air");
+  const tabs = el("div", "desk-tabs");
+  for (const [key, label] of [["spots", "Ads & news"], ["jingles", "Jingles"], ["song", "A song"]]) {
+    const t = el("button", "", label); t.type = "button"; t.dataset.tab = key;
+    t.addEventListener("click", () => { desk.tab = key; desk.playSig = ""; deskPlay(); });
+    tabs.append(t);
+  }
+  e.tabs = tabs; e.list = el("div", "desk-list");
+  e.search = el("input"); e.search.type = "search"; e.search.placeholder = "Find a song: title or artist"; e.search.setAttribute("aria-label", "Find a song"); e.search.hidden = true;
+  let timer;
+  e.search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(deskSongs, 300); });
+  play.append(tabs, e.search, e.list);
+
+  const left = el("div", "desk"); left.append(now, mic, play);
+  e.summary = el("p", "small dim"); e.rundown = el("ol", "rundown");
+  const right = el("div", "desk-schedule"); right.append(e.summary, e.rundown);
+  box.replaceChildren(left, right);
+  deskPlay();
+}
+async function deskAct(body) {
+  deskUpdate(await api(`/backend/v1/admin/fm/${desk.station.id}/studio`, { method: "POST", body: JSON.stringify(body) }));
+}
+const deskTitle = e => e.type === "song" ? e.title : e.type === "link" ? `${desk.station.rj?.name || "RJ"} · ${e.label || "On air"}` : e.title;
+// The rows to put on air, each with Next and Now.
+function deskRow(title, note, hearIt, ref) {
+  const row = el("div", "studio-pick");
+  row.append(el("span", "", title), el("span", "faint small", note || ""));
+  row.append(hearIt ? button("Hear", hearIt) : el("span", ""));
+  row.append(button("Next", () => deskAct({ action: "play", ...ref, when: "next" })), button("Now", () => deskAct({ action: "play", ...ref, when: "now" })));
+  return row;
+}
+function deskPlay() {
+  if (!desk) return;
+  const e = desk.els, station = desk.station;
+  for (const t of e.tabs.children) t.setAttribute("aria-selected", String(t.dataset.tab === desk.tab));
+  e.search.hidden = desk.tab !== "song";
+  if (desk.tab === "song") { if (desk.playSig !== "song") { desk.playSig = "song"; e.list.replaceChildren(el("p", "faint small", "Search your library, then play a song next or now.")); deskSongs(); } return; }
+  if (desk.tab === "spots") {
+    const ready = fmAdList.filter(a => a.takes?.length);
+    const sig = "spots" + JSON.stringify(ready.map(a => [a.id, a.name, a.length]));
+    if (sig === desk.playSig) return; desk.playSig = sig;
+    e.list.replaceChildren(...ready.map(ad => deskRow(ad.name, `${ad.spot === "news" ? "news" : "ad"} · ${clock(ad.length || 0)}`,
+      () => hear(`/backend/v1/admin/fm/${station.id}/ads/${ad.id}/audio`, ad.name, station.name), { what: "ad", ref: ad.id })));
+    if (!ready.length) e.list.append(el("p", "faint small", "Nothing ready yet. Make ads and news on the Ads & news tab."));
+    return;
+  }
+  const jingles = desk.music?.jingles || [];
+  const sig = "jingles" + JSON.stringify(jingles);
+  if (sig === desk.playSig) return; desk.playSig = sig;
+  e.list.replaceChildren(...jingles.map((j, n) => deskRow(`"${j.text}"`, "", () => hear(`/backend/v1/admin/fm/${station.id}/music/${j.path.split("/").pop()}`, "Jingle", station.name), { what: "jingle", ref: String(n) })));
+  if (!jingles.length) e.list.append(el("p", "faint small", "No jingles yet. Make them on the Music & jingles tab."));
+}
+async function deskSongs() {
+  const e = desk.els, term = e.search.value.trim();
+  if (term.length < 2) return;
+  const page = await request(fmSearchPath("song", term), {}).catch(() => ({ Items: [] }));
+  if (!desk || desk.tab !== "song" || e.search.value.trim() !== term) return;
+  e.list.replaceChildren(...(page.Items || []).map(song => deskRow(song.Name, `${(song.Artists || []).join(", ")} · ${clock((song.RunTimeTicks || 0) / 1e7)}`, null, { what: "song", ref: song.Id })));
+  if (!e.list.children.length) e.list.append(el("p", "faint small", "No song found."));
+}
+// New facts from the server: the schedule's rows are redrawn only if they changed.
+function deskUpdate(plan) {
+  if (!desk) return;
+  desk.plan = plan; desk.shift = Date.now() - plan.server_time;
+  const sig = JSON.stringify(plan.entries.map(e => [e.id, Math.round(e.start / 1000), e.seconds, e.status, e.text, e.error, e.progress?.stage, e.title]));
+  if (sig !== desk.sig) { desk.sig = sig; deskSchedule(); }
+  deskTick();
+}
+function deskSchedule() {
+  const { plan, station, els } = desk, entries = plan.entries;
+  const at = ms => new Date(ms + desk.shift).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const songs = entries.filter(e => e.type === "song").length, links = entries.filter(e => e.type === "link").length, ads = entries.filter(e => e.type === "ad").length;
   const end = entries.length ? entries.at(-1).start + entries.at(-1).seconds * 1000 : plan.server_time;
-  const upcoming = entries.slice(1);
+  els.summary.textContent = `Planned until ${at(end)}: ${songs} songs, ${links} RJ links, ${ads} ads and jingles. Links are written and spoken about 20 minutes before they air, while someone is listening.`;
   const controls = (entry, n) => {
     const box = el("span", "rd-ctl");
-    if (n < 0) return box;  // on air: Skip is on the desk
     const ref = { item: entry.id, start: entry.start };
-    const up = act("chevron-right", "Earlier", studio({ action: "move", ...ref, by: -1 }), "rd-up");
-    const down = act("chevron-right", "Later", studio({ action: "move", ...ref, by: 1 }), "rd-down");
-    up.disabled = n === 0; down.disabled = n === upcoming.length - 1;
-    box.append(up, down, act("x", "Take off the schedule", studio({ action: "remove", ...ref })));
+    const up = act("chevron-right", "Earlier", () => deskAct({ action: "move", ...ref, by: -1 }), "rd-up");
+    const down = act("chevron-right", "Later", () => deskAct({ action: "move", ...ref, by: 1 }), "rd-down");
+    up.disabled = n <= 1; down.disabled = n === entries.length - 1 || n === 0;
+    const off = act("x", "Take off", () => deskAct({ action: "remove", ...ref })); off.disabled = n === 0;
+    box.append(up, down, off);
     return box;
   };
-  let group = null, groupKind = "";
-  entries.forEach((entry, i) => {
-    const n = i - 1;
+  const top = els.rundown.scrollTop;
+  let group = null, kind = "";
+  const nodes = [];
+  entries.forEach((entry, n) => {
     if (entry.type === "link") {
       group = null;
-      const link = el("li", `rd-link ${entry.status}`);
-      const status = { planned: "to be written", making: "being written and spoken…", ready: "ready", failed: "failed: music instead" }[entry.status] || entry.status;
-      const head = el("div", `rd-row${i === 0 ? " now" : ""}`);
-      head.append(el("span", "rd-time", at(entry.start)), el("b", "", titleOf(entry)), el("span", "faint small", `${clock(entry.seconds)} · ${status}`));
-      const play = entry.status === "ready" ? button("Hear", () => hear(`/Audio/${entry.id}/stream`, titleOf(entry), station.name)) : el("span", "");
-      head.append(play, controls(entry, n));
+      const link = el("li", `rd-link ${entry.status}`); link.dataset.start = entry.start; link.dataset.end = entry.start + entry.seconds * 1000;
+      const status = { planned: "to be written", making: "being made", ready: "ready", failed: "failed: music instead" }[entry.status] || entry.status;
+      const head = el("div", "rd-row");
+      head.append(el("span", "rd-time", at(entry.start)), el("b", "", deskTitle(entry)), el("span", "faint small", `${clock(entry.seconds)} · ${status}`));
+      head.append(entry.status === "ready" ? button("Hear", () => hear(`/Audio/${entry.id}/stream`, deskTitle(entry), station.name)) : el("span", ""), controls(entry, n));
       link.append(head);
       if (entry.status === "making") link.append(progressLine(entry.progress, "Being written and spoken"));
       if (entry.text) link.append(el("p", "small rd-text", `"${entry.text}"`));
       if (entry.error) link.append(el("p", "small refresh-failed", entry.error));
-      list.append(link); return;
+      nodes.push(link); return;
     }
-    if (!group || groupKind !== entry.type) {
-      groupKind = entry.type;
+    if (!group || kind !== entry.type) {
+      kind = entry.type;
       group = el("li", entry.type === "ad" ? "rd-brk" : "rd-run");
       group.append(el("p", "rd-head", entry.type === "ad" ? `Break · ${at(entry.start)}` : "Songs"));
-      list.append(group);
+      nodes.push(group);
     }
-    const row = el("div", `rd-row${i === 0 ? " now" : ""}`);
-    row.append(el("span", "rd-time", at(entry.start)), el("span", "rd-title", titleOf(entry)), el("span", "faint small", clock(entry.seconds)));
+    const row = el("div", "rd-row"); row.dataset.start = entry.start; row.dataset.end = entry.start + entry.seconds * 1000;
+    const title = el("span", "rd-title", entry.type === "song" ? `${entry.title}${entry.artist ? ` · ${entry.artist}` : ""}` : entry.title);
+    if (entry.resumed) title.append(el("span", "faint small", "  carries on"));
+    row.append(el("span", "rd-time", at(entry.start)), title, el("span", "faint small", clock(entry.seconds)));
     row.append(entry.type === "ad" ? button("Hear", () => hear(`/Audio/${entry.id}/stream`, entry.title, station.name)) : el("span", ""), controls(entry, n));
     group.append(row);
   });
-  const top = list.scrollTop = box.querySelector(".rundown")?.scrollTop || 0;
-  box.replaceChildren(desk, el("p", "small dim", `Planned until ${at(end)}: ${songs} songs, ${links} RJ links, ${ads} ads and jingles. Links are written and spoken about 20 minutes before they air, while someone is listening. What you change here plays on every device tuned in.`), list);
-  list.scrollTop = top;
+  els.rundown.replaceChildren(...nodes);
+  els.rundown.scrollTop = top;
+}
+// Every second: the clock of what is on air, by this computer's clock since the last news.
+function deskTick() {
+  if (!desk?.plan) return;
+  const { plan, els } = desk, now = Date.now() - desk.shift, entries = plan.entries;
+  let i = entries.findIndex(e => now < e.start + e.seconds * 1000);
+  if (i < 0) i = entries.length - 1;
+  const current = entries[i], next = entries[i + 1];
+  if (!current) return;
+  const into = Math.max(0, (now - current.start) / 1000), left = Math.max(0, current.seconds - into);
+  const title = deskTitle(current);
+  if (els.title.textContent !== title) els.title.textContent = title;
+  els.artist.textContent = current.type === "song" ? current.artist || "" : current.type === "ad" ? "Ad break" : "The hosts are talking";
+  els.fill.style.width = `${Math.min(100, 100 * into / Math.max(1, current.seconds))}%`;
+  els.at.textContent = clock(into); els.left.textContent = `-${clock(left)}`;
+  els.listeners.textContent = plan.listeners === 1 ? "1 device listening" : `${plan.listeners || 0} devices listening`;
+  $("st-now").textContent = title; $("st-now-more").textContent = els.artist.textContent;
+  els.next.textContent = next ? `Next: ${deskTitle(next)}${next.type === "song" && next.artist ? ` · ${next.artist}` : ""}` : "";
+  for (const row of els.rundown.querySelectorAll("[data-start]")) {
+    const on = now >= Number(row.dataset.start) && now < Number(row.dataset.end);
+    row.classList.toggle("now", on); row.classList.toggle("done", now >= Number(row.dataset.end));
+  }
+}
+setInterval(deskTick, 1000);
+
+// The station's socket: the schedule, its ads and its music, sent whenever they change.
+let stSocket = null, stSocketFor = "";
+function stationSocket() {
+  const id = stPage?.id || "";
+  if (stSocketFor === id && stSocket && stSocket.readyState <= 1) return;
+  if (stSocket) { stSocket.onclose = null; stSocket.close(); stSocket = null; }
+  stSocketFor = id;
+  if (!id) return;
+  const ws = stSocket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/backend/v1/admin/fm/${id}/socket?ApiKey=${encodeURIComponent(token)}`);
+  ws.onmessage = event => {
+    if (stPage?.id !== id) return;
+    const message = JSON.parse(event.data);
+    if (message.type === "rundown") deskUpdate(message.data);
+    if (message.type === "ads") { fmAdList = message.data.ads; adsRefresh(); deskPlay(); }
+    if (message.type === "music") { if (desk) desk.music = message.data; deskPlay(); musicShow(stPage.station, message.data); }
+  };
+  ws.onclose = () => { if (stSocket === ws) { stSocket = null; setTimeout(() => { if (stPage?.id === id) stationSocket(); }, 2000); } };
 }
 
 // ------------------------------------------------------------ Talk-over music (bed library)

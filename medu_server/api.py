@@ -1,10 +1,11 @@
+import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, Request, WebSocket
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -135,7 +136,7 @@ async def who(request, *, admin=False):
 
 # The dashboard's pages each have a real URL; they all load the same page, which shows
 # the one in the address bar.
-DASHBOARD_PAGES = ("status", "discover", "fm", "devices", "data")
+DASHBOARD_PAGES = ("status", "discover", "fm", "voices", "settings", "devices", "data")
 
 
 @router.get("/", include_in_schema=False)
@@ -1052,6 +1053,46 @@ async def fm_delete(request: Request, station_id: str = FM_ID):
     request.app.state.fm.delete(station_id)
 
 
+@router.websocket("/v1/admin/fm/{station_id}/socket")
+async def fm_socket(websocket: WebSocket, station_id: str):
+    """A station's studio, live: pushes `{"type": "rundown" | "ads" | "music", "data": …}`
+    (the same as the GETs) on connect and whenever one changes. Administrators only."""
+    state = websocket.app.state
+    try:
+        identity = await state.jellyfin.identity(websocket, admin=True)
+        state.fm._row(station_id)
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+
+    def plain(value):  # without the clocks that move by themselves
+        if isinstance(value, dict):
+            return {k: plain(v) for k, v in value.items() if k not in ("now", "next_refresh")}
+        return [plain(v) for v in value] if isinstance(value, list) else value
+
+    seen = {}
+    try:
+        while True:
+            fresh = {"rundown": await state.fm.pulse(station_id),
+                     "ads": plain(state.breaks.ads(station_id)),
+                     "music": plain(state.breaks.music(station_id))}
+            for name, value in fresh.items():
+                if seen.get(name) == value:
+                    continue
+                seen[name] = value
+                data = (await state.fm.rundown(identity, station_id) if name == "rundown"
+                        else {"ads": state.breaks.ads(station_id)} if name == "ads"
+                        else state.breaks.music(station_id))
+                await websocket.send_json({"type": name, "data": data})
+            try:  # a second's wait, ended at once if the page goes away
+                await asyncio.wait_for(websocket.receive_text(), 1.0)
+            except asyncio.TimeoutError:
+                pass
+    except (WebSocketDisconnect, RuntimeError, HTTPException):
+        pass
+
+
 class StudioAction(Input):
     action: Literal["skip", "remove", "move", "play"]
     item: str | None = Field(None, max_length=64)
@@ -1060,7 +1101,7 @@ class StudioAction(Input):
     what: Literal["ad", "jingle", "song", "say"] | None = None
     ref: str | None = Field(None, max_length=64)
     text: str = Field("", max_length=2000)
-    when: Literal["next", "now"] = "next"
+    when: Literal["next", "now", "over"] = "next"
 
 
 @router.post("/v1/admin/fm/{station_id}/studio")

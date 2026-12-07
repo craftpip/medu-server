@@ -691,3 +691,50 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 /* The schedule's row buttons sit at the right edge: their tips open leftwards, inside the page. */
 .rd-ctl .act[data-tip]:hover::after { left: auto; right: 0; translate: none; }
 .st-page .fm-rundown > .rundown { overflow: visible; }
+
+/* The desk: now playing, the microphone, and what to put on air. Never redrawn. */
+.st-page .fm-rundown { grid-template-rows: auto; }
+.desk { display: grid; gap: 14px; position: sticky; top: 16px; align-self: start; max-height: calc(100vh - 32px); overflow: auto; }
+.desk-schedule { display: grid; gap: 10px; min-width: 0; align-content: start; }
+.desk-schedule > p { margin: 0; }
+.desk-card { display: grid; gap: 10px; padding: 18px; border-radius: 20px; background: var(--panel); border: 1px solid var(--border); }
+.desk-card h3 { margin: 0; font-size: 15px; }
+.desk-card > p { margin: -6px 0 0; }
+.desk-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.desk-listeners { font-size: 12.5px; color: var(--dim); }
+.desk-title { font-size: 22px; line-height: 1.25; overflow-wrap: anywhere; }
+.desk-artist { margin-top: -6px; min-height: 1.2em; }
+.desk-bar { height: 6px; border-radius: 6px; background: var(--track); overflow: hidden; }
+.desk-bar span { display: block; height: 100%; width: 0; border-radius: 6px; background: var(--accent); transition: width 1s linear; }
+.desk-times { display: flex; justify-content: space-between; font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; margin-top: -6px; }
+.desk-next { margin: 0 !important; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.desk-choices { display: grid; gap: 8px; }
+.desk-choice { display: grid; gap: 1px; text-align: left; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--border2); background: transparent; color: var(--text); cursor: pointer; width: 100%; justify-items: start; }
+.desk-choice b { font-size: 14px; }
+.desk-choice span { font-size: 12.5px; color: var(--dim); font-weight: 400; }
+.desk-choice:hover:not(:disabled) { background: var(--hover); }
+.desk-choice.dark { background: var(--text); color: var(--bg); border-color: var(--text); }
+.desk-choice.dark span { color: color-mix(in srgb, var(--bg) 70%, transparent); }
+.desk-choice.dark:hover:not(:disabled) { background: var(--text); opacity: .9; }
+.desk-choice:disabled { opacity: .5; cursor: progress; }
+.desk-mic textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+.desk-hosts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.desk-hosts .chip { border: 1px solid var(--border2); border-radius: 999px; padding: 3px 12px; font-size: 13px; background: transparent; color: inherit; cursor: pointer; }
+.desk-hosts .chip:hover { background: var(--hover); }
+.desk-tabs { display: flex; gap: 4px; padding: 4px; border-radius: 12px; background: var(--raised); }
+.desk-tabs button { flex: 1; padding: 7px 8px; border: 0; border-radius: 9px; background: transparent; color: var(--dim); font-weight: 600; font-size: 13px; cursor: pointer; }
+.desk-tabs button[aria-selected="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 3px #0002; }
+.desk-play input[type=search] { width: 100%; box-sizing: border-box; }
+.desk-list { display: grid; gap: 2px; max-height: 280px; overflow: auto; }
+.desk-list .studio-pick { grid-template-columns: minmax(0, 1fr) auto auto auto; }
+.desk-list .studio-pick > span:nth-child(2) { grid-column: 1; grid-row: 2; margin-top: -4px; }
+.desk-list .studio-pick > span:first-child { grid-row: 1; font-weight: 500; }
+.rundown .done { display: none; }
+.rundown li:not(:has([data-start]:not(.done))):not([data-start]) { display: none; }
+.rundown .rd-row.now, .rundown li.now > .rd-row { font-weight: 650; color: var(--accent-ink); }
+.rundown li.rd-link.now { box-shadow: 0 0 0 2px var(--accent); }
+.btn-link { display: inline-flex; align-items: center; gap: 8px; text-decoration: none; }
+@media (max-width: 980px) { .desk { position: static; max-height: none; } }
+.btn-link { padding: 9px 16px; border-radius: 999px; border: 1px solid var(--border2); font-size: 13.5px; font-weight: 600; }
+.btn-link svg { width: 16px; height: 16px; }
+.st-page .rundown { max-height: none; overflow: visible; }

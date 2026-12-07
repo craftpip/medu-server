@@ -425,6 +425,56 @@ def produce(ffmpeg, voice_pcm, path, seconds=None, tempo=1.0, bed=None, sting=No
     return path
 
 
+OVER_LEAD, OVER_TAIL = 1.0, 1.4
+
+
+def talk_over(ffmpeg, voice_pcm, song, path, at):
+    """The hosts talking over a song: the song from `at` seconds in, at its own loudness,
+    dipping under the voices (PCM) and coming back up after them. Returns how long it is."""
+    total = OVER_LEAD + length_of(voice_pcm) + OVER_TAIL
+    delay = int(OVER_LEAD * 1000)
+    stereo = f"aformat=sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
+    # The song comes down half a second before the first word and back up over a
+    # second after the last: a fixed dip (to about a quarter), so it never pumps.
+    down, up = OVER_LEAD - 0.5, OVER_LEAD + length_of(voice_pcm)
+    dip = (f"volume=eval=frame:volume='1-0.76*clip((t-{down:.3f})/0.5,0,1)"
+           f"*clip(({up + 1.0:.3f}-t)/1.0,0,1)'")
+    graph = (f"[0:a]{VOICE_CHAIN},loudnorm=I=-13:TP=-1.5:LRA=9,{stereo},adelay={delay}|{delay},"
+             f"apad=whole_dur={total + 1:.3f}[v];[1:a]{stereo},{dip}[s];"
+             f"[s][v]amix=inputs=2:normalize=0:duration=first,atrim=0:{total:.3f},"
+             "alimiter=limit=0.97:level=false[out]")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".part")
+    run = subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "s16le", "-ar", str(SAMPLE_RATE),
+                          "-ac", "1", "-i", "pipe:0", "-ss", f"{at:.3f}", "-t",
+                          f"{total + 0.5:.3f}", "-vn", "-i", str(song), "-filter_complex", graph,
+                          "-map", "[out]",
+                          "-ar", str(SAMPLE_RATE), "-ac", "2", "-b:a", "256k", "-t",
+                          f"{total:.3f}", "-f", "mp3", str(partial)],
+                         input=voice_pcm, capture_output=True, timeout=120)
+    if run.returncode:
+        partial.unlink(missing_ok=True)
+        raise HTTPException(500, "That couldn't be mixed over the song: "
+                            + run.stderr.decode(errors="replace")[-300:])
+    partial.replace(path)
+    return total
+
+
+def rest_of(ffmpeg, song, path, at):
+    """A song from `at` seconds in to its end, as an MP3 at `path`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".part")
+    run = subprocess.run([ffmpeg, "-v", "error", "-y", "-ss", f"{at:.3f}", "-i", str(song),
+                          "-vn", "-map_metadata", "-1", "-ar", str(SAMPLE_RATE), "-ac", "2",
+                          "-b:a", "256k", "-f", "mp3", str(partial)],
+                         capture_output=True, timeout=600)
+    if run.returncode:
+        partial.unlink(missing_ok=True)
+        raise HTTPException(500, "The rest of the song couldn't be read.")
+    partial.replace(path)
+    return path
+
+
 def sting_lead(ffmpeg, sting=None):
     """Seconds of music around the voices in a link with a bed: before them (the bed alone,
     or the `sting` a file) and after them."""
@@ -1208,19 +1258,23 @@ class AI:
                 "person says. No stage directions, sound effects, emojis or quotation marks "
                 "around it.")
 
-    async def render(self, voice, text, path, seconds=None, language="English",
-                     style="classic", bed=None, sting=None, voices=None, bed_at=0.0):
-        """Speak `text` in `voice` into an MP3 at `path`, over a music `bed` (after a
-        `sting`) if given; `voices` {name: voice}: `text` is a script for several hosts
-        ("Name: line" a line). With `seconds`, fitted to exactly that long. Returns (how
-        long the voices took, whether it was made: it isn't when too long for `seconds`)."""
+    async def voices_pcm(self, voice, text, language="English", style="classic", voices=None):
+        """`text` spoken (a script for several `voices`, or `voice` alone), as PCM."""
         if voices and len(voices) > 1:
             lines = script_lines(text, list(voices))
             pcm = await self.dialogue(voices, lines, language)
         else:
             audio = await self.speak(voice, text, language, style)
             pcm = await asyncio.to_thread(decode, self.ffmpeg, audio)
-        pcm = await asyncio.to_thread(trimmed, self.ffmpeg, pcm)
+        return await asyncio.to_thread(trimmed, self.ffmpeg, pcm)
+
+    async def render(self, voice, text, path, seconds=None, language="English",
+                     style="classic", bed=None, sting=None, voices=None, bed_at=0.0):
+        """Speak `text` in `voice` into an MP3 at `path`, over a music `bed` (after a
+        `sting`) if given; `voices` {name: voice}: `text` is a script for several hosts
+        ("Name: line" a line). With `seconds`, fitted to exactly that long. Returns (how
+        long the voices took, whether it was made: it isn't when too long for `seconds`)."""
+        pcm = await self.voices_pcm(voice, text, language, style, voices)
         said = length_of(pcm)
         stage("Mixing it with the music" if bed else "Finishing the audio")
         if seconds is None:

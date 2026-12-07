@@ -67,7 +67,9 @@
         <a href="/backend/status" data-view="status" id="nav-server" hidden><svg><use href="#i-server"/></svg><span>Status</span><b id="server-badge" class="badge pulse" hidden></b></a>
         <a href="/backend/discover" data-view="discover"><svg><use href="#i-compass"/></svg><span>Discover</span></a>
         <a href="/backend/fm" data-view="fm" hidden><svg><use href="#i-radio"/></svg><span>FM stations</span></a>
+        <a href="/backend/voices" data-view="voices" hidden><svg><use href="#i-circle-user"/></svg><span>Voices</span></a>
         <a href="/backend/devices" data-view="devices" hidden><svg><use href="#i-cast"/></svg><span>Devices</span><b id="devices-badge" class="badge" hidden></b></a>
+        <a href="/backend/settings" data-view="settings" hidden><svg><use href="#i-settings"/></svg><span>Settings</span></a>
         <a href="/backend/data" data-view="data"><svg><use href="#i-shield"/></svg><span>Your data</span></a>
       </nav>
       <div class="side-foot">
@@ -136,6 +138,48 @@
         </section>
       </section>
 
+      <!-- Voices (admins) -->
+      <section class="view" data-view="voices" hidden>
+        <header class="page-head"><p class="eyebrow">MĒDU FM</p><h1>Voices</h1><p class="dim">The people on your stations: radio jockeys, co-hosts and ad voices. Make one, hear how they talk, copy one and change it. Stations pick from these.</p></header>
+        <section class="panel">
+          <h3 class="sub">Ready-made RJs</h3>
+          <p class="faint small">A cast of radio voices for different shows, each designed in character so they sound like real, excited RJs. Add the ones you want; they then show up under Voices and in every station's RJ settings.</p>
+          <ul id="fm-cast" class="fm-voices"></ul>
+          <h3 class="sub">Your voices</h3>
+          <p class="faint small">A voice is designed once from its description; everything it says afterwards is spoken from that first take, so the RJ always sounds like the same person.</p>
+          <ul id="fm-voices" class="fm-voices"></ul>
+          <h3 class="sub" id="voice-form-title">Create an RJ voice</h3>
+          <p class="faint small">Describe who they are and how they sound. To start from one you already have, press Copy &amp; edit on it.</p>
+          <div class="fm-grid voice-form">
+            <label>Name<input id="voice-name" maxlength="60" placeholder="RJ Sam"></label>
+            <label>Voice model<select id="voice-engine"></select></label>
+            <label>Language<select id="voice-language"></select></label>
+            <label class="wide">Description <span class="faint small">who they are and how they sound</span><textarea id="voice-description" rows="2" maxlength="1000"></textarea></label>
+          </div>
+          <div class="tile-actions"><button type="button" id="voice-create" class="primary">Create voice</button><button type="button" id="voice-clear" class="ghost" hidden>Start from blank</button><span class="faint small">Takes from a few seconds to two minutes, the first time ComfyUI loads the model.</span></div>
+        </section>
+      </section>
+
+      <!-- Settings (admins) -->
+      <section class="view" data-view="settings" hidden>
+        <header class="page-head"><p class="eyebrow">Server</p><h1>Settings</h1><p class="dim">What MĒDU FM connects to: the language model that writes, ComfyUI that speaks, and the web search.</p></header>
+        <section class="panel">
+          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-sliders-horizontal"/></svg></span><div><h2>AI connections</h2><p class="dim small">The radio jockeys and the ads are written by a language model and spoken by ComfyUI.</p></div></div>
+          <div class="fm-grid">
+            <label>Language model address <span class="faint small">OpenAI-compatible</span><input id="ai-llm-url" placeholder="http://localhost:8080/v1"></label>
+            <label>Model<input id="ai-llm-model" list="ai-llm-models" placeholder="qwen3"><datalist id="ai-llm-models"></datalist></label>
+            <label>API key <span class="faint small" id="ai-llm-key-state"></span><input id="ai-llm-key" type="password" autocomplete="off" placeholder="Not needed for a local server"></label>
+            <label>ComfyUI address<input id="ai-comfy-url" placeholder="http://localhost:8188"></label>
+            <label class="check"><input type="checkbox" id="ai-comfy-keep"> Keep the voice model loaded between clips <span class="faint small">faster; uses GPU memory</span></label>
+            <label>Web search <span class="faint small">for ads from a search, and artist stories</span><select id="ai-search-provider"><option value="">None</option><option value="navigator">Navigator (a real browser)</option><option value="searxng">SearXNG (self-hosted)</option><option value="brave">Brave Search API</option></select></label>
+            <label id="ai-search-url-row"><span id="ai-search-url-label">Address</span><input id="ai-search-url" placeholder="http://localhost:1994"></label>
+            <label id="ai-search-key-row"><span id="ai-search-key-label">API key</span> <span class="faint small" id="ai-search-key-state"></span><input id="ai-search-key" type="password" autocomplete="off"></label>
+          </div>
+          <div class="tile-actions"><button type="button" id="ai-save" class="primary">Save</button><button type="button" id="ai-check" class="ghost">Check connections</button></div>
+          <div id="ai-check-result" class="ai-check" hidden></div>
+        </section>
+      </section>
+
       <!-- FM stations (admins) -->
       <section class="view" data-view="fm" hidden>
         <div id="st-page" class="st-page" hidden>
@@ -155,7 +199,7 @@
           </nav>
           <section class="st-tab" data-tab="live"><div id="st-live" class="fm-rundown"></div></section>
           <section class="st-tab" data-tab="show" hidden>
-            <div class="panel"><div class="panel-head"><span class="tile-icon"><svg><use href="#i-circle-user"/></svg></span><div><h2>Hosts &amp; show</h2><p class="dim small">Who is on the microphone, how they talk, and what they do between the songs. Voices are made under FM stations → AI &amp; voices.</p></div></div>
+            <div class="panel"><div class="panel-head"><span class="tile-icon"><svg><use href="#i-circle-user"/></svg></span><div><h2>Hosts &amp; show</h2><p class="dim small">Who is on the microphone, how they talk, and what they do between the songs. Voices are made on the <a href="/backend/voices">Voices</a> page.</p></div></div>
               <div id="st-show"></div>
               <div class="tile-actions"><button type="button" class="primary st-save">Save</button><span class="faint small">Saves everything changed on every tab.</span></div></div>
           </section>
@@ -180,36 +224,9 @@
         </div>
         <header class="page-head row">
           <div><p class="eyebrow">MĒDU FM</p><h1>FM stations</h1><p class="dim">Stations that are always on air. Everyone who tunes in in MĒDU hears the same song at the same moment, from wherever it has got to. Nobody can skip or seek.</p></div>
-          <div class="row-actions"><button type="button" id="fm-ai-open" class="ghost"><svg><use href="#i-sliders-horizontal"/></svg>AI &amp; voices</button><button type="button" id="fm-new" class="primary"><svg><use href="#i-radio"/></svg>New station</button></div>
+          <div class="row-actions"><a href="/backend/voices" class="ghost btn-link"><svg><use href="#i-circle-user"/></svg>Voices</a><button type="button" id="fm-new" class="primary"><svg><use href="#i-radio"/></svg>New station</button></div>
         </header>
-        <section id="fm-ai" class="panel" hidden>
-          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-sliders-horizontal"/></svg></span><div><h2>AI &amp; voices</h2><p class="dim small">The radio jockey and the ads are written by a language model and spoken by ComfyUI.</p></div><button type="button" id="fm-ai-close" class="ghost small-btn">Close</button></div>
-          <div class="fm-grid">
-            <label>Language model address <span class="faint small">OpenAI-compatible</span><input id="ai-llm-url" placeholder="http://localhost:8080/v1"></label>
-            <label>Model<input id="ai-llm-model" list="ai-llm-models" placeholder="qwen3"><datalist id="ai-llm-models"></datalist></label>
-            <label>API key <span class="faint small" id="ai-llm-key-state"></span><input id="ai-llm-key" type="password" autocomplete="off" placeholder="Not needed for a local server"></label>
-            <label>ComfyUI address<input id="ai-comfy-url" placeholder="http://localhost:8188"></label>
-            <label class="check"><input type="checkbox" id="ai-comfy-keep"> Keep the voice model loaded between clips <span class="faint small">faster; uses GPU memory</span></label>
-            <label>Web search <span class="faint small">for ads from a search, and artist stories</span><select id="ai-search-provider"><option value="">None</option><option value="navigator">Navigator (a real browser)</option><option value="searxng">SearXNG (self-hosted)</option><option value="brave">Brave Search API</option></select></label>
-            <label id="ai-search-url-row"><span id="ai-search-url-label">Address</span><input id="ai-search-url" placeholder="http://localhost:1994"></label>
-            <label id="ai-search-key-row"><span id="ai-search-key-label">API key</span> <span class="faint small" id="ai-search-key-state"></span><input id="ai-search-key" type="password" autocomplete="off"></label>
-          </div>
-          <div class="tile-actions"><button type="button" id="ai-save" class="primary">Save</button><button type="button" id="ai-check" class="ghost">Check connections</button></div>
-          <div id="ai-check-result" class="ai-check" hidden></div>
-          <h3 class="sub">Ready-made RJs</h3>
-          <p class="faint small">A cast of radio voices for different shows, each designed in character so they sound like real, excited RJs. Add the ones you want; they then show up under Voices and in every station's RJ settings.</p>
-          <ul id="fm-cast" class="fm-voices"></ul>
-          <h3 class="sub">Voices</h3>
-          <p class="faint small">A voice is designed once from its description; everything it says afterwards is spoken from that first take, so the RJ always sounds like the same person.</p>
-          <ul id="fm-voices" class="fm-voices"></ul>
-          <div class="fm-grid voice-form">
-            <label>Name<input id="voice-name" maxlength="60" placeholder="RJ Sam"></label>
-            <label>Voice model<select id="voice-engine"></select></label>
-            <label>Language<select id="voice-language"></select></label>
-            <label class="wide">Description <span class="faint small">who they are and how they sound</span><textarea id="voice-description" rows="2" maxlength="1000"></textarea></label>
-          </div>
-          <div class="tile-actions"><button type="button" id="voice-create" class="primary">Create voice</button><span class="faint small">Takes from a few seconds to two minutes, the first time ComfyUI loads the model.</span></div>
-        </section>
+        <span id="fm-ai" hidden></span>
         <section id="fm-beds" class="panel" hidden>
           <div class="panel-head"><span class="tile-icon"><svg><use href="#i-music"/></svg></span><div><h2 id="fm-beds-title">Talk-over music</h2><p class="dim small">The music your hosts and ads talk over, by mood. Bring it in from your Jellyfin library or upload it. Use music you may broadcast: royalty-free or your own. Tracks are copied to this server; your library is not changed.</p></div><button type="button" id="beds-close" class="ghost small-btn">Close</button></div>
           <p id="beds-summary" class="small"></p>

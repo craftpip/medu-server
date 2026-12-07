@@ -23,7 +23,7 @@ import uuid
 
 from fastapi import HTTPException
 
-from .jellyfin import key
+from .jellyfin import key, valid_id
 from .rj import (
     BED_MOODS,
     LEAD_IN,
@@ -38,6 +38,8 @@ from .rj import (
     encode,
     produce,
     refusal,
+    rest_of,
+    talk_over,
     title_of,
     trimmed,
     words_for,
@@ -430,6 +432,93 @@ class Breaks:
             raise HTTPException(502, "That couldn't be spoken: try again.")
         return {"id": break_id, "seconds": seconds, "text": text, "path": path}
 
+    def cast(self, station):
+        """The station's lead voice and its hosts' voices by name: (voice, voices, rj)."""
+        rj = rj_of(station)
+        voice = (self.ai.voice(rj["voice_id"]) if rj["voice_id"] else None) \
+            or self.ai.default_voice()
+        if not voice or not voice.get("ready"):
+            raise HTTPException(409, "Make a voice for the RJ first.")
+        voices = {rj["hosts"][0]["name"]: voice}
+        for host in rj["hosts"][1:]:
+            other = self.ai.voice(host["voice_id"])
+            if other and other.get("ready") and host["name"] not in voices:
+                voices[host["name"]] = other
+        return voice, voices, rj
+
+    async def words(self, station, text):
+        """`text` spoken by the station's hosts, as PCM (no music)."""
+        voice, voices, rj = self.cast(station)
+        return await self.ai.voices_pcm(voice, text, rj["language"], rj["style"],
+                                        voices if len(voices) > 1 else None)
+
+    async def song_file(self, identity, item_id):
+        """A song's audio from Jellyfin, as a file here (kept a few hours)."""
+        folder = self.audio_dir / "songs"
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in folder.iterdir():
+            if old.is_file() and time.time() - old.stat().st_mtime > 6 * 3600:
+                old.unlink(missing_ok=True)
+        path = folder / f"src-{valid_id(item_id)}"
+        if path.is_file() and path.stat().st_size > 1000:
+            return path
+        part = folder / f".{uuid.uuid4().hex}"
+        try:
+            async with self.jellyfin.client.stream(
+                    "GET", f"{self.jellyfin.settings.jellyfin_url}/Audio/{valid_id(item_id)}"
+                    "/stream", params={"static": "true"}, headers=identity.headers,
+                    timeout=300) as response:
+                response.raise_for_status()
+                with part.open("wb") as out:
+                    async for chunk in response.aiter_bytes():
+                        out.write(chunk)
+            part.replace(path)
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise HTTPException(502, "The song's audio couldn't be read from Jellyfin.") \
+                from None
+        return path
+
+    def source_of(self, db, item_id):
+        """What is really playing as `item_id`: (the song's Jellyfin id, how far into it
+        the item starts). A song carried on after the hosts talked over it is its rest.
+        (None, 0) for a link or an ad."""
+        row = db.execute("SELECT kind, data FROM fm_breaks WHERE lower(id)=?",
+                         (key(item_id),)).fetchone()
+        if not row:
+            return item_id, 0.0
+        if row[0] != "song":
+            return None, 0.0
+        data = json.loads(row[1])
+        return data["item"], float(data["offset"])
+
+    async def over(self, db, station_id, pcm, text, source, song, at):
+        """The hosts (PCM) over `song` (its Jellyfin item; `source` its audio file) from
+        `at` seconds into it, and the rest of the song after them, as two breaks ready to
+        go on air: [(id, seconds), (id, seconds)]."""
+        talk_id, rest_id = uuid.uuid4().hex, uuid.uuid4().hex
+        talk_path, rest_path = f"links/{talk_id}.mp3", f"songs/{rest_id}.mp3"
+        length = await asyncio.to_thread(talk_over, self.ai.ffmpeg, pcm, source,
+                                         self.audio_dir / talk_path, at)
+        await asyncio.to_thread(rest_of, self.ai.ffmpeg, source, self.audio_dir / rest_path,
+                                at + length)
+        length = await asyncio.to_thread(duration_of, self.ai.ffmpeg,
+                                         self.audio_dir / talk_path) or length
+        rest = await asyncio.to_thread(duration_of, self.ai.ffmpeg, self.audio_dir / rest_path)
+        if rest < 1:
+            raise HTTPException(409, "The song is about to end: say it next instead.")
+        about = {k: song.get(k) for k in ("Name", "Artists", "AlbumArtist", "Album", "AlbumId",
+                                          "AlbumPrimaryImageTag") if song.get(k)}
+        insert = ("INSERT INTO fm_breaks (id, station_id, kind, start, seconds, data, status, "
+                  "path, text) VALUES (?, ?, ?, 0, ?, ?, 'ready', ?, ?)")
+        db.execute(insert, (talk_id, station_id, "link", round(length, 3), json.dumps(
+            {"kind": "say", "say": text, "over": song["Id"], "before": [], "after": None}),
+            talk_path, text))
+        db.execute(insert, (rest_id, station_id, "song", round(rest, 3), json.dumps(
+            {"item": song["Id"], "offset": at + length, "about": about}), rest_path, ""))
+        self.known.update((talk_id, rest_id))
+        return [(talk_id, round(length, 3)), (rest_id, round(rest, 3))]
+
     def air_words(self, db, station_id, spoken):
         db.execute("INSERT INTO fm_breaks (id, station_id, kind, start, seconds, data, "
                    "status, path, text) VALUES (?, ?, 'link', 0, ?, ?, 'ready', ?, ?)",
@@ -447,7 +536,7 @@ class Breaks:
             task = self.tasks.pop(break_id, None)
             if task:
                 task.cancel()
-            if row and row[0] == "link" and row[1]:
+            if row and row[0] in ("link", "song") and row[1]:
                 (self.audio_dir / row[1]).unlink(missing_ok=True)
             db.execute("DELETE FROM fm_breaks WHERE id=?", (break_id,))
             self.known.discard(key(break_id))
@@ -822,6 +911,17 @@ class Breaks:
         data = json.loads(row["data"]) if row else {}
         rj = rj_of(station)
         where = " ".join(filter(None, [station.get("frequency"), station.get("name")]))
+        if row and row["kind"] == "song":  # a song carried on after the hosts talked over it
+            about = data.get("about") or {}
+            return {"Id": row_or_id, "Name": about.get("Name") or "On air", "Type": "Audio",
+                    "MediaType": "Audio", "Artists": about.get("Artists") or [],
+                    "AlbumArtist": about.get("AlbumArtist") or "",
+                    "Album": about.get("Album") or "", "AlbumId": about.get("AlbumId"),
+                    "AlbumPrimaryImageTag": about.get("AlbumPrimaryImageTag"),
+                    "RunTimeTicks": int(row["seconds"] * 10_000_000), "IsFolder": False,
+                    "Container": "mp3", "ImageTags": {},
+                    "MeduFm": {"break": "song", "kind": "", "text": "",
+                               "item": data.get("item")}}
         if row and row["kind"] == "ad" and data.get("spot") == "jingle":
             name, artist = where or "Jingle", "MĒDU FM"
         elif row and row["kind"] == "ad" and data.get("spot") == "news":
