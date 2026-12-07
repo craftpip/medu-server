@@ -695,6 +695,7 @@ class FM:
         their times."""
         async with self.locks.setdefault(station_id, asyncio.Lock()):
             entries = self.schedule(station_id)
+            read = time.monotonic_ns()  # which of two rundowns is the newer
         breaks = self.breaks
         made = {b["id"]: b for b in breaks.describe(station_id, self.clock())} if breaks else {}
         found = {key(i["Id"]): i for i in await self.jellyfin.hydrate(
@@ -724,6 +725,7 @@ class FM:
             rows.append(row)
         station = self._describe(self._row(station_id), admin=True)
         return {"station": station, "entries": rows, "server_time": int(self.clock() * 1000),
+                "read": read,
                 "listeners": self.devices.fm_listeners(station_id) if self.devices else 0}
 
     async def _over_song(self, identity, station_id, over):

@@ -1518,7 +1518,6 @@ async function loadAI() {
   if (!$("voice-engine").options.length) {
     fillSelect($("voice-engine"), Object.entries(ai.engines).map(([k, e]) => [k, e.label]), "qwen");
     fillSelect($("voice-language"), languages, "English");
-    $("voice-description").value = "A warm, upbeat FM radio host in their late twenties, smiling while they talk, energetic but smooth, clear studio microphone, lively radio delivery.";
   }
   $("fm-voices").replaceChildren(...ai.voices.map(voice => {
     const li = el("li", "fm-voice");
@@ -1527,17 +1526,10 @@ async function loadAI() {
     if (!voice.ready) info.append(el("p", "small refresh-failed", voice.error || "Not made yet"));
     const actions = el("div", "row-actions");
     if (voice.ready) actions.append(button("Play", () => hear(`/backend/v1/admin/fm/voices/${voice.id}/audio`, voice.name, "Voice sample")));
-    actions.append(button("Copy & edit", async () => {
-      $("voice-name").value = `${voice.name} copy`; $("voice-description").value = voice.description || "";
-      if (voice.engine) $("voice-engine").value = voice.engine;
-      if (voice.language) $("voice-language").value = voice.language;
-      $("voice-form-title").textContent = `A new voice from ${voice.name}`; $("voice-clear").hidden = false;
-      $("voice-form-title").scrollIntoView({ behavior: "smooth", block: "start" }); $("voice-description").focus();
-    }));
-    actions.append(button("Make again", async () => {
-      notice(`Designing ${voice.name} again…`);
-      await api(`/backend/v1/admin/fm/voices/${voice.id}`, { method: "PUT", body: JSON.stringify({ name: voice.name, description: voice.description, engine: voice.engine, language: voice.language || "English" }) });
-      await loadAI(); notice(`${voice.name} is ready.`);
+    actions.append(button("Edit", () => voiceShop(voice)));
+    actions.append(button("Duplicate", async () => {
+      const copy = await api(`/backend/v1/admin/fm/voices/${voice.id}/duplicate`, { method: "POST" });
+      await loadAI(); notice(`${copy.name} made. Press Edit to change it.`);
     }));
     actions.append(button("Delete", async () => {
       if (!confirm(`Delete the voice ${voice.name}?`)) return;
@@ -1619,18 +1611,64 @@ $("ai-check").addEventListener("click", event => action(event.currentTarget, asy
   }
   line(check.search.ok, "Web search", check.search.ok ? `${check.search.results} results for a test search` : check.search.error);
 }));
-$("voice-create").addEventListener("click", event => action(event.currentTarget, async () => {
+// The voice workshop: generate a take, listen, change, generate again, then save.
+let voiceEdit = null, voiceTake = null;
+const VOICE_START = "A warm, upbeat FM radio host in their late twenties, smiling while they talk, energetic but smooth, clear studio microphone, lively radio delivery.";
+function voiceShop(voice) {
+  voiceEdit = voice || null; voiceTake = null;
+  $("voice-shop").hidden = false;
+  $("voice-form-title").textContent = voice ? `Edit ${voice.name}` : "New voice";
+  $("voice-name").value = voice?.name || ""; $("voice-description").value = voice?.description || VOICE_START;
+  $("voice-engine").value = voice?.engine || "qwen"; $("voice-language").value = voice?.language || "English";
+  $("voice-text").value = ""; $("voice-line").value = "";
+  $("voice-take").hidden = true; $("voice-rename").hidden = !voice;
+  $("voice-save").textContent = voice ? `Save as ${voice.name}'s new voice` : "Save voice";
+  $("voice-state").textContent = voice ? "Generate to hear the change. The voice on air stays as it is until you save." : "Takes from a few seconds to two minutes.";
+  $("voice-shop").scrollIntoView({ behavior: "smooth", block: "start" });
+  (voice ? $("voice-description") : $("voice-name")).focus();
+}
+function voiceShopClose() { $("voice-shop").hidden = true; voiceEdit = voiceTake = null; $("voice-audio").removeAttribute("src"); }
+async function voicePlay(path, options) {
+  const response = await fetch(path, { ...options, headers: { Authorization: authorization(), ...(options ? { "Content-Type": "application/json" } : {}) } });
+  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || "That couldn't be played.");
+  const audio = $("voice-audio");
+  if (audio.src) URL.revokeObjectURL(audio.src);
+  audio.src = URL.createObjectURL(await response.blob()); await audio.play().catch(() => {});
+}
+$("voice-new").addEventListener("click", () => voiceShop(null));
+$("voice-cancel").addEventListener("click", voiceShopClose);
+$("voice-generate").addEventListener("click", event => action(event.currentTarget, async () => {
+  const description = $("voice-description").value.trim(), text = $("voice-text").value.trim();
+  if (description.length < 10) { $("voice-description").focus(); throw new Error("Describe the voice first."); }
+  const started = Date.now();
+  const tick = setInterval(() => { $("voice-state").textContent = `Designing the voice… ${Math.round((Date.now() - started) / 1000)} s`; }, 500);
+  try {
+    voiceTake = await api("/backend/v1/admin/fm/voices/take", { method: "POST", body: JSON.stringify({ description, engine: $("voice-engine").value, language: $("voice-language").value, ...(text ? { text } : {}) }) });
+    $("voice-take").hidden = false; $("voice-generate").textContent = "Generate again";
+    $("voice-state").textContent = "Listen below. Change the description and generate again until you like it.";
+    await voicePlay(`/backend/v1/admin/fm/voices/${voiceTake.id}/audio?t=${Date.now()}`);
+  } catch (error) { $("voice-state").textContent = "That didn't work."; throw error; }
+  finally { clearInterval(tick); }
+}));
+$("voice-say").addEventListener("click", event => action(event.currentTarget, async () => {
+  if (!voiceTake) throw new Error("Generate a take first.");
+  const text = $("voice-line").value.trim();
+  if (!text) { $("voice-line").focus(); throw new Error("Type a line first."); }
+  await voicePlay(`/backend/v1/admin/fm/voices/${voiceTake.id}/say`, { method: "POST", body: JSON.stringify({ text }) });
+}));
+$("voice-save").addEventListener("click", event => action(event.currentTarget, async () => {
+  if (!voiceTake) throw new Error("Generate a take first.");
+  const name = $("voice-name").value.trim();
+  if (!name) { $("voice-name").focus(); throw new Error("Give the voice a name."); }
+  const saved = await api("/backend/v1/admin/fm/voices/keep", { method: "POST", body: JSON.stringify({ take: voiceTake.id, name, ...(voiceEdit ? { into: voiceEdit.id } : {}) }) });
+  voiceShopClose(); await loadAI(); notice(`${saved.name} is saved.`);
+}));
+$("voice-save-name").addEventListener("click", event => action(event.currentTarget, async () => {
   const name = $("voice-name").value.trim();
   if (!name) throw new Error("Give the voice a name.");
-  notice(`Designing ${name}'s voice in ComfyUI…`);
-  const voice = await api("/backend/v1/admin/fm/voices", { method: "POST", body: JSON.stringify({ name, engine: $("voice-engine").value, language: $("voice-language").value, description: $("voice-description").value.trim() }) });
-  $("voice-name").value = ""; $("voice-form-title").textContent = "Create an RJ voice"; $("voice-clear").hidden = true;
-  await loadAI(); notice(`${voice.name} is ready. Press Play to hear them.`);
+  await api(`/backend/v1/admin/fm/voices/${voiceEdit.id}`, { method: "PATCH", body: JSON.stringify({ name }) });
+  voiceShopClose(); await loadAI(); notice("Renamed.");
 }));
-
-$("voice-clear").addEventListener("click", () => {
-  $("voice-name").value = ""; $("voice-description").value = ""; $("voice-form-title").textContent = "Create an RJ voice"; $("voice-clear").hidden = true;
-});
 
 // The station form's radio jockey and ad breaks.
 function fmBreaksForm(station) {
@@ -1935,7 +1973,7 @@ async function deskSongs() {
 }
 // New facts from the server: the schedule's rows are redrawn only if they changed.
 function deskUpdate(plan) {
-  if (!desk) return;
+  if (!desk || (desk.plan && plan.read < desk.plan.read)) return;  // an older reading that arrived late
   desk.plan = plan; desk.shift = Date.now() - plan.server_time;
   const sig = JSON.stringify(plan.entries.map(e => [e.id, Math.round(e.start / 1000), e.seconds, e.status, e.text, e.error, e.progress?.stage, e.title]));
   if (sig !== desk.sig) { desk.sig = sig; deskSchedule(); }
@@ -2002,6 +2040,8 @@ function deskTick() {
   const title = deskTitle(current);
   if (els.title.textContent !== title) els.title.textContent = title;
   els.artist.textContent = current.type === "song" ? current.artist || "" : current.type === "ad" ? "Ad break" : "The hosts are talking";
+  // A new item starts its bar from the left at once, without sliding back.
+  els.fill.style.transition = desk.onAir === current.id ? "" : "none"; desk.onAir = current.id;
   els.fill.style.width = `${Math.min(100, 100 * into / Math.max(1, current.seconds))}%`;
   els.at.textContent = clock(into); els.left.textContent = `-${clock(left)}`;
   els.listeners.textContent = plan.listeners === 1 ? "1 device listening" : `${plan.listeners || 0} devices listening`;
@@ -2023,6 +2063,7 @@ function stationSocket() {
   stSocketFor = id;
   if (!id) return;
   const ws = stSocket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/backend/v1/admin/fm/${id}/socket?ApiKey=${encodeURIComponent(token)}`);
+  ws.onopen = () => { if (desk?.plan) desk.plan.read = 0; };  // a restarted server counts afresh
   ws.onmessage = event => {
     if (stPage?.id !== id) return;
     const message = JSON.parse(event.data);

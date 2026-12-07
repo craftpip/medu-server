@@ -738,3 +738,22 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .btn-link { padding: 9px 16px; border-radius: 999px; border: 1px solid var(--border2); font-size: 13.5px; font-weight: 600; }
 .btn-link svg { width: 16px; height: 16px; }
 .st-page .rundown { max-height: none; overflow: visible; }
+.fm-voice .row-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+.voices-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 14px; }
+.voices-head h2 { margin: 0 0 2px; font-size: 18px; }
+.voices-head p { margin: 0; }
+.voices-head button { flex: none; }
+.voice-steps { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
+.voice-take { display: grid; gap: 12px; margin-top: 16px; padding: 16px; border-radius: 14px; background: var(--raised); }
+.voice-take p { margin: 0; }
+.voice-take audio { width: 100%; }
+.voice-say { display: flex; gap: 10px; }
+.voice-say input { flex: 1; min-width: 0; }
+/* Room between things: buttons never touch, groups are set apart. */
+.tabs { gap: 10px; }
+.fm-add { gap: 12px; margin: 22px 0 18px; }
+.fm-add .fm-add-title { margin-top: 4px; }
+.fm-add .tabs + .fm-add-title { margin-top: 14px; }
+.fm-blocks { margin-top: 6px; }
+.row-actions, .fm-station .row-actions, .music-row .row-actions, #failures .row-actions { gap: 10px; }
+.tile-actions { gap: 12px; }

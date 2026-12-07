@@ -140,23 +140,35 @@
 
       <!-- Voices (admins) -->
       <section class="view" data-view="voices" hidden>
-        <header class="page-head"><p class="eyebrow">MĒDU FM</p><h1>Voices</h1><p class="dim">The people on your stations: radio jockeys, co-hosts and ad voices. Make one, hear how they talk, copy one and change it. Stations pick from these.</p></header>
+        <header class="page-head"><p class="eyebrow">MĒDU FM</p><h1>Voices</h1><p class="dim">The people on your stations: radio jockeys, co-hosts and ad voices. Make one, listen, change it until it is right, then save. Stations pick from these.</p></header>
         <section class="panel">
-          <h3 class="sub">Ready-made RJs</h3>
-          <p class="faint small">A cast of radio voices for different shows, each designed in character so they sound like real, excited RJs. Add the ones you want; they then show up under Voices and in every station's RJ settings.</p>
-          <ul id="fm-cast" class="fm-voices"></ul>
-          <h3 class="sub">Your voices</h3>
-          <p class="faint small">A voice is designed once from its description; everything it says afterwards is spoken from that first take, so the RJ always sounds like the same person.</p>
+          <div class="voices-head"><div><h2>Your voices</h2><p class="faint small">A voice is designed once; everything it says afterwards is spoken from that take, so it always sounds like the same person.</p></div><button type="button" id="voice-new" class="primary">+ New voice</button></div>
           <ul id="fm-voices" class="fm-voices"></ul>
-          <h3 class="sub" id="voice-form-title">Create an RJ voice</h3>
-          <p class="faint small">Describe who they are and how they sound. To start from one you already have, press Copy &amp; edit on it.</p>
+        </section>
+        <section class="panel" id="voice-shop" hidden>
+          <div class="voices-head"><div><h2 id="voice-form-title">New voice</h2><p class="faint small">Describe them, generate, listen. Change the words and generate again until you like it, then save.</p></div><button type="button" id="voice-cancel" class="ghost">Close</button></div>
           <div class="fm-grid voice-form">
             <label>Name<input id="voice-name" maxlength="60" placeholder="RJ Sam"></label>
             <label>Voice model<select id="voice-engine"></select></label>
             <label>Language<select id="voice-language"></select></label>
-            <label class="wide">Description <span class="faint small">who they are and how they sound</span><textarea id="voice-description" rows="2" maxlength="1000"></textarea></label>
+            <label class="wide">Who they are and how they sound<textarea id="voice-description" rows="3" maxlength="1000"></textarea></label>
+            <label class="wide">What they say in the take <span class="faint small">optional: leave empty for a standard radio line</span><textarea id="voice-text" rows="2" maxlength="400" placeholder="Good morning! You're listening to the breakfast show, and oh, do we have a big one coming up…"></textarea></label>
           </div>
-          <div class="tile-actions"><button type="button" id="voice-create" class="primary">Create voice</button><button type="button" id="voice-clear" class="ghost" hidden>Start from blank</button><span class="faint small">Takes from a few seconds to two minutes, the first time ComfyUI loads the model.</span></div>
+          <div class="voice-steps">
+            <button type="button" id="voice-generate" class="primary">Generate</button>
+            <span id="voice-state" class="faint small">Takes from a few seconds to two minutes.</span>
+          </div>
+          <div id="voice-take" class="voice-take" hidden>
+            <p class="small"><b>Your take</b> <span class="faint">not saved yet</span></p>
+            <audio id="voice-audio" controls></audio>
+            <div class="voice-say"><input id="voice-line" maxlength="400" placeholder="Type a line to hear them say it" aria-label="A line to hear"><button type="button" id="voice-say">Say it</button></div>
+            <div class="voice-steps"><button type="button" id="voice-save" class="primary">Save voice</button><span class="faint small">Not happy? Change the description and generate again.</span></div>
+          </div>
+          <div id="voice-rename" class="voice-steps" hidden><button type="button" id="voice-save-name">Save the name only</button></div>
+        </section>
+        <section class="panel">
+          <div class="voices-head"><div><h2>Ready-made RJs</h2><p class="faint small">A cast of radio voices for different shows, designed in character. Add the ones you want; they then show up above and in every station.</p></div></div>
+          <ul id="fm-cast" class="fm-voices"></ul>
         </section>
       </section>
 

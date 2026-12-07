@@ -1,5 +1,7 @@
 import asyncio
 import json
+import shutil
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
@@ -16,7 +18,7 @@ from .audiomuse import ProviderUnavailable
 from .devices import client_info
 from .fm import DEFAULT_REFRESH_HOURS
 from .jellyfin import key, valid_id
-from .rj import CAST, ENGINES, LANGUAGES, LINK_KINDS, STYLES
+from .rj import CAST, ENGINES, LANGUAGES, LINK_KINDS, STYLES, decode, encode
 
 router = APIRouter(prefix="/backend")
 
@@ -734,7 +736,12 @@ class AISettings(Input):
 async def fm_ai(request: Request):
     """The AI settings (keys only as `key_set`), the voices, and the choices there are."""
     await who(request, admin=True)
-    return request.app.state.ai.public()
+    data = request.app.state.ai.public()
+    drafts = {v["id"] for v in request.app.state.ai.settings()["voices"] if v.get("draft")}
+    languages = {v["id"]: v.get("language") for v in request.app.state.ai.settings()["voices"]}
+    data["voices"] = [{**v, "language": languages.get(v["id"]) or "English"}
+                      for v in data["voices"] if v["id"] not in drafts]
+    return data
 
 
 @router.put("/v1/admin/fm/ai")
@@ -768,6 +775,118 @@ async def fm_voice_create(request: Request, body: Voice):
     when the model has to load). Its sample is at `/v1/admin/fm/voices/{id}/audio`."""
     await who(request, admin=True)
     return await request.app.state.ai.make_voice(**body.model_dump())
+
+
+class VoiceTake(Input):
+    """A take of a voice to listen to before keeping it: `text` is what it says."""
+    description: str = Field(min_length=10, max_length=1000)
+    engine: Literal[tuple(ENGINES)] = "qwen"
+    language: Literal[tuple(LANGUAGES)] = "English"
+    text: str | None = Field(default=None, min_length=8, max_length=400)
+
+
+class VoiceKeep(Input):
+    """Keep a take: as a new voice called `name`, or as the new sound of the voice `into`
+    (which keeps its id, so stations using it follow)."""
+    take: str = Field(pattern=r"^[0-9a-f]{32}$")
+    name: str = Field(min_length=1, max_length=60)
+    into: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+
+
+class VoiceLine(Input):
+    text: str = Field(min_length=2, max_length=400)
+
+
+def drop_takes(ai, keep=None):
+    for voice in ai.settings()["voices"]:
+        if voice.get("draft") and voice["id"] != keep:
+            ai.delete_voice(voice["id"])
+
+
+@router.post("/v1/admin/fm/voices/take", status_code=201)
+async def fm_voice_take(request: Request, body: VoiceTake):
+    """Design a take of a voice to listen to; nothing is kept until it is saved with
+    `/voices/keep`. Each new take replaces the last. Its sample is at
+    `/v1/admin/fm/voices/{id}/audio`."""
+    await who(request, admin=True)
+    ai = request.app.state.ai
+    drop_takes(ai)
+    made = await ai.make_voice("Take", body.description, body.engine, body.language,
+                               text=body.text)
+    voice = ai.voice(made["id"])
+    voice["draft"] = True
+    ai._put_voice(voice)
+    return made
+
+
+@router.post("/v1/admin/fm/voices/keep")
+async def fm_voice_keep(request: Request, body: VoiceKeep):
+    await who(request, admin=True)
+    ai = request.app.state.ai
+    take = ai.voice(body.take)
+    if not take or not take.get("draft") or not take.get("ready"):
+        raise HTTPException(404, "That take is gone: generate it again.")
+    if body.into:
+        old = ai.voice(body.into)
+        if not old or old.get("draft"):
+            raise HTTPException(404, "No such voice")
+        folder = ai.audio_dir / "voices"
+        (folder / f"{take['id']}.mp3").replace(folder / f"{old['id']}.mp3")
+        kept = {**take, "id": old["id"], "created": old.get("created"),
+                "cast": old.get("cast", ""), "name": body.name, "draft": False}
+        ai._put_voice(kept)
+        drop_takes(ai)
+    else:
+        kept = {**take, "name": body.name, "draft": False}
+        ai._put_voice(kept)
+    return ai._voice_out(kept)
+
+
+class VoiceName(Input):
+    name: str = Field(min_length=1, max_length=60)
+
+
+@router.patch("/v1/admin/fm/voices/{voice_id}")
+async def fm_voice_rename(request: Request, body: VoiceName, voice_id: str = VOICE_ID):
+    await who(request, admin=True)
+    ai = request.app.state.ai
+    voice = ai.voice(voice_id)
+    if not voice or voice.get("draft"):
+        raise HTTPException(404, "No such voice")
+    voice["name"] = body.name
+    ai._put_voice(voice)
+    return ai._voice_out(voice)
+
+
+@router.post("/v1/admin/fm/voices/{voice_id}/duplicate", status_code=201)
+async def fm_voice_duplicate(request: Request, voice_id: str = VOICE_ID):
+    """A copy of the voice, sounding the same, to change without touching the first."""
+    await who(request, admin=True)
+    ai = request.app.state.ai
+    voice = ai.voice(voice_id)
+    if not voice or voice.get("draft") or not voice.get("ready"):
+        raise HTTPException(404, "No such voice")
+    copy = {**voice, "id": uuid.uuid4().hex, "name": f"{voice['name']} copy"[:60],
+            "cast": "", "created": int(datetime.now(timezone.utc).timestamp() * 1000)}
+    folder = ai.audio_dir / "voices"
+    shutil.copyfile(folder / f"{voice_id}.mp3", folder / f"{copy['id']}.mp3")
+    ai._put_voice(copy)
+    return ai._voice_out(copy)
+
+
+@router.post("/v1/admin/fm/voices/{voice_id}/say")
+async def fm_voice_say(request: Request, body: VoiceLine, voice_id: str = VOICE_ID):
+    """Hear the voice (or a take) say a line: the audio."""
+    await who(request, admin=True)
+    ai = request.app.state.ai
+    voice = ai.voice(voice_id)
+    if not voice or not voice.get("ready"):
+        raise HTTPException(404, "No such voice")
+    audio = await ai.speak(voice, body.text, voice.get("language") or "English")
+    path = ai.audio_dir / "voices" / f"say-{voice_id}.mp3"
+    pcm = await asyncio.to_thread(decode, ai.ffmpeg, audio)
+    await asyncio.to_thread(encode, ai.ffmpeg, pcm, path)
+    return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
 
 
 BED_MOOD = PathParam(pattern=r"^[a-z0-9][a-z0-9_-]{0,23}$")
