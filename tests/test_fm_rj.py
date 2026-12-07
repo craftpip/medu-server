@@ -592,3 +592,17 @@ async def test_links_play_over_tracks_of_the_bed_library(tmp_path):
         data = json.loads(data)
         data["rj"]["bed_mood"] = "generated"
         assert breaks.library_bed(data) is None
+
+
+def test_titles_lose_their_artist_and_refusals_never_air():
+    from medu_server.breaks import fallback_link
+    from medu_server.rj import refusal, title_of
+    song = {"Name": "Jordin Sparks - Tattoo", "Artists": ["Jordin Sparks"]}
+    assert title_of(song) == "Tattoo"
+    assert title_of({"Name": "Pitbull - Feel This Moment (Official Video)",
+                     "Artists": ["Pitbull"]}) == "Feel This Moment"
+    assert title_of({"Name": "Up - Down", "Artists": ["Someone"]}) == "Up - Down"
+    assert "That was Tattoo, by Jordin Sparks!" in fallback_link({"name": "Hits"}, [song], None)
+    assert refusal("I cannot write a pop music news item because the provided web results "
+                   "contain only financial information.")
+    assert not refusal("Oh my gosh, I can not wait for this one!")

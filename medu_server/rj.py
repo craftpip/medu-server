@@ -251,12 +251,42 @@ def sentence_case(text):
     return re.sub(r"\bi\b", "I", text)
 
 
+def title_of(item):
+    """A song's title as a host says it: without its artist in front ("Jordin Sparks -
+    Tattoo" is "Tattoo") and without "(Official Video)" and the like."""
+    title = (item.get("Name") or "").strip()
+    artists = [a.casefold() for a in [*(item.get("Artists") or []),
+                                      item.get("AlbumArtist") or ""] if a]
+    parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
+    if len(parts) == 2 and parts[1]:
+        front = parts[0].casefold()
+        if any(a in front or front in a for a in artists) or not artists:
+            title = parts[1]
+    title = re.sub(r"\s*[\(\[][^\)\]]*(official|video|audio|lyric|visuali[sz]er|remaster|"
+                   r"\bhd\b|\bhq\b|4k)[^\)\]]*[\)\]]", "", title, flags=re.I).strip()
+    return title or (item.get("Name") or "unknown")
+
+
+def artists_of(item):
+    return ", ".join(item.get("Artists") or [item.get("AlbumArtist") or "unknown"])
+
+
+def refusal(text):
+    """Whether the language model wrote about the job instead of doing it ("I cannot write
+    this because the results…"): never something to put on air."""
+    return bool(re.search(
+        r"\b(i (cannot|can't|can not|am unable to|'m unable to|am not able to) (write|"
+        r"provide|create|generate|produce|fulfil|fulfill|comply|help|find|do that)|as an ai|"
+        r"i'm sorry, but|provided (web |search )?results|search results (do not|don't|contain)|"
+        r"no (relevant )?(information|results) (was|were|is|are))\b", text, flags=re.I))
+
+
 def describe_song(item):
     """A song for the writer: title, artists, album and year."""
     if not item:
         return "unknown"
-    artists = ", ".join(item.get("Artists") or [item.get("AlbumArtist") or "unknown"])
-    out = f"\"{item.get('Name') or 'unknown'}\" by {artists}"
+    artists = artists_of(item)
+    out = f"\"{title_of(item)}\" by {artists}"
     if item.get("Album"):
         out += f", from the album \"{item['Album']}\""
     if item.get("ProductionYear"):
@@ -1027,9 +1057,11 @@ class AI:
                          "lines or catchphrases, and leave out any running joke they used):\n"
                          + "\n---\n".join(recent))
         text = await self.chat(system, "\n".join(lines), max_tokens=2000)
+        if refusal(text):
+            raise HTTPException(502, "The language model didn't write the link")
         songs = [i for i in [*before, after] if i]
         names = [station.get("name"), rj.get("name"), *[h["name"] for h in hosts],
-                 *[n for i in songs for n in [i.get("Name"), *(i.get("Artists") or [])]]]
+                 *[n for i in songs for n in [title_of(i), *(i.get("Artists") or [])]]]
         if len(hosts) > 1:  # tidy each line, keeping who says it
             lines = script_lines(text, [h["name"] for h in hosts])
             return "\n".join([f"{who}: {await self.tidy(line, names)}" for who, line in lines])
@@ -1038,8 +1070,13 @@ class AI:
     async def tidy(self, text, names=()):
         """Text the speech engine can read well: one that is shouting, Title Cased or
         unpunctuated goes back to the language model to be fixed, word for word."""
+        def named(out):  # names keep their own capitals, whatever the fixing did
+            for name in sorted({n for n in names if n and len(n) > 2}, key=len, reverse=True):
+                out = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", lambda m: name, out,
+                             flags=re.I)
+            return out
         if not untidy(text):
-            return text
+            return named(text)
         try:
             fixed = await self.chat(
                 "Fix the capitalisation and punctuation of this text for a speech engine: "
@@ -1047,14 +1084,10 @@ class AI:
                 "brands), full stops, commas, question and exclamation marks. Keep every "
                 "word. Reply with the fixed text only.", text, max_tokens=2000)
             if not untidy(fixed) and abs(len(fixed.split()) - len(text.split())) <= 6:
-                return fixed
+                return named(fixed)
         except HTTPException:
             pass
-        out = sentence_case(text)
-        for name in names:
-            if name:
-                out = re.sub(re.escape(name), name, out, flags=re.I)
-        return out
+        return named(sentence_case(text))
 
     async def web_notes(self, query):
         """What a web search finds, as notes for the writer; "" without search."""

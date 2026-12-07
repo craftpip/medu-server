@@ -32,9 +32,12 @@ from .rj import (
     SAMPLE_RATE,
     STING_SECONDS,
     TAIL,
+    artists_of,
     decode,
     encode,
     produce,
+    refusal,
+    title_of,
     trimmed,
     words_for,
 )
@@ -202,11 +205,9 @@ def fallback_link(station, before, after, seconds=0):
     said = []
     if before:
         song = before[-1]
-        said.append(f"That was {song.get('Name')} by "
-                    f"{', '.join(song.get('Artists') or [song.get('AlbumArtist') or ''])}.")
+        said.append(f"That was {title_of(song)}, by {artists_of(song)}!")
     if after:
-        said.append(f"Coming up, {after.get('Name')} by "
-                    f"{', '.join(after.get('Artists') or [after.get('AlbumArtist') or ''])}.")
+        said.append(f"Coming up, {title_of(after)}, by {artists_of(after)}!")
     said.append(f"You're listening to {where}.")
     fillers = iter(random.sample(FILLERS, len(FILLERS)))
     while len(" ".join(said).split()) < words_for(seconds) * 0.75:
@@ -847,6 +848,18 @@ class Breaks:
                 state["turn"] = turn + 1
             text, sources = await self.ai.write_ad({**data, "query": keyword or data.get(
                 "query", "")}, station)
+            if refusal(text):
+                raise HTTPException(502, "Nothing usable was found to make this from; the "
+                                    "last one stays on air.")
+            if data["kind"] != "script" and len(text.split()) < words_for(data["seconds"]) * 0.6:
+                # Much shorter than asked: filled out, facts unchanged.
+                longer = await self.ai.chat(
+                    "Lengthen this radio spot to about the given number of words: more "
+                    "colour, reaction and personality, the same facts and nothing invented. "
+                    "Spoken words only, punctuated for a speech engine.",
+                    f"About {words_for(data['seconds'])} words:\n{text}")
+                if not refusal(longer) and len(longer.split()) > len(text.split()):
+                    text = longer
             name = f"ads/{ad_id}-{uuid.uuid4().hex[:10]}.mp3"
             language = data.get("language") or rj["language"] or "English"
             style = "morning" if data.get("spot") != "news" else rj["style"]
