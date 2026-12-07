@@ -177,17 +177,30 @@
         <header class="page-head"><p class="eyebrow">Server</p><h1>Settings</h1><p class="dim">What MĒDU FM connects to: the language model that writes, ComfyUI that speaks, and the web search.</p></header>
         <section class="panel">
           <div class="panel-head"><span class="tile-icon"><svg><use href="#i-sliders-horizontal"/></svg></span><div><h2>AI connections</h2><p class="dim small">The radio jockeys and the ads are written by a language model and spoken by ComfyUI.</p></div></div>
-          <div class="fm-grid">
-            <label>Language model address <span class="faint small">OpenAI-compatible</span><input id="ai-llm-url" placeholder="http://localhost:8080/v1"></label>
-            <label>Model<input id="ai-llm-model" list="ai-llm-models" placeholder="qwen3"><datalist id="ai-llm-models"></datalist></label>
-            <label>API key <span class="faint small" id="ai-llm-key-state"></span><input id="ai-llm-key" type="password" autocomplete="off" placeholder="Not needed for a local server"></label>
-            <label>ComfyUI address<input id="ai-comfy-url" placeholder="http://localhost:8188"></label>
-            <label class="check"><input type="checkbox" id="ai-comfy-keep"> Keep the voice model loaded between clips <span class="faint small">faster; uses GPU memory</span></label>
-            <label>Web search <span class="faint small">for ads from a search, and artist stories</span><select id="ai-search-provider"><option value="">None</option><option value="navigator">Navigator (a real browser)</option><option value="searxng">SearXNG (self-hosted)</option><option value="brave">Brave Search API</option></select></label>
-            <label id="ai-search-url-row"><span id="ai-search-url-label">Address</span><input id="ai-search-url" placeholder="http://localhost:1994"></label>
-            <label id="ai-search-key-row"><span id="ai-search-key-label">API key</span> <span class="faint small" id="ai-search-key-state"></span><input id="ai-search-key" type="password" autocomplete="off"></label>
+          <div class="conn">
+            <div class="conn-about"><h3>Language model</h3><p class="dim small">Writes what the hosts say and the ads. Any OpenAI-compatible server.</p></div>
+            <div class="conn-fields">
+              <label class="field wide"><span class="field-name">Address</span><input id="ai-llm-url" placeholder="http://localhost:8080/v1"></label>
+              <label class="field"><span class="field-name">Model</span><input id="ai-llm-model" list="ai-llm-models" placeholder="qwen3"><datalist id="ai-llm-models"></datalist></label>
+              <label class="field"><span class="field-name">API key</span><input id="ai-llm-key" type="password" autocomplete="off" placeholder="Not needed for a local server"><span class="field-hint" id="ai-llm-key-state"></span></label>
+            </div>
           </div>
-          <div class="tile-actions"><button type="button" id="ai-save" class="primary">Save</button><button type="button" id="ai-check" class="ghost">Check connections</button></div>
+          <div class="conn">
+            <div class="conn-about"><h3>ComfyUI</h3><p class="dim small">Speaks the words in your hosts' voices.</p></div>
+            <div class="conn-fields">
+              <label class="field wide"><span class="field-name">Address</span><input id="ai-comfy-url" placeholder="http://localhost:8188"></label>
+              <label class="switch-row wide"><input type="checkbox" id="ai-comfy-keep"><span><b>Keep the voice model loaded between clips</b><span class="field-hint">Faster, but it holds on to GPU memory.</span></span></label>
+            </div>
+          </div>
+          <div class="conn">
+            <div class="conn-about"><h3>Web search</h3><p class="dim small">For ads and news made from a search, and artist stories.</p></div>
+            <div class="conn-fields">
+              <label class="field wide"><span class="field-name">Search with</span><select id="ai-search-provider"><option value="">None</option><option value="navigator">Navigator (a real browser)</option><option value="searxng">SearXNG (self-hosted)</option><option value="brave">Brave Search API</option></select></label>
+              <label class="field" id="ai-search-url-row"><span class="field-name" id="ai-search-url-label">Address</span><input id="ai-search-url" placeholder="http://localhost:1994"></label>
+              <label class="field" id="ai-search-key-row"><span class="field-name" id="ai-search-key-label">API key</span><input id="ai-search-key" type="password" autocomplete="off"><span class="field-hint" id="ai-search-key-state"></span></label>
+            </div>
+          </div>
+          <div class="tile-actions conn-actions"><button type="button" id="ai-save" class="primary">Save</button><button type="button" id="ai-check" class="ghost">Check connections</button></div>
           <div id="ai-check-result" class="ai-check" hidden></div>
         </section>
         <section class="panel">

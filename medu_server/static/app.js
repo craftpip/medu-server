@@ -1644,10 +1644,10 @@ async function loadAI() {
   fmBeds = (await api("/backend/v1/admin/fm/beds")).moods;
   const ai = fmAI;
   $("ai-llm-url").value = ai.llm.url; $("ai-llm-model").value = ai.llm.model;
-  $("ai-llm-key").value = ""; $("ai-llm-key-state").textContent = ai.llm.key_set ? "set; leave empty to keep it" : "";
+  $("ai-llm-key").value = ""; $("ai-llm-key-state").textContent = ai.llm.key_set ? "A key is saved. Leave this empty to keep it." : "";
   $("ai-comfy-url").value = ai.comfyui.url; $("ai-comfy-keep").checked = ai.comfyui.keep_loaded !== false;
   $("ai-search-provider").value = ai.search.provider; $("ai-search-url").value = ai.search.url;
-  $("ai-search-key").value = ""; $("ai-search-key-state").textContent = ai.search.key_set ? "set; leave empty to keep it" : "";
+  $("ai-search-key").value = ""; $("ai-search-key-state").textContent = ai.search.key_set ? "A key is saved. Leave this empty to keep it." : "";
   searchRows();
   const languages = ai.languages.map(l => [l, l]);
   if (!$("voice-engine").options.length) {
