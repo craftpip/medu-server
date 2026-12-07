@@ -2377,31 +2377,24 @@ function deskBuild(station) {
   // RJ talk: who speaks, what they say, and then hear it, play it over the station or put
   // it on the schedule. Everything said is kept below, to hear and air again.
   e.talk = el("div", "desk-talk");
-  e.speaker = el("select"); e.speaker.setAttribute("aria-label", "Who speaks");
-  const speakers = [["", station.rj?.enabled ? `The station's hosts (${hosts.join(", ") || "RJ"})` : "The station's voice"],
-    ...(fmAI?.rjs || []).map(r => [`rj:${r.id}`, r.name]),
-    ...(fmAI?.voices || []).filter(v => v.ready).map(v => [`voice:${v.id}`, `${v.name} (voice)`])];
-  fillSelect(e.speaker, speakers, localStorage.getItem(`fm-speaker-${station.id}`) || "");
-  if (e.speaker.selectedIndex < 0) e.speaker.value = "";
-  e.speaker.addEventListener("change", () => localStorage.setItem(`fm-speaker-${station.id}`, e.speaker.value));
   e.text = el("textarea"); e.text.rows = 3; e.text.maxLength = 2000;
-  e.text.placeholder = hosts.length > 1 ? `${hosts[0]}: Big news, everyone!\n${hosts[1]}: Wait, what?` : "Big news, everyone! Tonight at nine…";
   // A tap types a name: a line that starts with one ("Zara: …") is spoken by them.
   const names = [...new Set([...hosts, ...(fmAI?.rjs || []).map(r => r.name), ...(fmAI?.voices || []).filter(v => v.ready).map(v => v.name)])];
-  e.who = el("div", "desk-hosts"); e.who.append(el("span", "faint small", "Start a line with:"));
+  e.text.placeholder = names.length > 1 ? `${names[0]}: Big news, everyone!\n${names[1]}: Wait, what?` : "Big news, everyone! Tonight at nine…";
+  e.who = el("div", "desk-hosts"); e.who.append(el("span", "faint small", "Who says it:"));
   for (const name of names) {
     const chip = el("button", "chip", name); chip.type = "button";
     chip.addEventListener("click", () => { const t = e.text; t.value += `${t.value && !t.value.endsWith("\n") ? "\n" : ""}${name}: `; t.focus(); });
     e.who.append(chip);
   }
-  e.who.hidden = names.length < 2;
+  e.who.hidden = !names.length;
   e.micState = el("div", "");
   const say = then => async () => {
     const text = e.text.value.trim();
     if (!text) { e.text.focus(); throw new Error("Type what to say first."); }
     e.micState.replaceChildren(progressLine(null, "Saying it"));
     try {
-      const talk = await api(`/backend/v1/admin/fm/${station.id}/talks`, { method: "POST", body: JSON.stringify({ text, speaker: e.speaker.value }) });
+      const talk = await api(`/backend/v1/admin/fm/${station.id}/talks`, { method: "POST", body: JSON.stringify({ text }) });
       e.text.value = ""; await deskTalks();
       await then(talk);
     } finally { e.micState.replaceChildren(); }
@@ -2412,8 +2405,7 @@ function deskBuild(station) {
     go("Over", "Says it, then plays it over the station in 5 seconds", say(talk => talkAir(talk, "over")), "primary"),
     go("Next", "Says it, then puts it on the schedule after the next minute", say(talk => talkAir(talk, "next"))));
   e.talks = el("ul", "takes");
-  e.talk.append(el("label", "field", ""), e.who, e.text, e.micState, talkRow, el("p", "small desk-said", "Said before"), e.talks);
-  e.talk.firstChild.append(el("span", "field-name", "Who speaks"), e.speaker);
+  e.talk.append(e.who, e.text, e.micState, talkRow, el("p", "small desk-said", "Said before"), e.talks);
   deskTalks();
   e.search = el("input"); e.search.type = "search"; e.search.placeholder = "Find a song: title or artist"; e.search.setAttribute("aria-label", "Find a song"); e.search.hidden = true;
   let timer;
