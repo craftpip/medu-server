@@ -2095,6 +2095,10 @@ $("rj-pick").addEventListener("change", () => {
   $("rj-style").value = rj.style; $("rj-language").value = rj.language; $("rj-voice").value = rj.voice_id || "";
   $("rj-on").checked = true; $("rj-on").dispatchEvent(new Event("change", { bubbles: true }));
 });
+[1, 2].forEach(n => $(`co${n}-remove`).addEventListener("click", () => {
+  for (const part of ["pick", "name", "voice", "persona"]) $(`co${n}-${part}`).value = "";
+  notice("Removed. Press Save to put the change on air.");
+}));
 [1, 2].forEach(n => $(`co${n}-pick`).addEventListener("change", () => {
   const rj = rjPicked($(`co${n}-pick`).value); if (!rj) return;
   $(`co${n}-name`).value = rj.name; $(`co${n}-persona`).value = rj.persona || ""; $(`co${n}-voice`).value = rj.voice_id || "";
