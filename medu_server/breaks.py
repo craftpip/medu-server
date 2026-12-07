@@ -498,8 +498,9 @@ class Breaks:
         go on air: [(id, seconds), (id, seconds)]."""
         talk_id, rest_id = uuid.uuid4().hex, uuid.uuid4().hex
         talk_path, rest_path = f"links/{talk_id}.mp3", f"songs/{rest_id}.mp3"
+        gain = song.get("NormalizationGain")  # the apps play the song this much quieter
         length = await asyncio.to_thread(talk_over, self.ai.ffmpeg, pcm, source,
-                                         self.audio_dir / talk_path, at)
+                                         self.audio_dir / talk_path, at, gain or 0.0)
         await asyncio.to_thread(rest_of, self.ai.ffmpeg, source, self.audio_dir / rest_path,
                                 at + length)
         length = await asyncio.to_thread(duration_of, self.ai.ffmpeg,
@@ -512,10 +513,12 @@ class Breaks:
         insert = ("INSERT INTO fm_breaks (id, station_id, kind, start, seconds, data, status, "
                   "path, text) VALUES (?, ?, ?, 0, ?, ?, 'ready', ?, ?)")
         db.execute(insert, (talk_id, station_id, "link", round(length, 3), json.dumps(
-            {"kind": "say", "say": text, "over": song["Id"], "before": [], "after": None}),
+            {"kind": "say", "say": text, "over": song["Id"], "gain": gain, "before": [],
+             "after": None}),
             talk_path, text))
         db.execute(insert, (rest_id, station_id, "song", round(rest, 3), json.dumps(
-            {"item": song["Id"], "offset": at + length, "about": about}), rest_path, ""))
+            {"item": song["Id"], "offset": at + length, "about": about, "gain": gain}),
+            rest_path, ""))
         self.known.update((talk_id, rest_id))
         return [(talk_id, round(length, 3)), (rest_id, round(rest, 3))]
 
@@ -920,6 +923,7 @@ class Breaks:
                     "AlbumPrimaryImageTag": about.get("AlbumPrimaryImageTag"),
                     "RunTimeTicks": int(row["seconds"] * 10_000_000), "IsFolder": False,
                     "Container": "mp3", "ImageTags": {},
+                    "NormalizationGain": data.get("gain"),
                     "MeduFm": {"break": "song", "kind": "", "text": "",
                                "item": data.get("item")}}
         if row and row["kind"] == "ad" and data.get("spot") == "jingle":
@@ -935,6 +939,7 @@ class Breaks:
                 "Artists": [artist], "AlbumArtist": where, "Album": "MĒDU FM",
                 "RunTimeTicks": int((row["seconds"] if row else 0) * 10_000_000),
                 "IsFolder": False, "Container": "mp3", "ImageTags": {},
+                "NormalizationGain": data.get("gain"),  # of the song the hosts talk over
                 "MeduFm": {"break": row["kind"] if row else "link",
                            "kind": data.get("kind", "") if row else "",
                            "text": row["text"] if row else ""}}

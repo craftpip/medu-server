@@ -431,7 +431,7 @@ def produce(ffmpeg, voice_pcm, path, seconds=None, tempo=1.0, bed=None, sting=No
 OVER_LEAD, OVER_TAIL = 1.0, 1.4
 
 
-def talk_over(ffmpeg, voice_pcm, song, path, at):
+def talk_over(ffmpeg, voice_pcm, song, path, at, gain=0.0):
     """The hosts talking over a song: the song from `at` seconds in, at its own loudness,
     dipping under the voices (PCM) and coming back up after them. Returns how long it is."""
     total = OVER_LEAD + length_of(voice_pcm) + OVER_TAIL
@@ -442,7 +442,11 @@ def talk_over(ffmpeg, voice_pcm, song, path, at):
     down, up = OVER_LEAD - 0.5, OVER_LEAD + length_of(voice_pcm)
     dip = (f"volume=eval=frame:volume='1-0.76*clip((t-{down:.3f})/0.5,0,1)"
            f"*clip(({up + 1.0:.3f}-t)/1.0,0,1)'")
-    graph = (f"[0:a]{VOICE_CHAIN},loudnorm=I=-13:TP=-1.5:LRA=9,{stereo},adelay={delay}|{delay},"
+    # The apps turn the whole piece down by the song's own gain (`gain` dB, as they do the
+    # song), so the voices are raised by as much first and come out at their usual level.
+    lift = min(12.0, max(0.0, -gain))
+    graph = (f"[0:a]{VOICE_CHAIN},loudnorm=I=-13:TP=-1.5:LRA=9,volume={lift:.2f}dB,"
+             f"{stereo},adelay={delay}|{delay},"
              f"apad=whole_dur={total + 1:.3f}[v];[1:a]{stereo},{dip}[s];"
              f"[s][v]amix=inputs=2:normalize=0:duration=first,atrim=0:{total:.3f},"
              "alimiter=limit=0.97:level=false[out]")
