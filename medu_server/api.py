@@ -12,9 +12,9 @@ from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import activity as activity_log
 from . import libraries
 from .audiomuse import ProviderUnavailable
+from .dashboard import activity_payload, audiomuse_status, schedule, status_payload
 from .devices import client_info
 from .fm import DEFAULT_REFRESH_HOURS
 from .jellyfin import key, valid_id
@@ -280,6 +280,20 @@ async def devices_socket(websocket: WebSocket):
         websocket, identity, client_info(websocket.headers).get("device_id"))
 
 
+@router.websocket("/v1/dashboard/socket")
+async def dashboard_socket(websocket: WebSocket):
+    """The dashboard's pages, live (see dashboard.py): the page subscribes to the topics
+    the view it shows needs and gets each again whenever it changes. Authenticates like the
+    GETs (`?ApiKey=`); topics other than `devices` are for administrators only."""
+    try:
+        identity = await websocket.app.state.jellyfin.identity(websocket)
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    await websocket.app.state.dashboard.serve(websocket, identity)
+
+
 @router.get("/v1/devices/{device_id}/queue")
 async def device_queue(request: Request, device_id: str = PathParam(pattern=DEVICE_ID),
                        limit: int = Query(100, ge=1, le=500)):
@@ -417,74 +431,14 @@ async def record_radio_stations(request: Request, body: RadioStations,
 async def admin_status(request: Request):
     await who(request, admin=True)
     state = request.app.state
-    provider = {"configured": state.audiomuse.configured, "reachable": False}
-    if state.audiomuse.configured:
-        try:
-            provider["models"] = await state.audiomuse.status()
-            provider["reachable"] = True
-            provider["task"] = await state.audiomuse.task(
-                state.catalogue.status()["tracks"])
-            provider["history"] = state.catalogue.record_audiomuse(provider["task"])
-            # Exact coverage from per-track checks; AudioMuse's own totals don't match the library.
-            provider["coverage"] = activity_log.audiomuse_coverage(state.catalogue)
-            if provider["task"]:
-                activity_log.record_audiomuse_count(state.catalogue,
-                                                    provider["task"].get("songs_analyzed"))
-        except ProviderUnavailable:
-            provider["error"] = "AudioMuse is unavailable, unauthorized or not initialized"
-    return {"catalogue": state.catalogue.status(), "acoustic": state.acoustic.status(),
-            "audiomuse": provider, "indexing_configured": state.settings.indexing_configured,
-            "path_mapping_count": len(state.acoustic.path_map),
-            "music_libraries": state.acoustic.libraries(),
-            "schedule": schedule(state)}
+    return status_payload(state, await audiomuse_status(state))
 
 
 @router.get("/v1/admin/activity")
 async def admin_activity(request: Request, days: Annotated[int, Query(ge=1, le=31)] = 7):
     """Analysis progress per 15 minutes (added, analysed, failed) and what runs right now."""
     await who(request, admin=True)
-    state = request.app.state
-    sync = (state.catalogue.status().get("last_run") or {}).get("state") == "running"
-    acoustic = state.acoustic.status()
-    local = ((acoustic.get("last_run") or acoustic.get("last") or {}).get("state") == "running")
-    rate = state.acoustic.progress.rate() if local and state.acoustic.progress else None
-    with state.catalogue.db() as db:
-        task = db.execute("SELECT status FROM audiomuse_tasks ORDER BY last_seen DESC LIMIT 1"
-                          ).fetchone()
-    muse = bool(task and str(task[0] or "").upper() in activity_log.ACTIVE)
-    data = activity_log.progress(state.catalogue, days, running={
-        "sync": sync, "local": local, "audiomuse": muse,
-        "local_rate": rate * 3600 if rate is not None else None})
-    # Pending right now, from live counts (the chart's line is sampled every few minutes).
-    tracks = state.catalogue.status()["tracks"]
-    data["now"]["tracks"] = tracks
-    coverage = activity_log.audiomuse_coverage(state.catalogue, 0)
-    covered = coverage["known"] if coverage["complete"] else None
-    with state.catalogue.db() as db:
-        activity_log.ensure_tables(db)
-        if covered is None and state.audiomuse.configured:
-            covered = activity_log.latest_audiomuse_done(db)  # still checking new tracks
-        now = datetime.now(timezone.utc)
-        covered = activity_log.RunCredit(db, now)(now.timestamp(), covered, tracks)
-    data["now"]["audiomuse"]["covered"] = covered
-    data["now"]["audiomuse"]["checked"] = coverage["checked"]
-    held = state.acoustic.held_count()
-    data["now"]["pending"] = activity_log.pending_counts(
-        tracks, acoustic["analyzed"] + held if state.acoustic.available else None, covered)
-    data["now"]["pending"]["failed"] = held
-    return data
-
-
-def schedule(state):
-    """When the catalogue syncs by itself, and what follows each sync."""
-    hours = state.settings.sync_interval_hours
-    due = state.catalogue.seconds_until_due(hours * 3600) if hours else None
-    last_auto = state.catalogue.meta("audiomuse_auto_last")
-    return {"sync_interval_hours": hours or None,
-            "next_sync_seconds": max(0, due) if due is not None else None,
-            "acoustic_after_sync": bool(state.settings.acoustic_auto_analysis),
-            "audiomuse_after_sync": state.catalogue.meta("audiomuse_after_sync") == "1",
-            "audiomuse_auto_last": json.loads(last_auto) if last_auto else None}
+    return activity_payload(request.app.state, days)
 
 
 class AdminSettings(Input):
@@ -572,9 +526,11 @@ async def cancel_acoustic(request: Request):
 async def start_neural(request: Request, body: Analysis):
     await who(request, admin=True)
     try:
-        return await request.app.state.audiomuse.start(body.recent_albums)
+        started = await request.app.state.audiomuse.start(body.recent_albums)
     except ProviderUnavailable:
         raise HTTPException(503, "AudioMuse analysis could not be started") from None
+    request.app.state.dashboard.forget()  # open status pages hear of it at once
+    return started
 
 
 # ---------------------------------------------------------------------- MĒDU FM

@@ -925,16 +925,22 @@ class DeviceHub:
         if channel:
             channel.wake.set()
 
-    async def serve(self, websocket, identity, current):
-        """Run one accepted socket until it disconnects."""
-        listener = Listener(websocket, identity, current)
-        user = key(identity.user_id)
+    def join(self, listener):
+        """Add a listener to its user's channel; it gets the list at once. Returns what
+        `leave` needs: (user, channel)."""
+        user = key(listener.identity.user_id)
         channel = self.channels.get(user)
         if channel is None:
             channel = self.channels[user] = Channel()
             channel.task = asyncio.create_task(self.run(user, channel))
         channel.listeners.append(listener)
         channel.wake.set()
+        return user, channel
+
+    async def serve(self, websocket, identity, current):
+        """Run one accepted socket until it disconnects."""
+        listener = Listener(websocket, identity, current)
+        user, channel = self.join(listener)
 
         async def ping():
             while not listener.closed:

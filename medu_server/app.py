@@ -24,6 +24,7 @@ from .beds import Beds
 from .breaks import Breaks
 from .catalogue import Catalogue
 from .config import Settings
+from .dashboard import Dashboard
 from .devices import Devices, client_info
 from .echo import Echo
 from .echo import router as echo_router
@@ -224,6 +225,7 @@ def create_app(settings: Settings | None = None, *, transport=None):
             app.state.breaks.clock = lambda: app.state.fm.clock()
             app.state.fm.devices = app.state.devices
             app.state.beds = Beds(app.state.breaks, app.state.jellyfin, app.state.fm)
+            app.state.dashboard = Dashboard(app.state, VERSION)
             app.state.taste = Taste(app.state.jellyfin, app.state.audiomuse,
                                     app.state.experience)
             app.state.recommendations = Recommendations(

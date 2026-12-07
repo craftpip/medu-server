@@ -2,6 +2,8 @@
 const $ = id => document.getElementById(id);
 let token = "", user = null, items = [], radio = null, polling = null, devicePolling = null;
 let noticeTimer;
+// The dashboard's socket (see "The dashboard's socket" below).
+let dash = null, dashSent = "", dashSeen = {}, dashFallback = null, dashPolling = false;
 // Current Jellyfin scheme; newer servers reject the legacy X-Emby-Token header.
 const CLIENT = 'MediaBrowser Client="MEDU Server", Device="Browser", DeviceId="medu-server-dashboard", Version="0.2.0"';
 function authorization() { return token ? `${CLIENT}, Token="${token}"` : CLIENT; }
@@ -75,6 +77,25 @@ function failLoading() {
   emptyText("That didn't work. Try again in a moment.");
 }
 function emptyText(text) { $("empty").querySelector("p").textContent = text; $("empty").hidden = !text; }
+// Writes that leave the page alone when nothing changed: a live page is redrawn only where
+// something is new, so nothing flickers, and focus, scroll and selection stay put.
+const nodeOf = n => typeof n === "string" ? $(n) : n;
+function setText(n, text) { n = nodeOf(n); text = String(text ?? ""); if (n && n.textContent !== text) n.textContent = text; }
+function setHidden(n, hidden) { n = nodeOf(n); hidden = Boolean(hidden); if (n && n.hidden !== hidden) n.hidden = hidden; }
+function setClass(n, cls) { n = nodeOf(n); if (n && n.className !== cls) n.className = cls; }
+function setWidth(n, width) { n = nodeOf(n); if (n && n.style.width !== width) n.style.width = width; }
+function setDisabled(n, off) { n = nodeOf(n); off = Boolean(off); if (n && n.disabled !== off) n.disabled = off; }
+// Rebuilds a node's children only when what they show (`what`) changed.
+function fill(n, what, build) {
+  n = nodeOf(n); const sig = JSON.stringify(what);
+  if (n._sig === sig) return false;
+  n._sig = sig; n.replaceChildren(...build()); return true;
+}
+// Puts `nodes` in `parent` in this order, moving only what is out of place.
+function place(parent, nodes) {
+  nodes.forEach((child, i) => { if (parent.children[i] !== child) parent.insertBefore(child, parent.children[i] || null); });
+  while (parent.children.length > nodes.length) parent.lastElementChild.remove();
+}
 
 // ------------------------------------------------------------ Views (sidebar)
 const VIEWS = ["status", "discover", "fm", "voices", "settings", "devices", "data"];
@@ -110,6 +131,7 @@ function showView() {
   if (!(view === "fm" && stationInPath()) && location.pathname !== `/backend/${view}`) history.replaceState(null, "", `/backend/${view}`);
   if (view === "fm" && user?.administrator) stationRoute();
   if ((view === "voices" || view === "settings") && user?.administrator) loadAI().catch(error => notice(error.message, true));
+  dashSubscribe();
 }
 document.addEventListener("click", event => {
   const link = event.target.closest('a[href^="/backend/"]');
@@ -134,7 +156,7 @@ async function action(button, work) {
 function signout() {
   closePlayer();
   token = ""; user = null; radio = null; items = []; forgetSession();
-  clearTimeout(polling); polling = null; clearTimeout(devicePolling); devicePolling = null;
+  clearTimeout(polling); polling = null; clearTimeout(devicePolling); devicePolling = null; dashClose();
   $("workspace").hidden = true; $("login-panel").hidden = false;
   $("identity").textContent = "";
   $("results").replaceChildren(); $("password").value = "";
@@ -173,12 +195,11 @@ async function enter(name) {
       if (view.CollectionType === "music") $("library").append(new Option(view.Name, view.Id));
     }
   } catch { notice("Signed in. Library selection is unavailable; using your music access."); }
-  pollDevices();
+  // Everything the dashboard shows that changes comes over its socket; until it is open (or
+  // if it can't be), over HTTP.
+  dashConnect();
   loadOptions().then(loadTaste);
-  if (user.administrator) {
-    loadStations();
-    await poll();
-  }
+  if (user.administrator) loadStations();
 }
 // The login panel starts hidden so a restored session doesn't flash it on refresh.
 const saved = recall();
@@ -194,10 +215,10 @@ $("logout").addEventListener("click", async () => {
 const ACTIVE_TASK = new Set(["NEW", "PENDING", "QUEUED", "STARTED", "PROGRESS", "RUNNING"]);
 // percent: number for a determinate bar, null for an indeterminate one, undefined to hide.
 function meter(id, percent) {
-  const node = $(id);
-  node.hidden = percent === undefined;
-  node.classList.toggle("indeterminate", percent === null);
-  node.firstElementChild.style.width = percent == null ? "" : `${Math.max(0, Math.min(100, percent))}%`;
+  const bar = $(id);
+  setHidden(bar, percent === undefined);
+  if (bar.classList.contains("indeterminate") !== (percent === null)) bar.classList.toggle("indeterminate", percent === null);
+  setWidth(bar.firstElementChild, percent == null ? "" : `${Math.max(0, Math.min(100, percent))}%`);
 }
 function duration(seconds) {
   if (!Number.isFinite(seconds)) return "";
@@ -219,9 +240,10 @@ function span(startIso, endIso) {
   return Number.isFinite(a) && Number.isFinite(b) ? duration((b - a) / 1000) : "";
 }
 function facts(id, rows) {
-  $(id).replaceChildren(...rows.filter(([, v]) => v !== "" && v != null).flatMap(([k, v]) => [el("dt", "", k), el("dd", "", String(v))]));
+  const shown = rows.filter(([, v]) => v !== "" && v != null).map(([k, v]) => [k, String(v)]);
+  fill(id, shown, () => shown.flatMap(([k, v]) => [el("dt", "", k), el("dd", "", v)]));
 }
-function stateBadge(id, text, tone) { const n = $(id); n.textContent = text; n.className = `pill-state ${tone || ""}`; }
+function stateBadge(id, text, tone) { setText(id, text); setClass(id, `pill-state ${tone || ""}`); }
 const n = v => Number.isFinite(v) ? v.toLocaleString() : "—";
 const pct = (a, b) => b ? Math.round(a / b * 1000) / 10 : 0;
 const MODELS = {
@@ -238,23 +260,35 @@ async function loadServerFacts() {
     api("/backend/v1/ready").catch(() => null),
   ]);
 }
+// Read over HTTP: while the dashboard's socket is down, and by the Refresh button.
 async function refresh() {
   if (!capabilities) await loadServerFacts();
   else [health, ready] = await Promise.all([api("/backend/v1/health").catch(() => null), api("/backend/v1/ready").catch(() => null)]);
   const status = await api("/backend/v1/admin/status");
   updatedAt = Date.now();
+  return renderStatus(status);
+}
+// From the socket: it says itself whether Jellyfin answers, and the server's version.
+function statusPushed(status) {
+  health = { status: "ok", version: status.version }; ready = status.jellyfin_ready ? { status: "ready" } : null;
+  updatedAt = Date.now(); renderStatus(status); setHidden("server-view-loading", true);
+  if (!capabilities) api("/backend/v1/capabilities").then(c => { capabilities = c; renderStatus(status); }, () => {});
+}
+// Draws the status page from what the server said. Run again with the same status it changes
+// nothing, except times written relative to now ("2 minutes ago").
+function renderStatus(status) {
   const tracks = status.catalogue.tracks;
   const sync = status.catalogue.last_run;
   const syncing = sync?.state === "running";
 
   // Catalogue
-  $("catalogue-count").textContent = n(tracks);
+  setText("catalogue-count", n(tracks));
   // Jellyfin's own count from the server's check every 5 minutes: new downloads show here
   // before the sync that adds them has run.
   const upstream = status.catalogue.upstream?.tracks, waiting = !syncing && Number.isFinite(upstream) ? upstream - tracks : 0;
   const waitingText = waiting > 0 ? `Jellyfin has ${n(waiting)} new songs · syncing within 5 minutes`
     : waiting < 0 ? `${n(-waiting)} songs were removed in Jellyfin · syncing within 5 minutes` : "";
-  $("catalogue-state").textContent = waitingText || (sync ? (syncing ? `Syncing · ${n(sync.count)} songs read${tracks ? " · " + eta(sync.eta_seconds) : ""}` : `Last sync ${sync.state} ${since(sync.finished)}`) : "No sync yet");
+  setText("catalogue-state", waitingText || (sync ? (syncing ? `Syncing · ${n(sync.count)} songs read${tracks ? " · " + eta(sync.eta_seconds) : ""}` : `Last sync ${sync.state} ${since(sync.finished)}`) : "No sync yet"));
   const syncTotal = sync?.total || tracks;
   meter("catalogue-meter", syncing ? (syncTotal ? (sync.count / syncTotal) * 100 : null) : undefined);
   facts("catalogue-facts", sync ? [["Started", new Date(sync.started).toLocaleString()], ["Took", span(sync.started, sync.finished)], ["Songs read", n(sync.count)], ["Error", sync.error || ""]] : []);
@@ -263,10 +297,10 @@ async function refresh() {
   const run = status.acoustic.last_run;
   const analysing = run?.state === "running";
   const done = run ? run.processed + run.skipped + run.failed : 0;
-  $("acoustic-count").textContent = n(status.acoustic.analyzed);
-  $("acoustic-state").textContent = run
+  setText("acoustic-count", n(status.acoustic.analyzed));
+  setText("acoustic-state", run
     ? (analysing ? `Analysing · ${n(done)} / ${n(tracks)} checked · ${eta(run.eta_seconds)}` : `Last run ${run.state} ${since(run.finished)}`)
-    : status.acoustic.available ? "Ready · acoustic baseline, not neural" : "Configure mounts and FFmpeg";
+    : status.acoustic.available ? "Ready · acoustic baseline, not neural" : "Configure mounts and FFmpeg");
   const total = run?.total || tracks;
   meter("acoustic-meter", analysing ? (total ? (done / total) * 100 : null) : undefined);
   facts("acoustic-facts", [
@@ -287,19 +321,19 @@ async function refresh() {
   const cov = muse.coverage || null, songsIn = task?.songs_analyzed;
   const covered = cov?.complete ? cov.known : null;
   const notYet = cov?.complete ? cov.missing_count : 0;
-  $("provider-detail").textContent = muse.reachable
+  setText("provider-detail", muse.reachable
     ? [covered != null ? `AudioMuse has analysed ${n(covered)} of your ${n(tracks)} tracks.`
         : cov ? `Checking which tracks AudioMuse has analysed: ${n(cov.checked)} of ${n(cov.tracks)} checked so far.` : "Connected.",
        notYet ? `${n(notYet)} haven't been analysed yet, so vibe search, taste and smart mixes don't know them.` : "",
        clap && clap.count === 0 && clap.total > 0 ? `The vibe search index isn't built yet (${n(clap.total)} songs waiting).` : ""].filter(Boolean).join(" ")
-    : muse.error || "Add AUDIOMUSE_URL to enable neural features.";
+    : muse.error || "Add AUDIOMUSE_URL to enable neural features.");
   const museBusy = Boolean(task && ACTIVE_TASK.has(task.status.toUpperCase()));
   const musePercent = covered != null && tracks
     ? Math.min(100, covered / tracks * 100)
     : Number.isFinite(task?.progress) ? task.progress : null;
-  $("ai-task").hidden = !task;
+  setHidden("ai-task", !task);
   if (task) {
-    $("ai-task-title").textContent = museBusy ? "Analysis running" : "Last analysis run";
+    setText("ai-task-title", museBusy ? "Analysis running" : "Last analysis run");
     stateBadge("ai-task-status", task.status.charAt(0) + task.status.slice(1).toLowerCase(), museBusy ? "busy" : task.status.toUpperCase() === "SUCCESS" ? "ok" : "bad");
     meter("provider-meter", museBusy ? musePercent : undefined);
     // AudioMuse reports progress in albums ("Albums 95/95"); say it in songs instead.
@@ -308,9 +342,9 @@ async function refresh() {
     const message = !albumsOnly ? task.message
       : museBusy ? (runSongs != null ? `${n(runSongs)} new songs analysed so far` : "Analysing")
       : runSongs != null ? (runSongs ? `Analysed ${n(runSongs)} new songs` : notYet ? `Finished without analysing anything, but ${n(notYet)} songs are still missing (MĒDU retries once by itself)` : "Nothing new to analyse — every song was already done") : "";
-    $("provider-task").textContent = [message,
+    setText("provider-task", [message,
       !museBusy && notYet && runSongs !== 0 ? `${n(notYet)} songs in your library still aren't analysed.` : "",
-      ...(task.failed_reasons || [])].filter(Boolean).join(" · ");
+      ...(task.failed_reasons || [])].filter(Boolean).join(" · "));
     facts("ai-task-facts", [
       ["Type", (task.task_type || "").replaceAll("_", " ")],
       ["Tracks analysed", covered != null ? `${n(covered)} of ${n(tracks)}` : cov ? "checking…" : ""],
@@ -320,7 +354,7 @@ async function refresh() {
       ["Time left", museBusy ? eta(task.eta_seconds) : ""],
     ]);
   }
-  $("ai-models").replaceChildren(...Object.entries(models).map(([key, m]) => {
+  fill("ai-models", models, () => Object.entries(models).map(([key, m]) => {
     const [name, what] = MODELS[key] || [key, ""];
     const local = m.local || {}, p = Number.isFinite(local.percentage) ? local.percentage : null;
     const row = el("div", "model" + (m.enabled ? "" : " off"));
@@ -331,24 +365,24 @@ async function refresh() {
       el("p", "faint small model-count", m.enabled && Number.isFinite(local.count) ? `${n(local.count)} of ${n(local.total)} unique songs` : m.enabled ? "" : "Turned off in AudioMuse"), bar);
     return row;
   }));
-  $("ai-server").textContent = muse.models?.server_id ? `AudioMuse server ${muse.models.server_id}` : "";
+  setText("ai-server", muse.models?.server_id ? `AudioMuse server ${muse.models.server_id}` : "");
 
   // Headline numbers
   const coverage = status.audiomuse.coverage;
   const analysed = coverage?.complete ? coverage.known : null;
-  $("st-tracks").textContent = n(tracks);
-  $("st-tracks-sub").textContent = waiting > 0 ? `+${n(waiting)} new in Jellyfin, syncing soon` : sync?.finished ? `synced ${since(sync.finished)}` : "";
+  setText("st-tracks", n(tracks));
+  setText("st-tracks-sub", waiting > 0 ? `+${n(waiting)} new in Jellyfin, syncing soon` : sync?.finished ? `synced ${since(sync.finished)}` : "");
   const exactPct = v => { const p = tracks ? (v / tracks) * 100 : 0; return p >= 99.95 && v < tracks ? "99.9" : p.toFixed(p < 100 && p >= 99 ? 1 : 0); };
-  $("st-ai").textContent = Number.isFinite(analysed) ? `${exactPct(analysed)}%` : coverage ? "Checking…" : "—";
-  $("st-ai-sub").textContent = Number.isFinite(analysed)
+  setText("st-ai", Number.isFinite(analysed) ? `${exactPct(analysed)}%` : coverage ? "Checking…" : "—");
+  setText("st-ai-sub", Number.isFinite(analysed)
     ? `${n(analysed)} of ${n(tracks)} tracks` + (tracks - analysed > 0 ? ` · ${n(tracks - analysed)} not analysed` : " · nothing waiting")
-    : coverage ? `${n(coverage.checked)} of ${n(coverage.tracks)} tracks checked` : muse.reachable ? "" : "AudioMuse not connected";
-  $("st-ai-bar").style.width = `${Number.isFinite(analysed) && tracks ? (analysed / tracks) * 100 : 0}%`;
+    : coverage ? `${n(coverage.checked)} of ${n(coverage.tracks)} tracks checked` : muse.reachable ? "" : "AudioMuse not connected");
+  setWidth("st-ai-bar", `${Number.isFinite(analysed) && tracks ? (analysed / tracks) * 100 : 0}%`);
   renderMuseMissing(coverage);
-  $("st-clap").textContent = clap ? n(clap.count) : "—";
+  setText("st-clap", clap ? n(clap.count) : "—");
   // CLAP counts unique songs (a song kept in several playlist folders counts once).
-  $("st-clap-sub").textContent = !clap ? "needs AudioMuse CLAP"
-    : Number.isFinite(analysed) ? `unique songs · ${n(analysed)} of ${n(tracks)} tracks searchable` : "unique songs searchable by description";
+  setText("st-clap-sub", !clap ? "needs AudioMuse CLAP"
+    : Number.isFinite(analysed) ? `unique songs · ${n(analysed)} of ${n(tracks)} tracks searchable` : "unique songs searchable by description");
   renderDeviceStat();
 
   // Health
@@ -359,24 +393,24 @@ async function refresh() {
     ["Catalogue", sync?.state === "completed" || syncing, syncing ? "syncing" : sync ? sync.state : "never synced"],
     ["Indexing account", status.indexing_configured, status.indexing_configured ? "set" : "missing"],
   ];
-  $("checks").replaceChildren(...checks.map(([name, good, text]) => {
+  fill("checks", checks, () => checks.map(([name, good, text]) => {
     const c = el("div", "check " + (good ? "ok" : "bad")); c.append(el("i"), el("b", "", name), el("span", "", text)); return c;
   }));
   const bad = checks.filter(c => !c[1]).map(c => c[0]);
   const busy = syncing || analysing || museBusy;
-  $("health").className = "health " + (bad.length ? "bad" : busy ? "busy" : notYet ? "warn" : "ok");
-  $("health-title").textContent = bad.length ? `Needs attention: ${bad.join(", ")}` : busy ? "Working"
-    : notYet ? `Running · ${n(notYet)} songs not analysed by AudioMuse yet` : "Everything is running";
-  $("health-detail").textContent = busy
+  setClass("health", "health " + (bad.length ? "bad" : busy ? "busy" : notYet ? "warn" : "ok"));
+  setText("health-title", bad.length ? `Needs attention: ${bad.join(", ")}` : busy ? "Working"
+    : notYet ? `Running · ${n(notYet)} songs not analysed by AudioMuse yet` : "Everything is running");
+  setText("health-detail", busy
     ? [syncing && "syncing the catalogue", analysing && "analysing local files", museBusy && "AudioMuse is analysing"].filter(Boolean).join(" · ")
-    : bad.length ? "" : `${n(tracks)} songs · vibe search ready for ${clap ? n(clap.count) : 0}`;
+    : bad.length ? "" : `${n(tracks)} songs · vibe search ready for ${clap ? n(clap.count) : 0}`);
 
   // Features
   const cap = capabilities || {};
   const FEATURES = [["jellyfin_gateway", "Jellyfin gateway"], ["per_user_login", "Sign in per user"], ["vibe_search", "Vibe search"], ["vibe_steering", "Vibe steering"],
     ["taste_profile", "Taste pills"], ["personal_recommendations", "Personal suggestions"], ["smart_mix", "Smart Instant Mix"], ["radio", "Radio"], ["radio_sync", "Radio sync"],
     ["devices", "MĒDU Party"], ["exclusive_playback", "One device at a time"], ["live_audio", "MĒDU Echo"], ["local_acoustic", "Local acoustic"], ["catalogue_sync", "Catalogue sync"]];
-  $("features").replaceChildren(...FEATURES.map(([key, label]) => {
+  fill("features", cap, () => FEATURES.map(([key, label]) => {
     const v = cap[key], on = Boolean(v);
     const f = el("div", "feat" + (on ? " on" : ""));
     f.append(el("i"), el("span", "", label));
@@ -385,11 +419,11 @@ async function refresh() {
   }));
 
   lastStatus = status; renderSchedule(status.schedule || {}); renderHistory();
-  $("diagnostics").textContent = JSON.stringify({ status, capabilities, health, ready }, null, 2);
-  $("sync").disabled = !status.indexing_configured || syncing;
-  $("analyze-local").disabled = !status.acoustic.available || analysing;
-  $("analyze-ai").disabled = !muse.reachable || museBusy;
-  $("server-badge").hidden = !busy;
+  setText("diagnostics", JSON.stringify({ status, capabilities, health, ready }, null, 2));
+  setDisabled("sync", !status.indexing_configured || syncing);
+  setDisabled("analyze-local", !status.acoustic.available || analysing);
+  setDisabled("analyze-ai", !muse.reachable || museBusy);
+  setHidden("server-badge", !busy);
   tickUpdated();
   return busy;
 }
@@ -399,12 +433,14 @@ function inHours(seconds) {
   return seconds < 90 ? "in a moment" : `in ${duration(seconds).replace(/ \d+s$/, "")}`;
 }
 function renderSchedule(sch) {
-  $("sch-sync").textContent = sch.sync_interval_hours ? `Every ${sch.sync_interval_hours} hours, and within 5 minutes whenever songs are added or removed in Jellyfin` : "Within 5 minutes whenever songs are added or removed in Jellyfin (no timed full sync: set SYNC_INTERVAL_HOURS)";
-  stateBadge("sch-sync-next", sch.sync_interval_hours ? `Next ${inHours(sch.next_sync_seconds)}` : "Manual", sch.sync_interval_hours ? "ok" : "");
+  setText("sch-sync", sch.sync_interval_hours ? `Every ${sch.sync_interval_hours} hours, and within 5 minutes whenever songs are added or removed in Jellyfin` : "Within 5 minutes whenever songs are added or removed in Jellyfin (no timed full sync: set SYNC_INTERVAL_HOURS)");
+  // next_sync_at is a time, so the countdown runs here between pushes.
+  const next = Number.isFinite(sch.next_sync_at) ? Math.max(0, (sch.next_sync_at - Date.now()) / 1000) : sch.next_sync_seconds;
+  stateBadge("sch-sync-next", sch.sync_interval_hours ? `Next ${inHours(next)}` : "Manual", sch.sync_interval_hours ? "ok" : "");
   stateBadge("sch-acoustic", sch.acoustic_after_sync ? "On" : "Off", sch.acoustic_after_sync ? "ok" : "");
-  $("sch-ai").checked = Boolean(sch.audiomuse_after_sync);
+  if (!$("sch-ai").disabled) $("sch-ai").checked = Boolean(sch.audiomuse_after_sync);  // not while it is being saved
   const last = sch.audiomuse_auto_last;
-  $("sch-ai-last").textContent = last ? last.reason === "retry" ? `Last started automatically ${since(last.at)}, to retry ${n(last.added)} songs AudioMuse had skipped` : `Last started automatically ${since(last.at)}, for ${n(last.added)} new songs` : "";
+  setText("sch-ai-last", last ? last.reason === "retry" ? `Last started automatically ${since(last.at)}, to retry ${n(last.added)} songs AudioMuse had skipped` : `Last started automatically ${since(last.at)}, for ${n(last.added)} new songs` : "");
 }
 $("sch-ai").addEventListener("change", async event => {
   const box = event.currentTarget, on = box.checked;
@@ -451,15 +487,19 @@ function renderHistory() {
     });
     note = "Songs, not albums: waiting = songs in the library AudioMuse hadn't analysed yet. MĒDU Server counts these itself while a run is going, so runs it first saw already finished show —.";
   }
-  table.replaceChildren(el("thead"), el("tbody"));
-  const tr = el("tr"); head.forEach(h => tr.append(cell("th", h))); table.tHead.append(tr);
-  for (const r of rows) {
-    const row = el("tr");
-    r.forEach(v => { const td = el("td"); if (v instanceof Node) td.append(v); else td.textContent = v; row.append(td); });
-    table.tBodies[0].append(row);
+  const shown = JSON.stringify([head, rows.map(r => r.map(v => v instanceof Node ? [v.className, v.textContent] : v))]);
+  if (table._sig !== shown) {
+    table._sig = shown;
+    table.replaceChildren(el("thead"), el("tbody"));
+    const tr = el("tr"); head.forEach(h => tr.append(cell("th", h))); table.tHead.append(tr);
+    for (const r of rows) {
+      const row = el("tr");
+      r.forEach(v => { const td = el("td"); if (v instanceof Node) td.append(v); else td.textContent = v; row.append(td); });
+      table.tBodies[0].append(row);
+    }
+    if (!rows.length) { const row = el("tr"); const td = el("td", "faint", "Nothing yet."); td.colSpan = head.length; row.append(td); table.tBodies[0].append(row); }
   }
-  if (!rows.length) { const row = el("tr"); const td = el("td", "faint", "Nothing yet."); td.colSpan = head.length; row.append(td); table.tBodies[0].append(row); }
-  $("hist-note").textContent = note;
+  setText("hist-note", note);
 }
 // ------------------------------------------------------------ Analysis progress (line chart)
 // One chart, one axis (songs per hour), a line per job. Failures use the reserved red.
@@ -478,7 +518,7 @@ for (const tab of document.querySelectorAll("#activity-range .tab")) tab.addEven
   for (const t of document.querySelectorAll("#activity-range .tab")) t.setAttribute("aria-selected", String(t === tab));
   $("activity-sub").textContent = `Songs added, analysed and failed every 15 minutes over the last ${activityDays === 1 ? "24 hours" : activityDays + " days"}`;
   $("activity-chart").classList.add("stale"); // keep the old chart dimmed while the new range loads
-  loadActivity(true);
+  if (dashLive()) dashSubscribe(); else loadActivity(true);
 });
 const SVGNS = "http://www.w3.org/2000/svg";
 // "style" goes through CSSOM: the page's CSP blocks inline style attributes.
@@ -490,8 +530,7 @@ async function loadActivity(force = false) {
   activityAt = Date.now();
   try {
     activityData = await api(`/backend/v1/admin/activity?days=${activityDays}`);
-    $("activity-chart").classList.remove("stale");
-    renderActivity();
+    activityShown();
   } catch (error) {
     $("activity-chart").removeAttribute("aria-busy"); $("activity-chart").classList.remove("stale");
     $("activity-note").textContent = `Couldn't load analysis progress: ${error.message}`;
@@ -510,6 +549,10 @@ function nowChip(step, label, running, lines, tone = "") {
   for (const line of lines.filter(Boolean)) chip.append(el("span", "dim", line));
   return chip;
 }
+function activityShown() {
+  if ($("activity-chart").classList.contains("stale")) $("activity-chart").classList.remove("stale");
+  renderActivity();
+}
 const latest = (list, key) => { for (let i = list.length - 1; i >= 0; i--) if (list[i][key] != null) return list[i][key]; return null; };
 function renderActivity() {
   const data = activityData; if (!data) return;
@@ -522,7 +565,7 @@ function renderActivity() {
   const pending = now.pending || {};
   const state = (job, rate) => job?.running ? `Running · ${speed(rate) || "measuring speed…"}` : "Idle";
   const waiting = v => (v == null ? null : v ? `${n(v)} waiting` : "Nothing waiting");
-  $("activity-now").replaceChildren(
+  fill("activity-now", [now, sum("added", last24), failed24, lastFailures.length], () => [
     nowChip(1, "Catalogue sync", now.sync?.running, [now.sync?.running ? "Running" : "Idle", `${n(sum("added", last24))} added in 24 h`]),
     nowChip(2, "Local analysis", now.local?.running, [state(now.local, now.local?.per_hour),
       waiting(pending.local) + (lastFailures.length ? ` · ${n(lastFailures.length)} failed, held` : "")]),
@@ -532,12 +575,13 @@ function renderActivity() {
         : pending.failed ? `${n(pending.failed)} failed file${pending.failed === 1 ? "" : "s"} held — see Failed files`
         : now.tracks != null ? `all ${n(now.tracks)} tracks analysed` : ""], pending.total ? "warn" : "good"),
     nowChip(null, failed24 ? `${n(failed24)} failed` : "No failures", false, ["last 24 h"], failed24 ? "bad" : "good"),
-  );
+  ]);
   // Legend = toggles.
-  $("activity-legend").replaceChildren(...SERIES.map(s => {
+  const figures = SERIES.map(s => s.level ? (latest(hours, s.key) == null ? "—" : `${n(latest(hours, s.key))} now`) : n(sum(s.key, hours)));
+  fill("activity-legend", [figures, [...hiddenSeries]], () => SERIES.map((s, i) => {
     const b = el("button", "legend-item"); b.type = "button"; b.setAttribute("aria-pressed", String(!hiddenSeries.has(s.key)));
     const key = el("span", "legend-key"); key.style.background = `var(${s.color})`;
-    const figure = s.level ? (latest(hours, s.key) == null ? "—" : `${n(latest(hours, s.key))} now`) : n(sum(s.key, hours));
+    const figure = figures[i];
     b.append(key, document.createTextNode(`${s.name} · ${figure}`));
     b.addEventListener("click", () => { hiddenSeries.has(s.key) ? hiddenSeries.delete(s.key) : hiddenSeries.add(s.key); renderActivity(); });
     return b;
@@ -553,14 +597,15 @@ function renderActivity() {
     if (h.audiomuse != null) { d.audiomuse = (d.audiomuse || 0) + h.audiomuse; d.peakMuse = Math.max(d.peakMuse, h.audiomuse); }
     d.peakLocal = Math.max(d.peakLocal, h.local); days.set(k, d);
   }
-  const table = $("activity-table"); table.replaceChildren(el("thead"), el("tbody"));
+  const table = $("activity-table"), daySig = JSON.stringify([...days]);
+  if (table._sig !== daySig) { table._sig = daySig; table.replaceChildren(el("thead"), el("tbody"));
   const head = el("tr"); ["Day", "Added", "Locally analysed", "Local top speed", "AudioMuse analysed", "AudioMuse top speed", "Pending at day end", "Failed"].forEach(h => head.append(el("th", "", h))); table.tHead.append(head);
   for (const [k, d] of [...days].reverse()) {
     const row = el("tr");
     [new Date(`${k}T12:00:00`).toLocaleDateString([], { weekday: "long", day: "numeric", month: "short" }), n(d.added), n(d.local), `${n(d.peakLocal * 4)}/h`,
       d.audiomuse == null ? "—" : n(d.audiomuse), d.audiomuse == null ? "—" : `${n(d.peakMuse * 4)}/h`, d.pending == null ? "—" : n(d.pending), n(d.failed)].forEach(v => row.append(el("td", "", v)));
     table.tBodies[0].append(row);
-  }
+  } }
   const notes = ["Each point is 15 minutes; speeds are that 15 minutes × 4 = songs per hour."];
   notes.push("Pending is a level, not a rate: library tracks still waiting for local analysis or AudioMuse at that moment. A song kept in several playlist folders is several tracks but one AudioMuse analysis, so it isn't counted as waiting.");
   notes.push("While AudioMuse runs, the songs it has analysed so far count as done: AudioMuse only confirms them song by song once its run ends.");
@@ -569,12 +614,16 @@ function renderActivity() {
   if (data.audiomuse_since) notes.push(`AudioMuse doesn't date its work, so MĒDU Server measures it itself since ${hourLabel(data.audiomuse_since)}; earlier hours have no AudioMuse line.`);
   if (data.local_estimated_until) notes.push(`Local analysis before ${hourLabel(data.local_estimated_until)} is each run's total spread evenly over its run time.`);
   else notes.push("Local analysis so far is each run's total spread evenly over its run time; exact hourly counts start with the next run.");
-  $("activity-note").textContent = notes.join(" ");
-  $("activity-updated").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+  setText("activity-note", notes.join(" "));
+  setText("activity-updated", `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
 }
 function drawLines(hours) {
-  const box = $("activity-chart"); box.removeAttribute("aria-busy");
+  const box = $("activity-chart"); if (box.hasAttribute("aria-busy")) box.removeAttribute("aria-busy");
   const W = Math.max(320, box.clientWidth || 900), H = 320, L = 62, R = 120, T = 22, B = 56;
+  // Drawn again only when the numbers, the lines shown, the range or the width changed.
+  const sig = JSON.stringify([hours, [...hiddenSeries], activityDays, W]);
+  if (box._sig === sig && box.firstElementChild) return;
+  box._sig = sig;
   const pw = W - L - R, ph = H - T - B;
   const shown = SERIES.filter(s => !hiddenSeries.has(s.key));
   const max = niceMax(Math.max(1, ...hours.flatMap(h => shown.map(s => h[s.key] ?? 0))));
@@ -661,10 +710,12 @@ function drawLines(hours) {
 function renderMuseMissing(cov) {
   const box = $("muse-missing"); if (!box) return;
   const list = cov?.complete ? cov.missing || [] : [];
-  box.hidden = !list.length;
+  setHidden(box, !list.length);
   if (!list.length) return;
-  $("muse-missing-title").textContent = `Not analysed by AudioMuse (${n(cov.missing_count)})`;
-  const ul = $("muse-missing-list"); ul.replaceChildren();
+  setText("muse-missing-title", `Not analysed by AudioMuse (${n(cov.missing_count)})`);
+  const ul = $("muse-missing-list"), sig = JSON.stringify([list, cov.missing_count]);
+  if (ul._sig === sig) return;
+  ul._sig = sig; ul.replaceChildren();
   for (const m of list) {
     const li = el("li"); li.append(el("span", "", m.name), el("span", "faint small", ` · ${m.folder}${m.added ? " · added " + new Date(m.added).toLocaleDateString([], { day: "numeric", month: "short" }) : ""}`));
     ul.append(li);
@@ -700,7 +751,11 @@ async function deleteFiles(list) {
   failuresAt = 0; await loadFailures(true);
 }
 function renderFailures() {
-  const table = $("failures-table"); table.replaceChildren(el("thead"), el("tbody"));
+  const table = $("failures-table"), sig = JSON.stringify(lastFailures);
+  setHidden("retry-all", lastFailures.length < 2);
+  setHidden("delete-all-failed", lastFailures.length < 2);
+  if (table._sig === sig) return;
+  table._sig = sig; table.replaceChildren(el("thead"), el("tbody"));
   const head = el("tr"); ["Song", "Folder", "Why it failed", "What ffmpeg said", "Last tried", "Tries", ""].forEach(h => head.append(el("th", "", h)));
   table.tHead.append(head);
   for (const f of lastFailures) {
@@ -716,11 +771,9 @@ function renderFailures() {
     table.tBodies[0].append(row);
   }
   if (!lastFailures.length) { const row = el("tr"); const td = el("td", "faint", "No failed files. Everything local analysis tried was read."); td.colSpan = 7; row.append(td); table.tBodies[0].append(row); }
-  $("retry-all").hidden = lastFailures.length < 2;
-  $("delete-all-failed").hidden = lastFailures.length < 2;
-  $("failures-note").textContent = lastFailures.length
+  setText("failures-note", lastFailures.length
     ? "Files failing now, not a lifetime log: a file leaves this list when a retry works, when you delete it, or when it leaves the library. Usually the file itself is broken (a cut-off download or a silent track)."
-    : "";
+    : "");
 }
 $("retry-all").addEventListener("click", event => action(event.currentTarget, () => retryFiles(null)));
 $("delete-all-failed").addEventListener("click", event => action(event.currentTarget, () => deleteFiles(lastFailures)));
@@ -728,26 +781,31 @@ addEventListener("resize", () => { if (activityData && !$("activity").closest(".
 function renderDeviceStat() {
   if (!$("st-devices")) return;
   const online = lastDevices.filter(d => d.online), playing = lastDevices.filter(d => d.now_playing && !d.now_playing.paused);
-  $("st-devices").textContent = n(online.length);
-  $("st-devices-sub").textContent = `${n(lastDevices.length)} known · ${n(playing.length)} playing`;
+  setText("st-devices", n(online.length));
+  setText("st-devices-sub", `${n(lastDevices.length)} known · ${n(playing.length)} playing`);
 }
 function tickUpdated() {
+  if (dashLive()) { setText("updated", "Live"); return; }
   if (!updatedAt) return;
   const s = Math.round((Date.now() - updatedAt) / 1000);
-  $("updated").textContent = s < 5 ? "Updated just now" : `Updated ${s} s ago`;
+  setText("updated", s < 5 ? "Updated just now" : `Updated ${s} s ago`);
 }
 setInterval(tickUpdated, 1000);
-// Live progress: every 3 s while something runs, every 15 s when idle. Never overlapping.
+// Times written relative to now ("synced 3 minutes ago") move on by themselves; drawing the
+// same status again changes only those.
+setInterval(() => { if (lastStatus && !document.hidden) renderStatus(lastStatus); }, 30000);
+// Read over HTTP while the dashboard's socket is down: every 3 s while something runs,
+// every 15 s when idle. Never overlapping.
 async function poll() {
   clearTimeout(polling);
   let busy = false;
-  try { busy = await refresh(); $("server-view-loading").hidden = true; loadActivity(); loadFailures(); }
+  try { busy = await refresh(); setHidden("server-view-loading", true); if (!dashLive()) { loadActivity(); loadFailures(); } }
   catch (error) {
-    $("health").className = "health bad";
-    $("health-title").textContent = "Couldn't load the server status";
-    $("health-detail").textContent = error.message;
+    setClass("health", "health bad");
+    setText("health-title", "Couldn't load the server status");
+    setText("health-detail", error.message);
   }
-  if (token && user?.administrator) polling = setTimeout(poll, busy ? 3000 : 15000);
+  if (token && user?.administrator && !dashLive()) polling = setTimeout(poll, busy ? 3000 : 15000);
 }
 $("refresh").addEventListener("click", event => action(event.currentTarget, async () => { activityAt = 0; await poll(); }));
 for (const [id, path, body, message] of [
@@ -1038,12 +1096,16 @@ function kindIcon(device) {
 }
 function renderDevices(list) {
   lastDevices = list; renderDeviceStat();
-  $("devices-empty").hidden = list.length > 0;
+  setHidden("devices-empty", list.length > 0);
   const online = list.filter(d => d.online).length;
-  $("devices-badge").textContent = online; $("devices-badge").hidden = !online;
+  setText("devices-badge", online); setHidden("devices-badge", !online);
   const playingSomewhere = list.some(d => d.now_playing && !d.now_playing.paused) || list.some(d => d.resume);
-  $("devices").removeAttribute("aria-busy");
-  $("devices").replaceChildren(...list.map(device => {
+  const grid = $("devices");
+  if (grid.hasAttribute("aria-busy")) grid.removeAttribute("aria-busy");
+  // A card is made again only when what it shows changed; where the song has got to moves
+  // on by itself (deviceTick), so time passing redraws nothing.
+  const old = new Map([...grid.children].filter(li => li.dataset.device).map(li => [li.dataset.device, li]));
+  place(grid, list.map(device => {
     // A device that was paused because another one started playing is idle, not "paused":
     // it gets the same card as any other idle device (last song + Move music here).
     const someoneElse = list.some(d => d !== device && d.now_playing && !d.now_playing.paused);
@@ -1051,55 +1113,88 @@ function renderDevices(list) {
     const now = parked ? null : device.now_playing;
     const resume = parked ? { track: device.now_playing.track, position_seconds: device.now_playing.position_seconds } : device.resume;
     const live = now && !now.paused;
-    const card = el("li", "dev" + (live ? " live" : ""));
-    const head = el("div", "dev-head");
-    const ic = el("span", "dev-icon"); ic.append(icon(kindIcon(device)));
-    const name = el("div", "dev-name"); name.append(el("b", "", device.name || "Device"), el("span", "", device.client || ""));
-    const state = el("span", "state" + (live ? " play" : device.online ? " on" : ""),
-      live ? "Playing" : now ? "Paused" : device.online ? "Online" : `Seen ${ago(device.last_seen)}`);
-    head.append(ic, name, state); card.append(head);
     const shown = now || resume;
-    if (shown) {
-      const t = shown.track || {};
-      const box = el("div", "dev-track");
-      const text = el("div"); text.append(el("b", "", t.name || "Untitled"), el("span", "", [t.artists?.join(", "), now ? "" : "last played"].filter(Boolean).join(" · ")));
-      box.append(cover(t.image_id || t.album_id || null, 104), text);
-      const pos = shown.position_seconds, dur = t.duration_seconds;
-      if (Number.isFinite(pos)) {
-        const prog = el("div", "dev-progress"); const bar = el("i"); const fill = el("b");
-        fill.style.width = dur ? `${Math.min(100, pos / dur * 100)}%` : "0"; bar.append(fill);
-        prog.append(el("span", "", clock(pos)), bar, el("span", "", dur ? clock(dur) : ""));
-        box.append(prog);
-      }
-      card.append(box);
+    const still = { ...device, now_playing: device.now_playing && { ...device.now_playing, position_seconds: null },
+      resume: device.resume && { ...device.resume, position_seconds: null }, last_seen: device.online ? null : device.last_seen };
+    const sig = JSON.stringify([still, parked, playingSomewhere]);
+    let card = old.get(device.device_id);
+    if (!card || card._sig !== sig) {
+      const made = deviceCard(device, now, resume, live, playingSomewhere);
+      made._sig = sig; made.dataset.device = device.device_id;
+      if (card) card.replaceWith(made);  // in its place: the cards around it don't move
+      card = made;
     }
-    const actions = el("div", "dev-actions");
-    if (device.controllable && now) {
-      actions.append(button(now.paused ? "Play" : "Pause", deviceCommand(device, { action: "play_pause" })));
-      actions.append(button("Next", deviceCommand(device, { action: "next" })));
-    }
-    if (device.controllable && !now && playingSomewhere) {
-      const move = button("Move music here", async () => {
-        await api("/backend/v1/devices/transfer", { method: "POST", body: JSON.stringify({ to: device.device_id }) });
-        notice(`Moved to ${device.name}.`); setTimeout(pollDevices, 800);
-      });
-      move.className = "primary small-btn"; actions.append(move);
-    }
-    if (!device.controllable && device.online) actions.append(el("span", "note", "Can't be controlled from here"));
-    if (actions.children.length) card.append(actions);
+    const pos = shown?.position_seconds;
+    card._clock = Number.isFinite(pos) ? { pos, dur: shown.track?.duration_seconds, at: Date.now(), running: Boolean(live) } : null;
+    card._seen = device.online ? null : device.last_seen;
+    deviceTickOne(card);
     return card;
   }));
 }
+function deviceCard(device, now, resume, live, playingSomewhere) {
+  const card = el("li", "dev" + (live ? " live" : ""));
+  const head = el("div", "dev-head");
+  const ic = el("span", "dev-icon"); ic.append(icon(kindIcon(device)));
+  const name = el("div", "dev-name"); name.append(el("b", "", device.name || "Device"), el("span", "", device.client || ""));
+  const state = el("span", "state" + (live ? " play" : device.online ? " on" : ""),
+    live ? "Playing" : now ? "Paused" : device.online ? "Online" : `Seen ${ago(device.last_seen)}`);
+  card._state = state;
+  head.append(ic, name, state); card.append(head);
+  const shown = now || resume;
+  if (shown) {
+    const t = shown.track || {};
+    const box = el("div", "dev-track");
+    const text = el("div"); text.append(el("b", "", t.name || "Untitled"), el("span", "", [t.artists?.join(", "), now ? "" : "last played"].filter(Boolean).join(" · ")));
+    box.append(cover(t.image_id || t.album_id || null, 104), text);
+    if (Number.isFinite(shown.position_seconds)) {
+      const prog = el("div", "dev-progress"); const bar = el("i"); const fill = el("b");
+      bar.append(fill);
+      const at = el("span", "", ""); card._at = at; card._fill = fill;
+      prog.append(at, bar, el("span", "", t.duration_seconds ? clock(t.duration_seconds) : ""));
+      box.append(prog);
+    }
+    card.append(box);
+  }
+  const actions = el("div", "dev-actions");
+  if (device.controllable && now) {
+    actions.append(button(now.paused ? "Play" : "Pause", deviceCommand(device, { action: "play_pause" })));
+    actions.append(button("Next", deviceCommand(device, { action: "next" })));
+  }
+  if (device.controllable && !now && playingSomewhere) {
+    const move = button("Move music here", async () => {
+      await api("/backend/v1/devices/transfer", { method: "POST", body: JSON.stringify({ to: device.device_id }) });
+      notice(`Moved to ${device.name}.`); setTimeout(pollDevices, 800);
+    });
+    move.className = "primary small-btn"; actions.append(move);
+  }
+  if (!device.controllable && device.online) actions.append(el("span", "note", "Can't be controlled from here"));
+  if (actions.children.length) card.append(actions);
+  return card;
+}
+// Where each playing song has got to, and when an offline device was last seen.
+function deviceTickOne(card) {
+  const c = card._clock;
+  if (c && card._at) {
+    const pos = c.running ? c.pos + (Date.now() - c.at) / 1000 : c.pos;
+    const at = c.dur ? Math.min(pos, c.dur) : pos;
+    setText(card._at, clock(at));
+    setWidth(card._fill, c.dur ? `${Math.min(100, at / c.dur * 100)}%` : "0px");
+  }
+  if (card._seen != null && card._state) setText(card._state, `Seen ${ago(card._seen)}`);
+}
+setInterval(() => { if (!document.hidden && !$("devices").closest(".view").hidden) for (const card of $("devices").children) deviceTickOne(card); }, 1000);
 // Every 5 s while the tab is visible; the list is cheap (one Jellyfin call).
+// The socket keeps them current; this reads them once after a command, and every 5 s while
+// the socket is down and the tab is visible.
 async function pollDevices() {
   clearTimeout(devicePolling);
   if (!token) return;
   if (!document.hidden) {
     try { renderDevices((await api("/backend/v1/devices")).devices); } catch {}
   }
-  if (token) devicePolling = setTimeout(pollDevices, 5000);
+  if (token && !dashLive()) devicePolling = setTimeout(pollDevices, 5000);
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden && token) pollDevices(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && token && !dashLive()) pollDevices(); });
 
 // ------------------------------------------------------------ FM stations (admins)
 let fmEditing = null;
@@ -1327,10 +1422,10 @@ function fmFilter() {
   const words = $("fm-search").value.toLowerCase().split(/\s+/).filter(Boolean);
   let shown = 0;
   for (const li of $("fm-stations").children) {
-    li.hidden = !words.every(w => li.dataset.find.includes(w));
+    setHidden(li, !words.every(w => li.dataset.find.includes(w)));
     if (!li.hidden) shown++;
   }
-  $("fm-none").hidden = shown > 0 || !$("fm-stations").children.length;
+  setHidden("fm-none", shown > 0 || !$("fm-stations").children.length);
 }
 $("fm-search").addEventListener("input", fmFilter);
 $("fm-search").addEventListener("keydown", e => { if (e.key === "Escape") { e.target.value = ""; fmFilter(); } });
@@ -1342,49 +1437,78 @@ async function loadStations() {
   try {
     [settings, live] = await Promise.all([api("/backend/v1/admin/fm"), api("/backend/v1/fm")]);
   } catch (error) { notice(error.message, true); return; }
-  const onAir = Object.fromEntries(live.stations.map(s => [s.id, s]));
-  // "On air" is read again when the first of those songs ends, while this page is showing.
+  stationsShow(settings, live);
+  // While the socket is down, "on air" is read again when the first of those songs ends,
+  // while this page is showing. With the socket, the server says when it changed.
   const ends = live.stations.map(s => s.now.start + s.now.seconds * 1000 - live.server_time).filter(ms => ms > 0);
-  if (ends.length) fmTimer = setTimeout(() => { if (!document.querySelector('.view[data-view="fm"]').hidden && !document.hidden) loadStations(); }, Math.min(...ends) + 1000);
-  $("fm-empty").hidden = settings.stations.length > 0;
+  if (ends.length && !dashLive()) fmTimer = setTimeout(() => { if (!document.querySelector('.view[data-view="fm"]').hidden && !document.hidden && !dashLive()) loadStations(); }, Math.min(...ends) + 1000);
+}
+// The list of stations, each card made again only when what it shows changed; the time left
+// of the song on air counts down by itself (stationsTick).
+function stationsShow(settings, live) {
+  const onAir = Object.fromEntries(live.stations.map(s => [s.id, s]));
+  setHidden("fm-empty", settings.stations.length > 0);
   fmStations = settings.stations; fmOnAir = onAir; fmServerTime = settings.server_time;
-  $("fm-search").closest(".fm-search").hidden = settings.stations.length < 2;
-  $("fm-stations").replaceChildren(...settings.stations.map(station => {
-    const li = el("li", "fm-station");
-    // What the search box matches: the station's name, number and description, what it is
-    // made of, and the song on air.
-    const playing = onAir[station.id]?.now?.item;
-    li.dataset.find = [station.name, station.frequency, station.description, fmFrom(station),
-      playing?.Name, ...(playing?.Artists || [])].filter(Boolean).join(" ").toLowerCase();
-    const info = el("div");
-    info.append(el("h3", "", station.name));
-    const order = station.songs === 1 ? "" : station.order === "in_order" ? " · in order" : " · shuffled";
-    info.append(el("p", "dim small", `${fmFrom(station)} · ${station.songs} ${station.songs === 1 ? "song" : "songs"}, ${duration(station.seconds)}${order}`));
-    if (station.description) info.append(el("p", "faint small", station.description));
-    const extras = [station.rj?.enabled && `${/^(rj|dj)\b/i.test(station.rj.name) ? station.rj.name : `RJ ${station.rj.name || ""}`.trim()} talks after every ${station.rj.every === 1 ? "song" : `${station.rj.every} songs`}`,
-      station.ads?.enabled && `${station.ads.per_break === 1 ? "an ad" : `${station.ads.per_break} ads`} after every ${station.ads.every} songs`].filter(Boolean);
-    if (extras.length) info.append(el("p", "faint small", extras.join(" · ")));
-    const refreshes = fmRefreshLine(station, settings.server_time);
-    if (refreshes) info.append(el("p", "faint small", refreshes));
-    if (station.refresh_error) info.append(el("p", "small refresh-failed", `The last refresh, ${fmAgo(settings.server_time - station.refresh_failed)}, couldn't read everything; what it couldn't read kept the songs it had. ${station.refresh_error}`));
+  setHidden($("fm-search").closest(".fm-search"), settings.stations.length < 2);
+  const list = $("fm-stations");
+  const old = new Map([...list.children].map(li => [li.dataset.station, li]));
+  place(list, settings.stations.map(station => {
     const now = onAir[station.id]?.now;
-    if (now) {
-      const row = el("div", "on-air");
-      const left = Math.max(0, now.seconds - (onAir[station.id].server_time - now.start) / 1000);
-      row.append(cover(trackImage(now.item), 72), el("span", "small", `On air: ${now.item.Name}${now.item.Artists?.length ? ` · ${now.item.Artists.join(", ")}` : ""} · ${clock(left)} left`));
-      info.append(row);
+    const refreshes = fmRefreshLine(station, settings.server_time);
+    const failed = station.refresh_error ? `The last refresh, ${fmAgo(settings.server_time - station.refresh_failed)}, couldn't read everything; what it couldn't read kept the songs it had. ${station.refresh_error}` : "";
+    // Only what the card shows: a song's play counts and the like don't redraw it.
+    const sig = JSON.stringify([station, now && [now.item.Id, now.item.Name, now.item.Artists, trackImage(now.item), now.start, now.seconds], refreshes, failed]);
+    let li = old.get(station.id);
+    if (!li || li._sig !== sig) {
+      const made = stationCard(station, onAir[station.id], refreshes, failed); made._sig = sig;
+      if (li) li.replaceWith(made);  // in its place: the cards around it don't move
+      li = made;
     }
-    const actions = el("div", "row-actions");
-    if (now) actions.append(button("Listen", () => fmListen(station)));
-    const open = el("a", "st-open", "Open studio"); open.href = `/backend/fm/${station.id}`;
-    actions.append(open);
-    li.append(el("span", "fm-dial", station.frequency || "FM"), info, actions);
-    // The whole card opens the station's page.
-    li.addEventListener("click", event => { if (!event.target.closest("button, a")) open.click(); });
+    // When the song on air ends, in this computer's time.
+    li._ends = now ? Date.now() + (now.start + now.seconds * 1000 - onAir[station.id].server_time) : null;
+    stationTickOne(li);
     return li;
   }));
   fmFilter();
 }
+function stationCard(station, live, refreshes, failed) {
+  const li = el("li", "fm-station"); li.dataset.station = station.id;
+  // What the search box matches: the station's name, number and description, what it is
+  // made of, and the song on air.
+  const playing = live?.now?.item;
+  li.dataset.find = [station.name, station.frequency, station.description, fmFrom(station),
+    playing?.Name, ...(playing?.Artists || [])].filter(Boolean).join(" ").toLowerCase();
+  const info = el("div");
+  info.append(el("h3", "", station.name));
+  const order = station.songs === 1 ? "" : station.order === "in_order" ? " · in order" : " · shuffled";
+  info.append(el("p", "dim small", `${fmFrom(station)} · ${station.songs} ${station.songs === 1 ? "song" : "songs"}, ${duration(station.seconds)}${order}`));
+  if (station.description) info.append(el("p", "faint small", station.description));
+  const extras = [station.rj?.enabled && `${/^(rj|dj)\b/i.test(station.rj.name) ? station.rj.name : `RJ ${station.rj.name || ""}`.trim()} talks after every ${station.rj.every === 1 ? "song" : `${station.rj.every} songs`}`,
+    station.ads?.enabled && `${station.ads.per_break === 1 ? "an ad" : `${station.ads.per_break} ads`} after every ${station.ads.every} songs`].filter(Boolean);
+  if (extras.length) info.append(el("p", "faint small", extras.join(" · ")));
+  if (refreshes) info.append(el("p", "faint small", refreshes));
+  if (failed) info.append(el("p", "small refresh-failed", failed));
+  const now = live?.now;
+  if (now) {
+    const row = el("div", "on-air");
+    const text = el("span", "small", `On air: ${now.item.Name}${now.item.Artists?.length ? ` · ${now.item.Artists.join(", ")}` : ""} · `);
+    li._left = el("span", "", ""); text.append(li._left, " left");
+    row.append(cover(trackImage(now.item), 72), text);
+    info.append(row);
+  }
+  const actions = el("div", "row-actions");
+  if (now) actions.append(button("Listen", () => fmListen(station)));
+  const open = el("a", "st-open", "Open studio"); open.href = `/backend/fm/${station.id}`;
+  actions.append(open);
+  li.append(el("span", "fm-dial", station.frequency || "FM"), info, actions);
+  // The whole card opens the station's page.
+  li.addEventListener("click", event => { if (!event.target.closest("button, a")) open.click(); });
+  return li;
+}
+function stationTickOne(li) {
+  if (li._left && li._ends != null) setText(li._left, clock(Math.max(0, (li._ends - Date.now()) / 1000)));
+}
+setInterval(() => { if (!document.hidden && !$("fm-stations").closest(".view").hidden) for (const li of $("fm-stations").children) stationTickOne(li); }, 1000);
 
 // ------------------------------------------------------------ A station's own page
 // Everything about one station: on air (the desk and the schedule), its hosts and show, its
@@ -1394,7 +1518,13 @@ let stPage = null;  // {id, tab, filled, station}
 const ST_TITLE = document.title;
 function stationRoute() {
   const at = stationInPath();
-  if (!at) { stationPageClose(); loadStations(); return; }
+  if (!at) {
+    stationPageClose();
+    // With the socket up, the list comes from it (dashSubscribe, from showView).
+    if (dashLive() && $("fm-stations").children.length) fmAIReady = loadAI().catch(error => notice(error.message, true));
+    else loadStations();
+    return;
+  }
   if (stPage?.id !== at.id) { stationPageClose(); stPage = { id: at.id, tab: at.tab, filled: false, station: null }; }
   stPage.tab = at.tab;
   const view = $("st-page").closest(".view");
@@ -2074,6 +2204,82 @@ function stationSocket() {
   ws.onclose = () => { if (stSocket === ws) { stSocket = null; setTimeout(() => { if (stPage?.id === id) stationSocket(); }, 2000); } };
 }
 
+// ------------------------------------------------------------ The dashboard's socket
+// One socket for the whole dashboard. The page says which topics the view it shows needs
+// ({"type": "subscribe", "topics": [...], "activity_days": n}); the server sends each at
+// once, then again only when it changed, as {"type": topic, "data": ...}. A view is drawn
+// again only when its data changed, and then only where. While the socket is down, the
+// views read over HTTP as they used to, until it is back (it retries every 2 s).
+function dashLive() { return dash?.readyState === 1; }
+function dashView() { return document.querySelector(".view:not([hidden])")?.dataset.view || ""; }
+function dashTopics() {
+  const topics = ["devices"];
+  if (!user?.administrator) return topics;
+  // Status always: the sidebar's badge says when the server is busy, whatever the page.
+  topics.push("status");
+  const view = dashView();
+  if (view === "status") topics.push("activity", "failures");
+  if (view === "fm" && !stPage) topics.push("stations");
+  if (view === "fm" && stPage && bedsStation && !$("fm-beds").hidden) topics.push("beds");
+  return topics;
+}
+function dashSubscribe() {
+  if (!dashLive()) return;
+  const message = JSON.stringify({ type: "subscribe", topics: dashTopics(), activity_days: activityDays });
+  if (message === dashSent) return;
+  // Dropped topics are sent afresh when asked for again; what was drawn stays (dashSeen).
+  dashSent = message; dash.send(message);
+}
+function dashConnect() {
+  if (!token || (dash && dash.readyState <= 1)) return;
+  const ws = dash = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/backend/v1/dashboard/socket?ApiKey=${encodeURIComponent(token)}`);
+  // A socket that doesn't open soon is as good as down.
+  clearTimeout(dashFallback);
+  dashFallback = setTimeout(() => { if (dash === ws && !dashLive()) dashPoll(); }, 4000);
+  ws.onopen = () => {
+    if (dash !== ws) return;
+    clearTimeout(dashFallback); dashSent = ""; dashPolling = false;
+    clearTimeout(polling); clearTimeout(devicePolling); clearTimeout(fmTimer); clearTimeout(bedsPolling);
+    dashSubscribe(); tickUpdated();
+  };
+  ws.onmessage = event => { if (dash === ws) dashReceive(JSON.parse(event.data)); };
+  ws.onclose = () => {
+    if (dash !== ws) return;
+    dash = null; dashSent = "";
+    if (!token) return;
+    dashPoll();
+    setTimeout(dashConnect, 2000);
+  };
+}
+function dashClose() {
+  clearTimeout(dashFallback);
+  if (dash) { const ws = dash; dash = null; ws.onclose = null; ws.close(); }
+  dashSent = ""; dashSeen = {}; dashPolling = false;
+}
+// The socket is down: read what the page shows over HTTP (each keeps polling while it is).
+function dashPoll() {
+  if (!token || dashPolling) return;  // once per outage: the polls go on by themselves
+  dashPolling = true;
+  pollDevices();
+  if (!user?.administrator) return;
+  poll();
+  if (dashView() === "fm" && !stPage) loadStations();
+  if (bedsStation && !$("fm-beds").hidden) loadBeds().catch(() => {});
+}
+function dashReceive(message) {
+  const { type, data } = message;
+  if (!data) return;
+  const sig = JSON.stringify(data);
+  if (dashSeen[type] === sig) return;  // the same as what is on the page
+  dashSeen[type] = sig;
+  if (type === "devices") renderDevices(data.devices || []);
+  else if (type === "status") statusPushed(data);
+  else if (type === "activity") { activityData = data; activityAt = Date.now(); activityShown(); }
+  else if (type === "failures") { lastFailures = data.failures || []; failuresAt = Date.now(); renderFailures(); renderActivity(); }
+  else if (type === "stations" && !stPage) stationsShow(data.settings, data.live);
+  else if (type === "beds" && bedsStation) loadBeds(data).catch(() => {});
+}
+
 // ------------------------------------------------------------ Talk-over music (bed library)
 // The music hosts and ads talk over, by mood: brought in from Jellyfin, or uploaded.
 let bedsPolling = null;
@@ -2081,15 +2287,16 @@ async function loadBeds(data = null) {
   data ||= await api("/backend/v1/admin/fm/beds");
   fmBeds = data.moods;
   const moods = Object.keys(data.moods);
-  $("beds-moods").replaceChildren(...moods.map(m => new Option(m)));
+  fill("beds-moods", moods, () => moods.map(m => new Option(m)));
   const total = moods.reduce((n, m) => n + data.moods[m].length, 0);
   const mine = bedsStation ? bedsMoodOf(bedsStation) : "";
   const generated = bedsStation?.rj?.bed_mood === "generated";
-  $("beds-summary").textContent = generated ? `${bedsStation.name} uses music generated for it, not these tracks. Change that above, under Music from.`
+  setText("beds-summary", generated ? `${bedsStation.name} uses music generated for it, not these tracks. Change that above, under Music from.`
     : mine ? `${bedsStation.name} talks over the "${mine}" tracks (${(data.moods[mine] || []).length} of them): each link and ad plays over a different one. Pick another mood above, under Music from, and save. Moods are shared by all your stations.`
-    : `${total} tracks in ${moods.length} moods.`;
+    : `${total} tracks in ${moods.length} moods.`);
+  // The list is made again only when the tracks changed, not with each step of an import.
   const open = new Set([...$("beds-list").querySelectorAll("details[open]")].map(d => d.dataset.mood));
-  $("beds-list").replaceChildren(...moods.map(mood => {
+  fill("beds-list", [data.moods, mine, generated], () => moods.map(mood => {
     const tracks = data.moods[mood];
     const d = el("details", "beds-mood"); d.dataset.mood = mood; d.open = open.has(mood);
     const sum = el("summary", ""); sum.append(el("b", "", mood), ...(mood === mine && !generated ? [el("span", "studio-live beds-mine", "This station")] : []), el("span", "dim small", ` ${tracks.length} ${tracks.length === 1 ? "track" : "tracks"} · ${clock(tracks.reduce((n, t) => n + t.seconds, 0))}`));
@@ -2120,17 +2327,17 @@ async function loadBeds(data = null) {
     return d;
   }));
   const job = data.job;
-  $("beds-job").hidden = !job;
+  setHidden("beds-job", !job);
   if (job) {
     const parts = [`${job.added} added`];
     if (job.skipped) parts.push(`${job.skipped} already there`);
     if (job.failed) parts.push(`${job.failed} failed`);
-    $("beds-job-text").textContent = job.running ? `Bringing music into "${job.mood}": ${job.done} of ${job.total} (${parts.join(", ")})…` : `Brought into "${job.mood}": ${parts.join(", ")}${job.error ? ` · ${job.error}` : ""}.`;
-    $("beds-job-bar").firstElementChild.style.width = `${job.total ? Math.round(100 * job.done / job.total) : 0}%`;
-    $("beds-stop").hidden = !job.running;
+    setText("beds-job-text", job.running ? `Bringing music into "${job.mood}": ${job.done} of ${job.total} (${parts.join(", ")})…` : `Brought into "${job.mood}": ${parts.join(", ")}${job.error ? ` · ${job.error}` : ""}.`);
+    setWidth($("beds-job-bar").firstElementChild, `${job.total ? Math.round(100 * job.done / job.total) : 0}%`);
+    setHidden("beds-stop", !job.running);
   }
-  clearTimeout(bedsPolling);
-  if (job?.running && !$("fm-beds").hidden) bedsPolling = setTimeout(() => loadBeds().catch(() => {}), 2000);
+  clearTimeout(bedsPolling);  // the socket brings the import's progress; this, while it's down
+  if (job?.running && !$("fm-beds").hidden && !dashLive()) bedsPolling = setTimeout(() => loadBeds().catch(() => {}), 2000);
 }
 let bedsPicked = new Map();
 function bedsShowPicked() {
@@ -2184,9 +2391,10 @@ async function openStationBeds(li, station) {
   $("beds-mood").value = mood;
   await loadBeds();
   for (const d of $("beds-list").querySelectorAll("details")) d.open = d.dataset.mood === mood;
+  dashSubscribe();
   await bedsSource();
 }
-$("beds-close").addEventListener("click", () => { $("fm-beds").hidden = true; bedsStation = null; });
+$("beds-close").addEventListener("click", () => { $("fm-beds").hidden = true; bedsStation = null; dashSubscribe(); });
 const bedsMood = () => $("beds-mood").value.trim().toLowerCase().replace(/\s+/g, "-");
 $("beds-import").addEventListener("click", () => action($("beds-import"), async () => {
   if (!bedsMood()) throw new Error("Name the mood these tracks are for: upbeat, chill, or your own.");
