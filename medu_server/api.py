@@ -139,7 +139,8 @@ async def who(request, *, admin=False):
 
 # The dashboard's pages each have a real URL; they all load the same page, which shows
 # the one in the address bar.
-DASHBOARD_PAGES = ("status", "discover", "fm", "voices", "settings", "devices", "data")
+DASHBOARD_PAGES = ("status", "discover", "fm", "voices", "ads", "music", "settings", "devices",
+                   "data")
 
 
 @router.get("/", include_in_schema=False)
@@ -1256,6 +1257,13 @@ class Ad(Input):
 AD_ID = PathParam(pattern=r"^[0-9a-f]{32}$")
 
 
+class TakeChoice(Input):
+    action: Literal["use", "retire", "delete"]
+    made: int = 0          # an ad's take: when it was made (ms)
+    old: bool = False      # ... and whether it is one of the kept ones
+    name: str = Field(default="", pattern=r"^[A-Za-z0-9._-]{0,80}$")  # a jingle's file
+
+
 @router.get("/v1/admin/fm/ads")
 async def fm_ads(request: Request):
     """The ad library: each ad with its `status` (new, ready, failed), the `script` it was
@@ -1304,9 +1312,19 @@ async def fm_ad_upload(request: Request, ad_id: str = AD_ID):
 
 
 @router.get("/v1/admin/fm/ads/{ad_id}/audio")
-async def fm_ad_audio(request: Request, ad_id: str = AD_ID):
+async def fm_ad_audio(request: Request, ad_id: str = AD_ID,
+                      take: int = Query(default=0, ge=0, le=40), old: bool = False):
+    """A take of the ad (0: the newest); with `old`, one of its kept takes."""
     await who(request, admin=True)
-    return FileResponse(request.app.state.breaks.ad_audio(ad_id), media_type="audio/mpeg")
+    return FileResponse(request.app.state.breaks.ad_audio(ad_id, None, take, old),
+                        media_type="audio/mpeg")
+
+
+@router.post("/v1/admin/fm/ads/{ad_id}/takes")
+async def fm_ad_take(request: Request, body: TakeChoice, ad_id: str = AD_ID):
+    """Choose between an ad's takes (see the station's `…/ads/{id}/takes`)."""
+    await who(request, admin=True)
+    return request.app.state.breaks.ad_take(ad_id, None, body.action, body.made, body.old)
 
 
 @router.get("/v1/time")
@@ -1392,14 +1410,14 @@ async def fm_socket(websocket: WebSocket, station_id: str):
     try:
         while True:
             fresh = {"rundown": await state.fm.pulse(station_id),
-                     "ads": plain(state.breaks.ads(station_id)),
+                     "ads": plain(state.breaks.ads()),
                      "music": plain(state.breaks.music(station_id))}
             for name, value in fresh.items():
                 if seen.get(name) == value:
                     continue
                 seen[name] = value
                 data = (await state.fm.rundown(identity, station_id) if name == "rundown"
-                        else {"ads": state.breaks.ads(station_id)} if name == "ads"
+                        else {"ads": state.breaks.ads()} if name == "ads"
                         else state.breaks.music(station_id))
                 await websocket.send_json({"type": name, "data": data})
             try:  # a second's wait, ended at once if the page goes away
@@ -1551,13 +1569,6 @@ async def fm_talk_audio(request: Request, station_id: str = FM_ID, talk_id: str 
 async def fm_talk_delete(request: Request, station_id: str = FM_ID, talk_id: str = TALK_ID):
     await who(request, admin=True)
     request.app.state.breaks.delete_talk(station_id, talk_id)
-
-
-class TakeChoice(Input):
-    action: Literal["use", "retire", "delete"]
-    made: int = 0          # an ad's take: when it was made (ms)
-    old: bool = False      # ... and whether it is one of the kept ones
-    name: str = Field(default="", pattern=r"^[A-Za-z0-9._-]{0,80}$")  # a jingle's file
 
 
 @router.post("/v1/admin/fm/{station_id}/ads/{ad_id}/takes")

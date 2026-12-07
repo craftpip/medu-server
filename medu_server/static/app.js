@@ -98,9 +98,9 @@ function place(parent, nodes) {
 }
 
 // ------------------------------------------------------------ Views (sidebar)
-const VIEWS = ["status", "discover", "fm", "voices", "settings", "devices", "data"];
+const VIEWS = ["status", "discover", "fm", "voices", "ads", "music", "settings", "devices", "data"];
 // Pages only administrators see; everyone else is sent to Discover.
-const ADMIN_VIEWS = ["status", "fm", "voices", "settings", "devices"];
+const ADMIN_VIEWS = ["status", "fm", "voices", "ads", "music", "settings", "devices"];
 // Each page has a real URL (/backend/status, /backend/discover…). Old #hash links still work.
 const LEGACY = { server: "status", discover: "discover", devices: "devices", data: "data" };
 function requested() {
@@ -130,7 +130,9 @@ function showView() {
   }
   if (!(view === "fm" && stationInPath()) && location.pathname !== `/backend/${view}`) history.replaceState(null, "", `/backend/${view}`);
   if (view === "fm" && user?.administrator) stationRoute();
-  if ((view === "voices" || view === "settings") && user?.administrator) loadAI().catch(error => notice(error.message, true));
+  if (["voices", "settings", "ads", "music"].includes(view) && user?.administrator) loadAI().catch(error => notice(error.message, true));
+  if (view === "ads" && user?.administrator) openStationAds($("ads-home"), AD_LIBRARY).catch(error => notice(error.message, true));
+  if (view === "music" && user?.administrator) openStationBeds($("music-home"), BED_LIBRARY).catch(error => notice(error.message, true));
   dashSubscribe();
 }
 document.addEventListener("click", event => {
@@ -1612,9 +1614,9 @@ async function stationFill(station) {
     if (!part._home) { part._home = document.createComment(part.dataset.part); part.replaceWith(part._home); }
     $(`st-${part.dataset.part}`).append(part);
   }
-  // Its ads and news, and its talk-over music.
-  adStation = null; bedsStation = null;
-  openStationAds($("st-spots"), station).catch(error => notice(error.message, true));
+  // The ads and news it plays, and its talk-over music.
+  adStation = null; bedsStation = null; $("fm-spots").hidden = true;
+  loadStationAds().catch(error => notice(error.message, true));
   openStationBeds($("st-beds"), station).catch(error => notice(error.message, true));
 }
 function stationLive() {
@@ -1741,19 +1743,41 @@ function searchRows() {
 }
 $("ai-search-provider").addEventListener("change", searchRows);
 $("fm-spots-close").addEventListener("click", () => { $("fm-spots").hidden = true; adStation = null; });
-// A station's ads and news, in a panel that opens under its card.
+// Ads and news are made on their own (the Ads & news page) and any station can play them.
+// The panel that lists and makes them lives on that page.
+const AD_LIBRARY = { id: "", library: true, name: "", rj: {} }, BED_LIBRARY = { library: true, name: "", rj: {} };
+const AD_BASE = "/backend/v1/admin/fm/ads";
 async function openStationAds(li, station) {
   const panel = $("fm-spots");
   adStation = station; li.append(panel); panel.hidden = false;
-  $("fm-spots-title").textContent = "This station's ads & news";
+  $("fm-spots-title").textContent = "Your ads & news"; $("fm-spots-close").hidden = true;
   adForm(); await loadStationAds();
 }
 async function loadStationAds() {
-  if (!adStation) return;
-  fmAdList = (await api(`/backend/v1/admin/fm/${adStation.id}/ads`)).ads;
-  adsSig = ""; adsRefresh(); deskPlay(); adPoll();
+  fmAdList = (await api(AD_BASE)).ads;
+  adsSig = ""; if (adStation) adsRefresh(); deskPlay(); adPoll(); stationPicks();
 }
-const adPath = (ad, rest = "") => `/backend/v1/admin/fm/${adStation.id}/ads/${ad.id}${rest}`;
+const adPath = (ad, rest = "") => `${AD_BASE}/${ad.id}${rest}`;
+// The ads a station plays in its breaks: ticked from all there are.
+function stationPicks() {
+  const box = $("st-picks"), station = stPage?.station;
+  if (!box || !station) return;
+  const list = el("ul", "takes");
+  for (const ad of fmAdList) {
+    const li = el("li", ""), about = el("label", "take-about pick");
+    const tick = el("input"); tick.type = "checkbox"; tick.checked = fmAdIds.includes(ad.id);
+    tick.addEventListener("change", () => { fmAdIds = tick.checked ? [...new Set([...fmAdIds, ad.id])] : fmAdIds.filter(id => id !== ad.id); notice("Press Save to put the change on air."); });
+    const text = el("span", ""); text.append(el("b", "", ad.name), el("span", "faint small", ` ${ad.spot === "news" ? "News" : "Ad"}${ad.status === "ready" ? ` · ${Math.round(ad.length)}s` : " · not made yet"}${ad.enabled ? "" : " · turned off"}`));
+    about.append(tick, text);
+    const actions = el("div", "row-actions");
+    if (ad.status === "ready") actions.append(button("Play", () => hear(adPath(ad, "/audio"), ad.name, ad.spot === "news" ? "News" : "Ad")));
+    li.append(about, actions); list.append(li);
+  }
+  const head = el("p", "small"); head.append(el("b", "", "The ads and news this station plays"), el("span", "faint", " in its breaks. Any of them can also be put on air by hand from the studio. "));
+  const more = el("a", "", fmAdList.length ? "Make or change ads" : "Make your first ad"); more.href = "/backend/ads"; head.append(more);
+  box.replaceChildren(head, list);
+  if (!fmAdList.length) list.append(el("li", "faint small", "No ads or news yet."));
+}
 $("ai-save").addEventListener("click", event => action(event.currentTarget, async () => {
   const body = {
     llm: { url: $("ai-llm-url").value.trim(), model: $("ai-llm-model").value.trim(), key: $("ai-llm-key").value.trim() },
@@ -2199,17 +2223,16 @@ $("fm-spot-form").addEventListener("submit", event => {
   event.preventDefault();
   action($("spot-save"), async () => {
     const kind = $("spot-kind").value;
-    if (!adStation) throw new Error("Open a station's Ads & news first.");
     const body = { name: $("spot-name").value.trim(), kind, spot: $("spot-type").value, query: kind === "search" ? $("spot-query").value.trim() : "",
       prompt: $("spot-prompt").value.trim(), web: $("spot-web").checked,
       keywords: $("spot-keywords").value.split(",").map(k => k.trim()).filter(Boolean),
       every_hours: Number($("spot-every").value), keep: Number($("spot-keep").value),
       brief: $("spot-brief").value.trim(), text: $("spot-text").value.trim(), rewrite: $("spot-rewrite").checked,
-      voice_id: $("spot-voice").value, language: $("spot-language").value || adStation.rj?.language || "English",
+      voice_id: $("spot-voice").value, language: $("spot-language").value || "English",
       seconds: Number($("spot-seconds").value), enabled: adEditing ? adEditing.enabled : true };
     const file = $("spot-file").files[0];
     if (body.kind === "audio" && !file && !adEditing) throw new Error("Choose the ad's audio file.");
-    let saved = await api(adEditing ? adPath(adEditing) : `/backend/v1/admin/fm/${adStation.id}/ads`,
+    let saved = await api(adEditing ? adPath(adEditing) : AD_BASE,
       { method: adEditing ? "PUT" : "POST", body: JSON.stringify(body) });
     if (file) saved = await api(adPath(saved, "/audio"), { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
     notice(body.kind === "audio" ? `${saved.name} is ready.` : `Making ${saved.name}: ${body.web || body.kind === "search" ? "searching the web, writing and speaking it" : body.kind === "ai" ? "writing and speaking it" : "speaking it"}…`);
@@ -2363,6 +2386,15 @@ function deskBuild(station) {
   e.speaker.addEventListener("change", () => localStorage.setItem(`fm-speaker-${station.id}`, e.speaker.value));
   e.text = el("textarea"); e.text.rows = 3; e.text.maxLength = 2000;
   e.text.placeholder = hosts.length > 1 ? `${hosts[0]}: Big news, everyone!\n${hosts[1]}: Wait, what?` : "Big news, everyone! Tonight at nine…";
+  // A tap types a name: a line that starts with one ("Zara: …") is spoken by them.
+  const names = [...new Set([...hosts, ...(fmAI?.rjs || []).map(r => r.name), ...(fmAI?.voices || []).filter(v => v.ready).map(v => v.name)])];
+  e.who = el("div", "desk-hosts"); e.who.append(el("span", "faint small", "Start a line with:"));
+  for (const name of names) {
+    const chip = el("button", "chip", name); chip.type = "button";
+    chip.addEventListener("click", () => { const t = e.text; t.value += `${t.value && !t.value.endsWith("\n") ? "\n" : ""}${name}: `; t.focus(); });
+    e.who.append(chip);
+  }
+  e.who.hidden = names.length < 2;
   e.micState = el("div", "");
   const say = then => async () => {
     const text = e.text.value.trim();
@@ -2380,7 +2412,7 @@ function deskBuild(station) {
     go("Over", "Says it, then plays it over the station in 5 seconds", say(talk => talkAir(talk, "over")), "primary"),
     go("Next", "Says it, then puts it on the schedule after the next minute", say(talk => talkAir(talk, "next"))));
   e.talks = el("ul", "takes");
-  e.talk.append(el("label", "field", ""), e.text, e.micState, talkRow, el("p", "small desk-said", "Said before"), e.talks);
+  e.talk.append(el("label", "field", ""), e.who, e.text, e.micState, talkRow, el("p", "small desk-said", "Said before"), e.talks);
   e.talk.firstChild.append(el("span", "field-name", "Who speaks"), e.speaker);
   deskTalks();
   e.search = el("input"); e.search.type = "search"; e.search.placeholder = "Find a song: title or artist"; e.search.setAttribute("aria-label", "Find a song"); e.search.hidden = true;
@@ -2478,8 +2510,8 @@ function deskPlay() {
     const sig = "spots" + JSON.stringify(ready.map(a => [a.id, a.name, a.length]));
     if (sig === desk.playSig) return; desk.playSig = sig;
     e.list.replaceChildren(...ready.map(ad => deskRow(ad.name, `${ad.spot === "news" ? "news" : "ad"} · ${clock(ad.length || 0)}`,
-      () => hear(`/backend/v1/admin/fm/${station.id}/ads/${ad.id}/audio`, ad.name, station.name), { what: "ad", ref: ad.id })));
-    if (!ready.length) e.list.append(el("p", "faint small", "Nothing ready yet. Make ads and news on the Ads & news tab."));
+      () => hear(adPath(ad, "/audio"), ad.name, station.name), { what: "ad", ref: ad.id })));
+    if (!ready.length) e.list.append(el("p", "faint small", "Nothing ready yet. Make ads and news on the Ads & news page."));
     return;
   }
   const jingles = desk.music?.jingles || [];
@@ -2602,7 +2634,7 @@ function stationSocket() {
     if (stPage?.id !== id) return;
     const message = JSON.parse(event.data);
     if (message.type === "rundown") deskUpdate(message.data);
-    if (message.type === "ads") { fmAdList = message.data.ads; adsRefresh(); deskPlay(); }
+    if (message.type === "ads") { fmAdList = message.data.ads; adsRefresh(); deskPlay(); stationPicks(); }
     if (message.type === "music") { if (desk) desk.music = message.data; deskPlay(); musicShow(stPage.station, message.data); }
   };
   ws.onclose = () => { if (stSocket === ws) { stSocket = null; setTimeout(() => { if (stPage?.id === id) stationSocket(); }, 2000); } };
@@ -2625,7 +2657,7 @@ function dashTopics() {
   if (view === "status") topics.push("activity", "failures");
   if (view === "fm" && !stPage) topics.push("stations");
   if (view === "settings") topics.push("requests");
-  if (view === "fm" && stPage && bedsStation && !$("fm-beds").hidden) topics.push("beds");
+  if (((view === "fm" && stPage) || view === "music") && bedsStation && !$("fm-beds").hidden) topics.push("beds");
   return topics;
 }
 function dashSubscribe() {
@@ -2752,7 +2784,7 @@ async function loadBeds(data = null) {
   const moods = Object.keys(data.moods);
   fill("beds-moods", moods, () => moods.map(m => new Option(m)));
   const total = moods.reduce((n, m) => n + data.moods[m].length, 0);
-  const mine = bedsStation ? bedsMoodOf(bedsStation) : "";
+  const mine = bedsStation && !bedsStation.library ? bedsMoodOf(bedsStation) : "";
   const generated = bedsStation?.rj?.bed_mood === "generated";
   setText("beds-summary", generated ? `${bedsStation.name} uses music generated for it, not these tracks. Change that above, under Music from.`
     : mine ? `${bedsStation.name} talks over the "${mine}" tracks (${(data.moods[mine] || []).length} of them): each link and ad plays over a different one. Pick another mood above, under Music from, and save. Moods are shared by all your stations.`
@@ -2849,7 +2881,8 @@ const bedsMoodOf = station => station.rj?.bed_mood && station.rj.bed_mood !== "g
 async function openStationBeds(li, station) {
   const panel = $("fm-beds");
   bedsStation = station; li.append(panel); panel.hidden = false;
-  const mood = bedsMoodOf(station);
+  $("beds-close").hidden = Boolean(station.library);
+  const mood = station.library ? "" : bedsMoodOf(station);
   $("fm-beds-title").textContent = "Talk-over music";
   $("beds-mood").value = mood;
   await loadBeds();

@@ -67,7 +67,9 @@
         <a href="/backend/status" data-view="status" id="nav-server" hidden><svg><use href="#i-server"/></svg><span>Status</span><b id="server-badge" class="badge pulse" hidden></b></a>
         <a href="/backend/discover" data-view="discover"><svg><use href="#i-compass"/></svg><span>Discover</span></a>
         <a href="/backend/fm" data-view="fm" hidden><svg><use href="#i-radio"/></svg><span>FM stations</span></a>
-        <a href="/backend/voices" data-view="voices" hidden><svg><use href="#i-circle-user"/></svg><span>RJs &amp; voices</span></a>
+        <a href="/backend/voices" data-view="voices" class="sub" hidden><svg><use href="#i-circle-user"/></svg><span>RJs &amp; voices</span></a>
+        <a href="/backend/ads" data-view="ads" class="sub" hidden><svg><use href="#i-audio-lines"/></svg><span>Ads &amp; news</span></a>
+        <a href="/backend/music" data-view="music" class="sub" hidden><svg><use href="#i-music"/></svg><span>Talk-over music</span></a>
         <a href="/backend/devices" data-view="devices" hidden><svg><use href="#i-cast"/></svg><span>Devices</span><b id="devices-badge" class="badge" hidden></b></a>
         <a href="/backend/settings" data-view="settings" hidden><svg><use href="#i-settings"/></svg><span>Settings</span></a>
         <a href="/backend/data" data-view="data"><svg><use href="#i-shield"/></svg><span>Your data</span></a>
@@ -139,6 +141,14 @@
       </section>
 
       <!-- Voices (admins) -->
+      <section class="view" data-view="ads" hidden>
+        <header class="page-head"><p class="eyebrow">MĒDU FM</p><h1>Ads &amp; news</h1><p class="dim">Ads and news spots are made here, on their own, and any station can play them: tick them in a station's Ads &amp; news tab for its breaks, or put one on air from its studio.</p></header>
+        <div id="ads-home"></div>
+      </section>
+      <section class="view" data-view="music" hidden>
+        <header class="page-head"><p class="eyebrow">MĒDU FM</p><h1>Talk-over music</h1><p class="dim">The music your hosts and ads talk over, by mood. Every station picks a mood from here.</p></header>
+        <div id="music-home"></div>
+      </section>
       <section class="view" data-view="voices" hidden>
         <header class="page-head"><p class="eyebrow">MĒDU FM</p><h1>RJs &amp; voices</h1><p class="dim">The people on your stations. A voice is how someone sounds; an RJ is a person: a name, a voice and a personality. Make them here, listen, change them until they are right, then save. Stations pick from these.</p></header>
         <section class="panel">
@@ -295,6 +305,7 @@
           <section class="st-tab" data-tab="ads" hidden>
             <div class="panel"><div class="panel-head"><span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span><div><h2>Ad breaks</h2><p class="dim small">How often this station goes to a break, and how its ads sound.</p></div></div>
               <div id="st-brk"></div>
+              <div id="st-picks" class="st-picks"></div>
               <div class="tile-actions"><button type="button" class="primary st-save">Save</button></div></div>
             <div id="st-spots"></div>
           </section>
@@ -333,7 +344,7 @@
           <div class="tile-actions"><input id="beds-files" type="file" accept="audio/*" multiple aria-label="Audio files"><button type="button" id="beds-upload" class="ghost">Upload to this mood</button></div>
         </section>
         <section id="fm-spots" class="panel" hidden>
-          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span><div><h2 id="fm-spots-title">Ads &amp; news</h2><p class="dim small">This station's own ads and news spots, written in its style. Give one keywords and it searches the web for the latest on them every few hours, and makes a fresh spot from what it finds, funny or serious, as its prompt says.</p></div><button type="button" id="fm-spots-close" class="ghost small-btn">Close</button></div>
+          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span><div><h2 id="fm-spots-title">Ads &amp; news</h2><p class="dim small">Give one keywords and it searches the web for the latest on them every few hours, and makes a fresh spot from what it finds, funny or serious, as its prompt says.</p></div><button type="button" id="fm-spots-close" class="ghost small-btn">Close</button></div>
           <ul id="fm-spot-list" class="fm-voices"></ul>
           <form id="fm-spot-form" class="fm-spot-form">
             <h3 class="sub" id="spot-form-title">New ad</h3>

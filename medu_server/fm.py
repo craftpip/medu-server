@@ -176,6 +176,7 @@ class FM:
     def __init__(self, catalogue, jellyfin, provider, breaks=None):
         self.catalogue, self.jellyfin, self.provider = catalogue, jellyfin, provider
         self.breaks = breaks  # the RJ's links and the ads (see breaks.py), if set up
+        self._share_ads()
         self.recommendations = None  # for songs that sound like others; set by the app
         self.locks = {}
         self.reading = {}     # station -> lock: its songs are read by one caller at a time
@@ -809,10 +810,56 @@ class FM:
 
     # ------------------------------------------------------------------ the studio
 
-    def spoken_by(self, station_id, speaker=""):
-        """The station's settings with `speaker` as its only host: "rj:<id>" (one of the
-        RJs made in the dashboard) or "voice:<id>" (a voice); "" for the station's own
-        hosts. (settings, the speaker's name)."""
+    def _share_ads(self):
+        """Ads used to belong to one station. They are made on their own now and any
+        station can play them: each old one joins the library, and its station goes on
+        playing it (it is added to the ads the station picked)."""
+        with self.catalogue.db() as db:
+            try:
+                owned = db.execute("SELECT id, station_id FROM fm_ads WHERE station_id!=''"
+                                   ).fetchall()
+            except Exception:  # no ads table: nothing to move
+                return
+            for ad_id, station_id in owned:
+                row = db.execute("SELECT data FROM fm_stations WHERE id=?",
+                                 (station_id,)).fetchone()
+                if row:
+                    data = json.loads(row[0])
+                    ads = data.setdefault("ads", {})
+                    ads["ids"] = list(dict.fromkeys([*(ads.get("ids") or []), ad_id]))
+                    db.execute("UPDATE fm_stations SET data=? WHERE id=?",
+                               (json.dumps(data), station_id))
+                db.execute("UPDATE fm_ads SET station_id='' WHERE id=?", (ad_id,))
+
+    def spoken_by(self, station_id, speaker="", text=""):
+        """The station's settings with `speaker` as its host: "rj:<id>" (one of the RJs
+        made in the dashboard) or "voice:<id>" (a voice); "" for the station's own hosts.
+        Lines of `text` that start with the name of another RJ or voice ("Zara: …") are
+        spoken by them: they join as co-hosts. (settings, the speaker's name)."""
+        station, name = self._speaker(station_id, speaker)
+        ai = self.breaks.ai
+        rj = rj_of(station)
+        known = {h["name"].casefold() for h in rj["hosts"]}
+        library = {r["name"].casefold(): {"name": r["name"], "voice_id": r.get("voice_id"),
+                                          "persona": r.get("persona", "")}
+                   for r in ai.settings().get("rjs", [])}
+        for voice in ai.settings()["voices"]:
+            if not voice.get("draft") and voice.get("ready"):
+                library.setdefault(voice["name"].casefold(), {
+                    "name": voice["name"], "voice_id": voice["id"], "persona": ""})
+        extra = []
+        for line in text.splitlines():
+            who = line.partition(":")[0].strip().casefold() if ":" in line else ""
+            if who and who not in known and who in library and library[who]["voice_id"]:
+                known.add(who)
+                extra.append(library[who])
+        if extra:
+            cohosts = [*(station.get("rj") or {}).get("cohosts", []), *extra]
+            station = {**station, "rj": {**(station.get("rj") or {}), "enabled": True,
+                                         "cohosts": cohosts}}
+        return station, name
+
+    def _speaker(self, station_id, speaker):
         station = settings_of(json.loads(self._row(station_id)["data"]))
         kind, _, ref = (speaker or "").partition(":")
         if not kind:
@@ -839,7 +886,7 @@ class FM:
             raise HTTPException(503, "The studio isn't available on this server")
         if not text.strip():
             raise HTTPException(422, "Write what to say.")
-        station, name = self.spoken_by(station_id, speaker)
+        station, name = self.spoken_by(station_id, speaker, text)
         return await self.breaks.make_talk(station_id, station, text.strip(), speaker, name)
 
     async def _play_over(self, identity, station_id, what, ref, text, duck):
