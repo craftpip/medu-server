@@ -1602,7 +1602,7 @@ function adPoll() {
 }
 function renderAds() {
   $("fm-ad-list").replaceChildren(...fmAdList.map(ad => {
-    const li = el("li", "fm-voice");
+    const li = el("li", "fm-voice fm-ad");
     const info = el("div");
     const kind = (ad.spot === "news" ? "News · " : "Ad · ") + { ai: ad.web ? `AI from the web${ad.keywords?.length ? `: ${ad.keywords.join(", ")}` : ""}` : "AI, from a prompt", search: `From a web search: "${ad.query}"`, script: "Written", audio: "Uploaded" }[ad.kind];
     const status = ad.making ? "being made…" : ad.status === "ready" ? `${Math.round(ad.length)}s` : ad.status === "failed" ? "failed" : "not made yet";

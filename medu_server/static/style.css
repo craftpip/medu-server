@@ -558,3 +558,9 @@ textarea { width: 100%; font: inherit; color: inherit; background: var(--panel2,
 .page-head.row > div.row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .fm-grid label.check { grid-column: 1 / -1; display: flex !important; }
 .fm-grid label > textarea { grid-column: 1 / -1; }
+/* A station's Ads & news panel opens under its card, across its full width. */
+.fm-station > #fm-ads { grid-column: 1 / -1; margin: 4px 0 0; min-width: 0; }
+.fm-ad { grid-template-columns: minmax(0, 1fr); align-items: start; }
+.fm-ad .row-actions { justify-content: flex-start; flex-wrap: wrap; }
+.fm-ad .ad-script-text { max-width: 75ch; }
+.fm-ad a { word-break: break-all; }
