@@ -2376,7 +2376,16 @@ function deskBuild(station) {
   e.listeners = el("span", "desk-listeners");
   const head = el("div", "desk-head"); head.append(el("span", "studio-live", "On air"), e.listeners);
   e.next = el("p", "faint small desk-next");
-  now.append(head, e.title, e.artist, e.bar, times, e.next);
+  // Just in case: what is on air ends in the seconds given, and the next item starts.
+  const skip = el("div", "desk-skip"), secs = el("input"); secs.type = "number"; secs.min = 3; secs.max = 60; secs.value = localStorage.getItem("fm-skip-seconds") || 5;
+  secs.setAttribute("aria-label", "Seconds until the next one plays");
+  const skipGo = el("button", "", "Play the next one"); skipGo.type = "button"; skipGo.title = "Ends what is on air and starts the next item, on every device tuned in";
+  skipGo.addEventListener("click", () => action(skipGo, async () => {
+    const after = Math.max(3, Math.min(60, Math.round(Number(secs.value) || 5))); secs.value = after; localStorage.setItem("fm-skip-seconds", after);
+    await deskAct({ action: "skip", after }); notice(`The next one plays in ${after} seconds.`);
+  }));
+  skip.append(skipGo, el("span", "faint small", "in"), secs, el("span", "faint small", "seconds"));
+  now.append(head, e.title, e.artist, e.bar, times, e.next, skip);
 
   // Over what is on air: how far the station comes down under it, and what is over it now.
   const over = card("desk-over", "Play over the station", "Nothing on the schedule changes within the next minute. To be heard right away, play it over what is on air: it starts in 5 seconds on every device, and the station carries on underneath.");

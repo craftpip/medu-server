@@ -935,7 +935,7 @@ class FM:
         return await self.rundown(identity, station_id)
 
     async def studio(self, identity, station_id, action, item=None, start=None, by=0,
-                     what=None, ref=None, text="", when="next", duck=30):
+                     what=None, ref=None, text="", when="next", duck=30, after=60):
         """Change what the station plays, live. Everyone tuned in follows.
 
         What plays within the next minute (`LOCK_SECONDS`) is settled and can't be changed.
@@ -989,10 +989,11 @@ class FM:
                     raise HTTPException(404, "That isn't on the schedule any more.")
 
                 if action == "skip":
-                    # The item on air ends a minute from now, not at once.
-                    if current[0] + current[2] <= now + LOCK_SECONDS + 1:
-                        raise HTTPException(409, "It ends within the minute anyway.")
-                    current = (current[0], current[1], now + LOCK_SECONDS - current[0])
+                    # The item on air ends `after` seconds from now (the one way to change
+                    # what plays within the minute: for when something must come off).
+                    if current[0] + current[2] <= now + after + 1:
+                        raise HTTPException(409, "It ends by then anyway.")
+                    current = (current[0], current[1], now + after - current[0])
                 elif action == "remove":
                     n = find()
                     if n < fixed:

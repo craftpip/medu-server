@@ -1118,3 +1118,16 @@ async def test_what_the_studio_has_said_is_kept_to_hear_and_air_again(tmp_path):
         assert len((await client.get(path, headers=ADMIN)).json()["talks"]) == 1
         assert (await client.delete(f"{path}/{talk['id']}", headers=ADMIN)).status_code == 204
         assert (await client.get(path, headers=ADMIN)).json()["talks"] == []
+
+
+async def test_the_song_on_air_can_be_ended_in_a_few_seconds(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        sid = (await make(client, source="playlist", playlist_id="p1"))["id"]
+        skipped = await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN,
+                                    json={"action": "skip", "after": 5})
+        assert skipped.status_code == 200, skipped.text
+        plan = skipped.json()
+        assert 4000 < plan["entries"][1]["start"] - plan["server_time"] < 5500
+        assert (await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN,
+                                  json={"action": "skip", "after": 2})).status_code == 422

@@ -860,3 +860,5 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 @media (max-width: 900px) { .fm-grid.cohost { grid-template-columns: 1fr 1fr; } }
 @media (min-width: 1250px) { #rj-fields { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
 .nav a.sub + a:not(.sub) { margin-top: 8px; }
+.desk-skip { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.desk-skip input { width: 68px; }

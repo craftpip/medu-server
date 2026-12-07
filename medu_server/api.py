@@ -1438,6 +1438,7 @@ class StudioAction(Input):
     text: str = Field("", max_length=2000)
     when: Literal["next"] = "next"
     duck: int = Field(30, ge=0, le=100)  # the station's level under what plays over it, %
+    after: int = Field(60, ge=3, le=60)  # skip: what is on air ends this many seconds from now
 
 
 @router.post("/v1/admin/fm/{station_id}/studio")
