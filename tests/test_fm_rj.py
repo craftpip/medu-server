@@ -495,11 +495,11 @@ async def test_hosts_banter_over_the_stations_music_with_jingles(tmp_path):
         await app.state.breaks.settle()
         job = next(g for g in world.prompts if any(
             n["class_type"] == "EmptyAceStep1.5LatentAudio" for n in g.values()))
-        assert sum(n["class_type"] == "SaveAudio" for n in job.values()) == 5
+        assert sum(n["class_type"] == "SaveAudio" for n in job.values()) == 3
         assert world.frees >= frees + 2
         state = (await client.get(f"/backend/v1/admin/fm/{station['id']}/music",
                                   headers=ADMIN)).json()
-        assert state["status"] == "ready" and len(state["beds"]) == 2
+        assert state["status"] == "ready" and len(state["beds"]) == 1
         assert [j["text"] for j in state["jingles"]][0] == "Ninety-five point five! Hit Squad!"
         bed = state["beds"][0].rsplit("/", 1)[1]
         played = await client.get(f"/backend/v1/admin/fm/{station['id']}/music/{bed}",

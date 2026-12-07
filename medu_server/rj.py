@@ -804,10 +804,11 @@ class AI:
             "seed": seed % 2**31, "attention": "sdpa",
             "unload_model_after_generate": self._unload()}}, "3": self._save("2")})
 
-    async def music(self, tags, beds=2, stings=3, seed=None):
+    async def music(self, tags, beds=1, stings=2, seed=None):
         """A station's music, made in one ComfyUI job so the music model loads once (it is
         slow to load): `beds` instrumental beds of BED_SECONDS and `stings` jingle stings of
-        STING_SECONDS, as audio bytes ([beds…, stings…])."""
+        STING_SECONDS, as audio bytes ([beds…, stings…]). Kept small and decoded in tiles:
+        five pieces in one job once took ComfyUI past 20 GB of memory."""
         seed = seed if seed is not None else int(time.time()) % 2**31
         graph = {
             "unet": {"class_type": "UNETLoader", "inputs": {
@@ -843,8 +844,9 @@ class AI:
                     "negative": [f"z{k}", 0], "latent_image": [f"e{k}", 0],
                     "seed": seed + n, "steps": 8, "cfg": 1.0, "sampler_name": "euler",
                     "scheduler": "simple", "denoise": 1.0}},
-                f"d{k}": {"class_type": "VAEDecodeAudio", "inputs": {
-                    "samples": [f"k{k}", 0], "vae": ["vae", 0]}},
+                f"d{k}": {"class_type": "VAEDecodeAudioTiled", "inputs": {
+                    "samples": [f"k{k}", 0], "vae": ["vae", 0], "tile_size": 512,
+                    "overlap": 64}},
                 f"s{k}": {"class_type": "SaveAudio", "inputs": {
                     "audio": [f"d{k}", 0], "filename_prefix": "medu_fm/music"}},
             }

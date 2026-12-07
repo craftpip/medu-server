@@ -457,13 +457,13 @@ class Breaks:
             tags = rj["music_style"] or MUSIC.get(rj["style"], MUSIC["classic"])
             self._music_state(station_id, {**old, "status": "making", "error": "",
                                            "tags": tags})
-            pieces = await self.ai.music(tags)
+            pieces = await self.ai.music(tags, beds=1, stings=2)
             stamp = uuid.uuid4().hex[:8]
             folder = f"music/{station_id}"
             (self.audio_dir / folder).mkdir(parents=True, exist_ok=True)
             beds, stings = [], []
             for n, data in enumerate(pieces):
-                kind = "bed" if n < 2 else "sting"
+                kind = "bed" if n < 1 else "sting"
                 path = f"{folder}/{kind}-{stamp}-{n}.mp3"
                 pcm = await asyncio.to_thread(decode, self.ai.ffmpeg, data)
                 await asyncio.to_thread(encode, self.ai.ffmpeg, pcm, self.audio_dir / path)
