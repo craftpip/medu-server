@@ -200,7 +200,7 @@
             <button type="button" class="tab" data-how="clone" aria-selected="false">Clone from a recording</button>
           </div>
           <div class="conn-fields voice-fields">
-            <label class="field"><span class="field-name">Name</span><input id="voice-name" maxlength="60" placeholder="RJ Sam"></label>
+            <div class="voice-name-row"><label class="field"><span class="field-name">Name</span><input id="voice-name" maxlength="60" placeholder="RJ Sam"></label><div id="voice-rename" hidden><button type="button" id="voice-save-name" class="primary">Save name</button></div></div>
             <label class="field"><span class="field-name">Language</span><select id="voice-language"></select></label>
             <label class="field wide"><span class="field-name">Voice model</span><select id="voice-engine"></select><span class="field-hint" id="voice-engine-about"></span></label>
           </div>
@@ -228,7 +228,6 @@
             <ul id="voice-takes" class="takes"></ul>
             <p class="faint small" id="voice-takes-none" hidden>No takes yet. Generate one above.</p>
           </div>
-          <div id="voice-rename" class="voice-steps" hidden><button type="button" id="voice-save-name">Save the name only</button></div>
         </section>
         <section class="panel">
           <div class="voices-head"><div><h2>Ready-made RJs</h2><p class="faint small">A cast of radio voices for different shows, designed in character. Add the ones you want; they then show up above and in every station.</p></div></div>

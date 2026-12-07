@@ -862,3 +862,6 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .nav a.sub + a:not(.sub) { margin-top: 8px; }
 .desk-skip { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
 .desk-skip input { width: 68px; }
+.voice-name-row { display: flex; gap: 10px; align-items: flex-end; }
+.voice-name-row > label { flex: 1; min-width: 0; }
+.voice-name-row #voice-rename { margin-bottom: 2px; }
