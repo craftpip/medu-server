@@ -2329,7 +2329,7 @@ function deskBuild(station) {
   e.listeners = el("span", "desk-listeners");
   const head = el("div", "desk-head"); head.append(el("span", "studio-live", "On air"), e.listeners);
   e.next = el("p", "faint small desk-next");
-  now.append(head, e.title, e.artist, e.bar, times, e.next, choice("End it in a minute", "The next minute is settled: what is on air ends a minute from now", () => deskAct({ action: "skip" })));
+  now.append(head, e.title, e.artist, e.bar, times, e.next);
 
   // Over what is on air: how far the station comes down under it, and what is over it now.
   const over = card("desk-over", "Play over the station", "Nothing on the schedule changes within the next minute. To be heard right away, play it over what is on air: it starts in 5 seconds on every device, and the station carries on underneath.");
