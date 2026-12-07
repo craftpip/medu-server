@@ -138,6 +138,46 @@
 
       <!-- FM stations (admins) -->
       <section class="view" data-view="fm" hidden>
+        <div id="st-page" class="st-page" hidden>
+          <a href="/backend/fm" class="st-back"><svg><use href="#i-chevron-right"/></svg>All stations</a>
+          <header class="st-head">
+            <span class="fm-dial" id="st-dial"></span>
+            <div class="st-title"><h1 id="st-name"></h1><p id="st-desc" class="dim"></p><p id="st-from" class="faint small"></p></div>
+            <div class="st-now"><span class="studio-live" id="st-live-badge">On air</span><b id="st-now"></b><span id="st-now-more" class="dim small"></span></div>
+            <div class="row-actions" id="st-actions"></div>
+          </header>
+          <nav class="st-tabs" id="st-tabs" role="tablist" aria-label="Station">
+            <button type="button" role="tab" data-tab="live"><svg><use href="#i-radio"/></svg>On air</button>
+            <button type="button" role="tab" data-tab="show"><svg><use href="#i-circle-user"/></svg>Hosts &amp; show</button>
+            <button type="button" role="tab" data-tab="ads"><svg><use href="#i-audio-lines"/></svg>Ads &amp; news</button>
+            <button type="button" role="tab" data-tab="music"><svg><use href="#i-music"/></svg>Music &amp; jingles</button>
+            <button type="button" role="tab" data-tab="songs"><svg><use href="#i-list-music"/></svg>Songs &amp; station</button>
+          </nav>
+          <section class="st-tab" data-tab="live"><div id="st-live" class="fm-rundown"></div></section>
+          <section class="st-tab" data-tab="show" hidden>
+            <div class="panel"><div class="panel-head"><span class="tile-icon"><svg><use href="#i-circle-user"/></svg></span><div><h2>Hosts &amp; show</h2><p class="dim small">Who is on the microphone, how they talk, and what they do between the songs. Voices are made under FM stations → AI &amp; voices.</p></div></div>
+              <div id="st-show"></div>
+              <div class="tile-actions"><button type="button" class="primary st-save">Save</button><span class="faint small">Saves everything changed on every tab.</span></div></div>
+          </section>
+          <section class="st-tab" data-tab="ads" hidden>
+            <div class="panel"><div class="panel-head"><span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span><div><h2>Ad breaks</h2><p class="dim small">How often this station goes to a break, and how its ads sound.</p></div></div>
+              <div id="st-adbreaks"></div>
+              <div class="tile-actions"><button type="button" class="primary st-save">Save</button></div></div>
+            <div id="st-ads"></div>
+          </section>
+          <section class="st-tab" data-tab="music" hidden>
+            <div class="panel"><div class="panel-head"><span class="tile-icon"><svg><use href="#i-music"/></svg></span><div><h2>Music &amp; jingles</h2><p class="dim small">The music under the hosts and ads, and the station's jingles.</p></div></div>
+              <div id="st-music"></div>
+              <div class="tile-actions"><button type="button" class="primary st-save">Save</button></div></div>
+            <div id="st-beds"></div>
+          </section>
+          <section class="st-tab" data-tab="songs" hidden>
+            <div class="panel"><div class="panel-head"><span class="tile-icon"><svg><use href="#i-list-music"/></svg></span><div><h2>Songs &amp; station</h2><p class="dim small">Its name and number, and where its songs come from. Changing its songs or order lets the song on air finish first.</p></div></div>
+              <div id="st-songs"></div>
+              <div class="tile-actions"><button type="button" class="primary st-save">Save</button><button type="button" class="ghost" id="st-reread">Read songs again</button><button type="button" class="ghost st-danger" id="st-delete">Delete this station</button></div>
+              <p id="st-refresh" class="faint small"></p></div>
+          </section>
+        </div>
         <header class="page-head row">
           <div><p class="eyebrow">MĒDU FM</p><h1>FM stations</h1><p class="dim">Stations that are always on air. Everyone who tunes in in MĒDU hears the same song at the same moment, from wherever it has got to. Nobody can skip or seek.</p></div>
           <div class="row-actions"><button type="button" id="fm-ai-open" class="ghost"><svg><use href="#i-sliders-horizontal"/></svg>AI &amp; voices</button><button type="button" id="fm-new" class="primary"><svg><use href="#i-radio"/></svg>New station</button></div>
@@ -214,6 +254,7 @@
         </section>
         <form id="fm-form" class="panel fm-form" hidden>
           <div class="panel-head"><span class="tile-icon"><svg><use href="#i-sliders-horizontal"/></svg></span><div><h2 id="fm-form-title">New station</h2><p class="dim small">Changing its songs or order lets the song on air finish first.</p></div></div>
+          <div data-part="songs" class="st-part">
           <div class="fm-grid">
             <label>Name<input id="fm-name" maxlength="80" placeholder="Midnight FM" required></label>
             <label>Frequency <span class="faint small">optional, shown on the dial</span><input id="fm-frequency" maxlength="12" placeholder="98.3"></label>
@@ -245,7 +286,8 @@
             <label>Refresh songs<select id="fm-refresh"><option value="0">Never</option><option value="6">Every 6 hours</option><option value="24">Every day</option><option value="168">Every week</option></select></label>
           </div>
           <p class="faint small" id="fm-refresh-hint">Refreshing reads everything again: playlists and the library as they are then, and other songs for a sound. A station of single songs has nothing to refresh.</p>
-          <fieldset class="fm-part">
+          </div>
+          <fieldset class="fm-part" data-part="show">
             <legend><label class="check"><input type="checkbox" id="rj-on"> Radio jockey <span class="faint small">talks between the songs</span></label></legend>
             <div class="fm-grid" id="rj-fields">
               <label>RJ's name<input id="rj-name" maxlength="60" placeholder="RJ Sam"></label>
@@ -260,7 +302,7 @@
                 <div class="fm-grid cohost"><label>Name<input id="co1-name" maxlength="60" placeholder="Max"></label><label>Voice<select id="co1-voice"></select></label><label>Who they are<input id="co1-persona" maxlength="500" placeholder="The cheeky hype man who teases everyone"></label></div>
                 <div class="fm-grid cohost"><label>Name<input id="co2-name" maxlength="60" placeholder="Dev"></label><label>Voice<select id="co2-voice"></select></label><label>Who they are<input id="co2-persona" maxlength="500" placeholder="The deadpan producer, one dry line at a time"></label></div>
               </div>
-              <div class="wide station-music"><p class="small">Music &amp; jingles <span class="faint">music under the hosts, a different track each link, from the bed library (music files in the server's fm_audio/beds folder), and jingles with the station's name</span></p>
+              <div class="wide station-music" data-part="music"><p class="small">Music &amp; jingles <span class="faint">music under the hosts and ads, a different track each time, and jingles with the station's name</span></p>
                 <div class="fm-grid"><label class="check"><input type="checkbox" id="rj-music" checked> Music under the hosts and ads</label>
                 <label>Music from<select id="rj-bed-mood"></select></label>
                 <label>Jingle voice<select id="rj-ident-voice"></select></label>
@@ -270,14 +312,14 @@
               <div class="wide"><p class="small">What the RJ does <span class="faint">one of these in each break, never the same twice running</span></p><div id="rj-kinds" class="chips"></div></div>
             </div>
           </fieldset>
-          <fieldset class="fm-part">
+          <fieldset class="fm-part" data-part="adbreaks">
             <legend><label class="check"><input type="checkbox" id="ads-on"> Ad breaks</label></legend>
             <div class="fm-grid" id="ads-fields">
               <label>An ad break after every<select id="ads-every"><option value="2">2 songs</option><option value="3">3 songs</option><option value="4">4 songs</option><option value="5">5 songs</option><option value="6">6 songs</option><option value="8">8 songs</option><option value="10">10 songs</option><option value="12">12 songs</option></select></label>
               <label>Ads in a break<select id="ads-per"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
               <label>Ad voice<select id="ads-voice"></select></label>
               <label class="wide">How this station's ads sound <span class="faint small">optional, on top of the show prompt</span><textarea id="ads-style" rows="2" maxlength="2000" placeholder="Over-the-top infomercials and fake products; news read straight but with one cheeky line at the end."></textarea></label>
-              <p class="wide faint small">The station's ads and news are under Ads &amp; news on its card, once it is saved.</p>
+              <p class="wide faint small">The station's own ads and news are made on its page, under Ads &amp; news, once it is saved.</p>
             </div>
           </fieldset>
           <div class="tile-actions"><button type="submit" id="fm-save" class="primary">Put on air</button><button type="button" id="fm-cancel" class="ghost">Cancel</button></div>

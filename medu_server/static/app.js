@@ -86,7 +86,14 @@ function requested() {
   const hash = location.hash.slice(1);
   if (LEGACY[hash]) { history.replaceState(null, "", `/backend/${LEGACY[hash]}`); }
   const page = location.pathname.replace(/^\/backend\/?/, "").replace(/\/$/, "");
+  if (stationInPath()) return "fm";
   return VIEWS.includes(page) ? page : "";
+}
+// A station's own page: /backend/fm/<id>[/<tab>].
+const ST_TABS = ["live", "show", "ads", "music", "songs"];
+function stationInPath() {
+  const m = location.pathname.match(/^\/backend\/fm\/([0-9a-f]{32})(?:\/([a-z]+))?\/?$/);
+  return m ? { id: m[1], tab: ST_TABS.includes(m[2]) ? m[2] : "live" } : null;
 }
 function showView() {
   let view = requested();
@@ -100,14 +107,14 @@ function showView() {
   for (const link of document.querySelectorAll(".nav a")) {
     if (link.dataset.view === view) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
   }
-  if (location.pathname !== `/backend/${view}`) history.replaceState(null, "", `/backend/${view}`);
-  if (view === "fm" && user?.administrator) loadStations();
+  if (!(view === "fm" && stationInPath()) && location.pathname !== `/backend/${view}`) history.replaceState(null, "", `/backend/${view}`);
+  if (view === "fm" && user?.administrator) stationRoute();
 }
 document.addEventListener("click", event => {
   const link = event.target.closest('a[href^="/backend/"]');
   if (!link || event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
   const page = link.getAttribute("href").replace(/^\/backend\/?/, "");
-  if (page && !VIEWS.includes(page)) return; // e.g. /backend/docs: a real page
+  if (page && !VIEWS.includes(page) && !/^fm\/[0-9a-f]{32}(\/[a-z]+)?$/.test(page)) return; // e.g. /backend/docs: a real page
   event.preventDefault();
   if (location.pathname !== link.getAttribute("href")) history.pushState(null, "", link.getAttribute("href"));
   showView(); scrollTo(0, 0);
@@ -1242,7 +1249,7 @@ $("fm-add").closest(".fm-add").addEventListener("click", event => {
   const add = event.target.closest("[data-add]"); if (!add) return;
   const block = fmAddBlock(add.dataset.add); block.node.scrollIntoView({ block: "nearest", behavior: "smooth" }); block.focus();
 });
-function fmOpen(station = null) {
+function fmOpen(station = null, show = true) {
   fmEditing = station; fmOptions = {};
   $("fm-form-title").textContent = station ? `Change ${station.name}` : "New station";
   $("fm-save").textContent = station ? "Save" : "Put on air";
@@ -1259,25 +1266,28 @@ function fmOpen(station = null) {
   fmBlocks = []; $("fm-blocks").replaceChildren();
   for (const source of station?.sources || []) fmAddBlock(source.type === "like" ? `like_${source.of}` : source.type, source);
   fmBreaksForm(station);
-  $("fm-form").hidden = false; $("fm-name").focus();
+  $("fm-form").hidden = !show; if (show) $("fm-name").focus();
 }
 $("fm-new").addEventListener("click", () => fmOpen());
 $("fm-cancel").addEventListener("click", () => { $("fm-form").hidden = true; fmEditing = null; });
-$("fm-form").addEventListener("submit", event => {
-  event.preventDefault();
-  action($("fm-save"), async () => {
-    if (!fmBlocks.length) throw new Error("Add where the station's songs come from: a sound, playlists, artists, genres, albums or songs.");
-    const body = { name: $("fm-name").value.trim(), frequency: $("fm-frequency").value.trim(),
-      description: $("fm-description").value.trim(), order: $("fm-order").value, library_id: $("fm-library").value,
-      refresh_hours: Number($("fm-refresh").value), sources: fmBlocks.map(block => block.source()),
-      ...fmBreaksBody() };
-    const saved = await api(fmEditing ? `/backend/v1/admin/fm/${fmEditing.id}` : "/backend/v1/admin/fm",
-      { method: fmEditing ? "PUT" : "POST", body: JSON.stringify(body) });
-    $("fm-form").hidden = true; fmEditing = null;
-    notice(`${saved.name} is on air with ${saved.songs} ${saved.songs === 1 ? "song" : "songs"}.`);
-    await loadStations();
-  });
-});
+async function fmSave() {
+  if (!$("fm-name").value.trim()) throw new Error("Give the station a name.");
+  if (!fmBlocks.length) throw new Error("Add where the station's songs come from: a sound, playlists, artists, genres, albums or songs.");
+  const body = { name: $("fm-name").value.trim(), frequency: $("fm-frequency").value.trim(),
+    description: $("fm-description").value.trim(), order: $("fm-order").value, library_id: $("fm-library").value,
+    refresh_hours: Number($("fm-refresh").value), sources: fmBlocks.map(block => block.source()),
+    ...fmBreaksBody() };
+  const editing = fmEditing;
+  const saved = await api(editing ? `/backend/v1/admin/fm/${editing.id}` : "/backend/v1/admin/fm",
+    { method: editing ? "PUT" : "POST", body: JSON.stringify(body) });
+  notice(editing ? `${saved.name}: saved.` : `${saved.name} is on air with ${saved.songs} ${saved.songs === 1 ? "song" : "songs"}.`);
+  if (stPage) { stPage.filled = false; await loadStations(); return; }
+  // A new station: straight to its own page.
+  $("fm-form").hidden = true; fmEditing = null;
+  history.pushState(null, "", `/backend/fm/${saved.id}/show`); showView(); scrollTo(0, 0);
+}
+$("fm-form").addEventListener("submit", event => { event.preventDefault(); action($("fm-save"), fmSave); });
+for (const save of document.querySelectorAll(".st-save")) save.addEventListener("click", () => action(save, fmSave));
 // Where a station's songs come from, in plain words: "A sound · 2 playlists · Artists: A, B".
 function fmFrom(station) {
   const sources = station.sources || [];
@@ -1304,7 +1314,13 @@ function fmRefreshLine(station, now) {
   const next = station.next_refresh == null ? "" : station.next_refresh <= now ? " · due now" : ` · next in ${fmSpan(station.next_refresh - now)}`;
   return `${every} · ${read}${next}`;
 }
-let fmTimer;
+let fmAIReady = Promise.resolve();
+let fmTimer, fmStations = [], fmOnAir = {}, fmServerTime = 0;
+async function fmListen(station) {
+  const fresh = await api(`/backend/v1/fm/${station.id}`);
+  await preview(fresh.now.item);
+  audio.currentTime = Math.max(0, (fresh.server_time - fresh.now.start) / 1000);
+}
 // Show the stations whose words hold every word typed, in any order.
 function fmFilter() {
   const words = $("fm-search").value.toLowerCase().split(/\s+/).filter(Boolean);
@@ -1319,7 +1335,7 @@ $("fm-search").addEventListener("input", fmFilter);
 $("fm-search").addEventListener("keydown", e => { if (e.key === "Escape") { e.target.value = ""; fmFilter(); } });
 async function loadStations() {
   clearTimeout(fmTimer);
-  loadAI().catch(error => notice(error.message, true));
+  fmAIReady = loadAI().catch(error => notice(error.message, true));
   let settings, live;
   try {
     [settings, live] = await Promise.all([api("/backend/v1/admin/fm"), api("/backend/v1/fm")]);
@@ -1329,8 +1345,8 @@ async function loadStations() {
   const ends = live.stations.map(s => s.now.start + s.now.seconds * 1000 - live.server_time).filter(ms => ms > 0);
   if (ends.length) fmTimer = setTimeout(() => { if (!document.querySelector('.view[data-view="fm"]').hidden && !document.hidden) loadStations(); }, Math.min(...ends) + 1000);
   $("fm-empty").hidden = settings.stations.length > 0;
-  // The ads panel lives in a station's card while open: keep it out of the way of the redraw.
-  $("fm-ai").after($("fm-ads"));
+  fmStations = settings.stations; fmOnAir = onAir; fmServerTime = settings.server_time;
+  if (stPage) stationPageShow();
   $("fm-search").closest(".fm-search").hidden = settings.stations.length < 2;
   $("fm-stations").replaceChildren(...settings.stations.map(station => {
     const li = el("li", "fm-station");
@@ -1358,42 +1374,124 @@ async function loadStations() {
       info.append(row);
     }
     const actions = el("div", "row-actions");
-    if (now) actions.append(button("Listen", async () => {
-      const fresh = await api(`/backend/v1/fm/${station.id}`);
-      await preview(fresh.now.item);
-      audio.currentTime = Math.max(0, (fresh.server_time - fresh.now.start) / 1000);
-    }));
-    actions.append(button("Studio", async () => fmToggleRundown(li, station)));
-    actions.append(button("Ads & news", async () => openStationAds(li, station)));
-    actions.append(button("Talk-over music", async () => openStationBeds(li, station)));
-    if (station.rj?.enabled) actions.append(button("Hear the RJ", async () => {
-      notice("Writing and speaking a link…");
-      const said = await api(`/backend/v1/admin/fm/${station.id}/sample`, { method: "POST", body: "{}" });
-      notice(`${station.rj.name || "The RJ"}: "${said.text}"`);
-      await hear(said.audio, station.rj.name || "RJ", station.name);
-    }));
-    actions.append(button("Change", async () => fmOpen(station)));
-    actions.append(button("Read songs again", async () => {
-      const saved = await api(`/backend/v1/admin/fm/${station.id}/refresh`, { method: "POST" });
-      notice(`${saved.name}: ${saved.songs} ${saved.songs === 1 ? "song" : "songs"}.${saved.refresh_error ? ` Some couldn't be read again. ${saved.refresh_error}` : ""}`, Boolean(saved.refresh_error)); await loadStations();
-    }));
-    actions.append(button("Delete", async () => {
-      if (!confirm(`Take ${station.name} off air for good?`)) return;
-      await api(`/backend/v1/admin/fm/${station.id}`, { method: "DELETE" }); await loadStations();
-    }));
+    if (now) actions.append(button("Listen", () => fmListen(station)));
+    const open = el("a", "st-open", "Open studio"); open.href = `/backend/fm/${station.id}`;
+    actions.append(open);
     li.append(el("span", "fm-dial", station.frequency || "FM"), info, actions);
-    // An open studio stays as it is (what is typed or picked in it), under the new card.
-    if (fmOpenRundowns.has(station.id)) { const open = fmStudioBoxes.get(station.id); if (open) li.append(open); else fmToggleRundown(li, station, true); }
-    if (adStation?.id === station.id && !$("fm-ads").hidden) { adStation = station; li.append($("fm-ads")); }
-    if (bedsStation?.id === station.id && !$("fm-beds").hidden) { bedsStation = station; li.append($("fm-beds")); }
+    // The whole card opens the station's page.
+    li.addEventListener("click", event => { if (!event.target.closest("button, a")) open.click(); });
     return li;
   }));
   fmFilter();
 }
 
+// ------------------------------------------------------------ A station's own page
+// Everything about one station: on air (the desk and the schedule), its hosts and show, its
+// ads and news, its music and jingles, its songs. The settings are the station form's parts,
+// moved into the tabs while the page is open; Save on any tab saves them all.
+let stPage = null;  // {id, tab, filled, station}
+const ST_TITLE = document.title;
+let stLiveTimer = null;
+function stationRoute() {
+  const at = stationInPath();
+  if (!at) { stationPageClose(); loadStations(); return; }
+  if (stPage?.id !== at.id) { stationPageClose(); stPage = { id: at.id, tab: at.tab, filled: false, station: null }; }
+  stPage.tab = at.tab;
+  const view = $("st-page").closest(".view");
+  view.classList.add("station-open"); $("st-page").hidden = false;
+  stationTab();
+  if (stPage.station) stationLive(); else loadStations();
+}
+function stationPageClose() {
+  if (!stPage) return;
+  stPage = null; clearInterval(stLiveTimer); clearTimeout(musicTimer); document.title = ST_TITLE;
+  const view = $("st-page").closest(".view");
+  view.classList.remove("station-open"); $("st-page").hidden = true;
+  // The form's parts and the panels go back where they live.
+  for (const part of document.querySelectorAll("[data-part]")) if (part._home) part._home.replaceWith(part), part._home = null;
+  $("fm-form").hidden = true; fmEditing = null;
+  for (const id of ["fm-ads", "fm-beds"]) { $(id).hidden = true; $("fm-ai").after($(id)); }
+  adStation = null; bedsStation = null; $("st-live").replaceChildren();
+}
+function stationTab() {
+  for (const tab of $("st-tabs").children) tab.setAttribute("aria-selected", String(tab.dataset.tab === stPage.tab));
+  for (const section of document.querySelectorAll(".st-tab")) section.hidden = section.dataset.tab !== stPage.tab;
+}
+$("st-tabs").addEventListener("click", event => {
+  const tab = event.target.closest("[data-tab]"); if (!tab || !stPage) return;
+  history.pushState(null, "", `/backend/fm/${stPage.id}${tab.dataset.tab === "live" ? "" : `/${tab.dataset.tab}`}`);
+  stPage.tab = tab.dataset.tab; stationTab();
+});
+// Called whenever the stations are read: the header always, the rest when first opened or saved.
+function stationPageShow() {
+  const station = fmStations.find(s => s.id === stPage.id);
+  if (!station) { notice("That station isn't there any more.", true); history.replaceState(null, "", "/backend/fm"); showView(); return; }
+  stPage.station = station;
+  document.title = `${station.name} · MĒDU FM`;
+  $("st-dial").textContent = station.frequency || "FM"; $("st-name").textContent = station.name;
+  $("st-desc").textContent = station.description || ""; $("st-desc").hidden = !station.description;
+  const order = station.songs === 1 ? "" : station.order === "in_order" ? " · in order" : " · shuffled";
+  $("st-from").textContent = `${fmFrom(station)} · ${station.songs} ${station.songs === 1 ? "song" : "songs"}, ${duration(station.seconds)}${order}`;
+  const live = fmOnAir[station.id], now = live?.now;
+  $("st-live-badge").hidden = !now;
+  $("st-now").textContent = now ? now.item.Name : "Off air";
+  $("st-now-more").textContent = now ? (now.item.Artists || []).join(", ") : "No song of this station can be played.";
+  const actions = [];
+  if (now) actions.push(button("Listen", () => fmListen(station)));
+  if (station.rj?.enabled) actions.push(button("Hear the RJ", async () => {
+    notice("Writing and speaking a link…");
+    const said = await api(`/backend/v1/admin/fm/${station.id}/sample`, { method: "POST", body: "{}" });
+    notice(`${station.rj.name || "The RJ"}: "${said.text}"`);
+    await hear(said.audio, station.rj.name || "RJ", station.name);
+  }));
+  $("st-actions").replaceChildren(...actions);
+  const refreshes = fmRefreshLine(station, fmServerTime);
+  $("st-refresh").textContent = [refreshes, station.refresh_error && `The last refresh couldn't read everything: ${station.refresh_error}`].filter(Boolean).join(" · ");
+  if (stPage.filled) return;
+  stPage.filled = true;
+  stationFill(station);
+}
+async function stationFill(station) {
+  await fmAIReady;  // the voices and moods its settings offer
+  if (stPage?.id !== station.id) return;
+  // The station form's parts, in the tabs.
+  fmOpen(station, false);
+  for (const part of document.querySelectorAll("[data-part]")) {
+    if (!part._home) { part._home = document.createComment(part.dataset.part); part.replaceWith(part._home); }
+    $(`st-${part.dataset.part}`).append(part);
+  }
+  // Its ads and news, and its talk-over music.
+  adStation = null; bedsStation = null;
+  openStationAds($("st-ads"), station).catch(error => notice(error.message, true));
+  openStationBeds($("st-beds"), station).catch(error => notice(error.message, true));
+  stationLive();
+}
+async function stationLive() {
+  const page = stPage, box = $("st-live");
+  clearInterval(stLiveTimer);
+  const read = async () => {
+    if (stPage !== page || document.hidden) return;
+    // Not while something is being typed or picked in it.
+    if (box.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
+    try { fmRenderStudio(box, page.station, await request(`/backend/v1/admin/fm/${page.id}/rundown`, {})); } catch { /* next time */ }
+  };
+  stLiveTimer = setInterval(read, 10000);
+  await read();
+}
+$("st-reread").addEventListener("click", () => action($("st-reread"), async () => {
+  const saved = await api(`/backend/v1/admin/fm/${stPage.id}/refresh`, { method: "POST" });
+  notice(`${saved.name}: ${saved.songs} ${saved.songs === 1 ? "song" : "songs"}.${saved.refresh_error ? ` Some couldn't be read again. ${saved.refresh_error}` : ""}`, Boolean(saved.refresh_error));
+  await loadStations();
+}));
+$("st-delete").addEventListener("click", () => action($("st-delete"), async () => {
+  const station = stPage.station;
+  if (!confirm(`Take ${station.name} off air for good? Its ads and jingles are deleted too.`)) return;
+  await api(`/backend/v1/admin/fm/${station.id}`, { method: "DELETE" });
+  history.pushState(null, "", "/backend/fm"); showView();
+}));
+
 // ------------------------------------------------------------ MĒDU FM: RJ, ads, schedule
 let fmAI = null, fmAdList = [], adStation = null;
-const fmOpenRundowns = new Set();
 // Audio from the backend (it needs the sign-in header), in the preview player.
 async function hear(url, title, artist = "") {
   const response = await fetch(url, { headers: { Authorization: authorization() } });
@@ -1482,11 +1580,9 @@ $("fm-ads-close").addEventListener("click", () => { $("fm-ads").hidden = true; a
 // A station's ads and news, in a panel that opens under its card.
 async function openStationAds(li, station) {
   const panel = $("fm-ads");
-  if (adStation?.id === station.id && !panel.hidden) { panel.hidden = true; adStation = null; return; }
   adStation = station; li.append(panel); panel.hidden = false;
-  $("fm-ads-title").textContent = `Ads & news · ${station.name}`;
+  $("fm-ads-title").textContent = "This station's ads & news";
   adForm(); await loadStationAds();
-  panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 async function loadStationAds() {
   if (!adStation) return;
@@ -1692,22 +1788,6 @@ function renderAds() {
 // A station's studio: what airs when, an hour or more ahead, and running it by hand. Skip
 // the item on air, put an ad, a jingle, a song or your own words on air, move or remove what
 // is coming. Everyone tuned in follows.
-const fmStudioTimers = new Map(), fmStudioBoxes = new Map();
-async function fmToggleRundown(li, station, keep = false) {
-  let box = li.querySelector(".fm-rundown");
-  if (box && !keep) { box.remove(); fmOpenRundowns.delete(station.id); fmStudioBoxes.delete(station.id); clearInterval(fmStudioTimers.get(station.id)); fmStudioTimers.delete(station.id); return; }
-  fmOpenRundowns.add(station.id);
-  if (!box) { box = el("div", "fm-rundown"); li.append(box); }
-  fmStudioBoxes.set(station.id, box);
-  fmRenderStudio(box, station, await api(`/backend/v1/admin/fm/${station.id}/rundown`));
-  clearInterval(fmStudioTimers.get(station.id));
-  // Kept current while open, unless something is being typed or picked in it.
-  fmStudioTimers.set(station.id, setInterval(async () => {
-    if (!box.isConnected) { if (!fmOpenRundowns.has(station.id)) clearInterval(fmStudioTimers.get(station.id)); return; }
-    if (document.hidden || box.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
-    try { fmRenderStudio(box, station, await request(`/backend/v1/admin/fm/${station.id}/rundown`, {})); } catch { /* next time */ }
-  }, 15000));
-}
 function fmRenderStudio(box, station, plan) {
   const shift = Date.now() - plan.server_time;  // server time to this computer's
   const at = ms => new Date(ms + shift).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -1741,7 +1821,7 @@ function fmRenderStudio(box, station, plan) {
   };
   drawer("ad", "Play an ad or news", async inner => {
     const ads = (await api(`/backend/v1/admin/fm/${station.id}/ads`)).ads.filter(a => a.takes?.length || a.status === "ready");
-    if (!ads.length) { inner.append(el("p", "faint small", "This station has no ads ready. Make some under Ads & news.")); return; }
+    if (!ads.length) { inner.append(el("p", "faint small", "This station has no ads ready. Make some on the Ads & news tab.")); return; }
     for (const ad of ads) {
       const row = el("div", "studio-pick");
       row.append(el("span", "", `${ad.name} `), el("span", "faint small", `${ad.spot === "news" ? "news" : "ad"} · ${clock(ad.length || ad.seconds)}`));
@@ -1752,7 +1832,7 @@ function fmRenderStudio(box, station, plan) {
   });
   drawer("jingle", "Play a jingle", async inner => {
     const music = await api(`/backend/v1/admin/fm/${station.id}/music`);
-    if (!(music.jingles || []).length) { inner.append(el("p", "faint small", "This station has no jingles yet. Make them in its settings (Change → Music & jingles).")); return; }
+    if (!(music.jingles || []).length) { inner.append(el("p", "faint small", "This station has no jingles yet. Make them on the Music & jingles tab.")); return; }
     music.jingles.forEach((j, n) => {
       const row = el("div", "studio-pick");
       row.append(el("span", "", `"${j.text}"`), el("span", ""));
@@ -1860,8 +1940,8 @@ async function loadBeds(data = null) {
   const total = moods.reduce((n, m) => n + data.moods[m].length, 0);
   const mine = bedsStation ? bedsMoodOf(bedsStation) : "";
   const generated = bedsStation?.rj?.bed_mood === "generated";
-  $("beds-summary").textContent = generated ? `${bedsStation.name} uses music generated for it, not these tracks. Change that under Change → Music & jingles.`
-    : mine ? `${bedsStation.name} talks over the "${mine}" tracks (${(data.moods[mine] || []).length} of them): each link and ad plays over a different one. Pick another mood under Change → Music & jingles. Moods are shared by all your stations.`
+  $("beds-summary").textContent = generated ? `${bedsStation.name} uses music generated for it, not these tracks. Change that above, under Music from.`
+    : mine ? `${bedsStation.name} talks over the "${mine}" tracks (${(data.moods[mine] || []).length} of them): each link and ad plays over a different one. Pick another mood above, under Music from, and save. Moods are shared by all your stations.`
     : `${total} tracks in ${moods.length} moods.`;
   const open = new Set([...$("beds-list").querySelectorAll("details[open]")].map(d => d.dataset.mood));
   $("beds-list").replaceChildren(...moods.map(mood => {
@@ -1953,15 +2033,13 @@ let bedsStation = null;
 const bedsMoodOf = station => station.rj?.bed_mood && station.rj.bed_mood !== "generated" ? station.rj.bed_mood : ({ late_night: "chill", minimal: "chill" }[station.rj?.style] || "upbeat");
 async function openStationBeds(li, station) {
   const panel = $("fm-beds");
-  if (bedsStation?.id === station.id && !panel.hidden) { panel.hidden = true; bedsStation = null; return; }
   bedsStation = station; li.append(panel); panel.hidden = false;
   const mood = bedsMoodOf(station);
-  $("fm-beds-title").textContent = `Talk-over music · ${station.name}`;
+  $("fm-beds-title").textContent = "Talk-over music";
   $("beds-mood").value = mood;
   await loadBeds();
   for (const d of $("beds-list").querySelectorAll("details")) d.open = d.dataset.mood === mood;
   await bedsSource();
-  panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 $("beds-close").addEventListener("click", () => { $("fm-beds").hidden = true; bedsStation = null; });
 const bedsMood = () => $("beds-mood").value.trim().toLowerCase().replace(/\s+/g, "-");

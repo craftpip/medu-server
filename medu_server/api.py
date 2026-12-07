@@ -145,6 +145,9 @@ async def dashboard():
 
 for _page in DASHBOARD_PAGES:
     router.add_api_route(f"/{_page}", dashboard, methods=["GET"], include_in_schema=False)
+# A station's own page (its studio), and each of its tabs.
+router.add_api_route("/fm/{station}", dashboard, methods=["GET"], include_in_schema=False)
+router.add_api_route("/fm/{station}/{tab}", dashboard, methods=["GET"], include_in_schema=False)
 
 
 @router.get("/v1/me")
