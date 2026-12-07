@@ -956,3 +956,33 @@ async def test_a_voice_is_cloned_from_a_recording_and_kept_like_a_designed_take(
         assert len(listed) == before + 1 and "My own voice" in [v["name"] for v in listed]
         found = (await client.get("/backend/v1/admin/fm/ai/found", headers=ADMIN)).json()
         assert found["comfyui"]["error"] == "" and found["comfyui"]["engines"]
+
+
+async def test_a_station_mixes_one_thing_into_the_next_as_it_is_set_to(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        lead = await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1", name="Smooth FM",
+                             crossfade=4, talk_over=6, talk_under=40,
+                             rj={"enabled": True, "voice_id": lead["id"], "seconds": 20,
+                                 "kinds": ["link"], "every": 1})
+        assert (station["crossfade"], station["talk_over"], station["talk_under"]) == (4, 6, 40)
+        heard = (await client.get(f"/backend/v1/fm/{station['id']}")).json()
+        plan = [heard["now"], *heard["next"]]
+        assert all(abs(a["start"] + a["seconds"] * 1000 - b["start"]) < 5
+                   for a, b in zip(plan, plan[1:]))  # slots are still back to back
+        for before, item in zip(plan, plan[1:]):
+            talk, was_talk = "MeduFm" in item["item"], "MeduFm" in before["item"]
+            whole = before["item"]["RunTimeTicks"] / 10_000_000
+            if was_talk:
+                # The hosts' last 6 seconds are over the start of the song, kept low.
+                assert not talk and item["fade"] == 6 and item["under"] == 0.4
+                assert before["seconds"] == 14 and "cut_in" not in item
+            else:
+                # The song's last 4 seconds are under what follows: here, the hosts.
+                assert talk and item["fade"] == 4 and item["cut_in"] is True
+                assert abs(whole - before["seconds"] - 4) < 0.01 and "under" not in item
+        assert "fade" not in heard["now"]
+        # A station without it: nothing overlaps.
+        plain = await make(client, source="playlist", playlist_id="p1", name="Plain")
+        heard = (await client.get(f"/backend/v1/fm/{plain['id']}")).json()
+        assert all("fade" not in e for e in [heard["now"], *heard["next"]])

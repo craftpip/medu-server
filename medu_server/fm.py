@@ -85,6 +85,13 @@ def seconds(ticks):
         return 0.0
 
 
+def slot_of(length, crossfade):
+    """How long a song holds the air on a station that crossfades: its last `crossfade`
+    seconds play under the start of what follows, so that starts as much sooner. A song
+    too short for it is played whole."""
+    return length - crossfade if crossfade and length >= max(30, 4 * crossfade) else length
+
+
 def artist_of(item):
     return " / ".join(item.get("Artists") or [item.get("AlbumArtist") or ""]).casefold()
 
@@ -240,6 +247,9 @@ class FM:
                 "refresh_failed": int(state["tried"] * 1000) if state.get("failures") else None,
                 "rj": {k: v for k, v in rj_of(data).items() if k != "hosts"},
                 "ads": ads_of(data),
+                "crossfade": data.get("crossfade") or 0,
+                "talk_over": data.get("talk_over") or 0,
+                "talk_under": data.get("talk_under") or 35,
             })
         return out
 
@@ -478,7 +488,7 @@ class FM:
                 songs = self._songs(parts)
                 state = json.dumps(self._read(parts))
                 self._replan(station_id)
-            elif any(old.get(k) != new.get(k) for k in ("order", "rj", "ads")):
+            elif any(old.get(k) != new.get(k) for k in ("order", "rj", "ads", "crossfade", "talk_over")):
                 self._replan(station_id)  # its breaks are planned again too
             with self.catalogue.db() as db:
                 db.execute("UPDATE fm_stations SET data=?, songs=?, updated=?, state=? WHERE id=?",
@@ -614,6 +624,7 @@ class FM:
         data = settings_of(json.loads(row["data"]))
         order = data.get("order", "shuffle")
         rj, ads = rj_of(data), ads_of(data)
+        fade, talk_over = data.get("crossfade") or 0, data.get("talk_over") or 0
         breaks = self.breaks
         now = self.clock()
         with self.catalogue.db() as db:
@@ -650,7 +661,8 @@ class FM:
             if not log or log[-1][0] + log[-1][2] <= now:
                 # Off air since it was last asked about: back on air in the middle of a song.
                 song = self._next_song(songs, [] if order == "in_order" else played(), order)
-                add((now - self.rng.uniform(0, song[1] * 0.85), song[0], song[1]))
+                add((now - self.rng.uniform(0, song[1] * 0.85), song[0],
+                     slot_of(song[1], fade)))
             horizon = now + (PLAN_SECONDS if talk or adverts else 0)
             while (sum(1 for e in played() if e[0] + e[2] > now) < AHEAD + 1
                    or log[-1][0] + log[-1][2] < horizon):
@@ -666,8 +678,10 @@ class FM:
                         db, station_id, log[-1][0] + log[-1][2], rj, since("link"), song[0],
                         breaks.last_kind(db, station_id))
                     kinds[link_id] = "link"
-                    add((log[-1][0] + log[-1][2], link_id, length))
-                add((log[-1][0] + log[-1][2], song[0], song[1]))
+                    # The hosts' last words go over the start of the song: it starts sooner.
+                    add((log[-1][0] + log[-1][2], link_id,
+                         length - talk_over if talk_over and length >= talk_over + 4 else length))
+                add((log[-1][0] + log[-1][2], song[0], slot_of(song[1], fade)))
             db.executemany("INSERT OR REPLACE INTO fm_log VALUES (?, ?, ?, ?)",
                            [(station_id, *e) for e in added])
         return [e for e in log if e[0] + e[2] > now]
@@ -706,6 +720,29 @@ class FM:
                     visible[key(entry[1])] = breaks.item(entry[1], data)
         heard = [{"item": visible[key(e[1])], "start": int(e[0] * 1000), "seconds": e[2]}
                  for e in entries if key(e[1]) in visible]
+        # The mix: an item whose slot is shorter than its sound (see `schedule`) goes on
+        # playing under the start of what follows, which is told for how long (`fade`). A
+        # song's end fades out: under another song fading in, or under the hosts, an ad or a
+        # jingle starting at full level (`cut_in`). The hosts' end stays at full level over
+        # the start of the song, which plays at `under` of its level until they finish.
+        fade, talk_over = data.get("crossfade") or 0, data.get("talk_over") or 0
+        if fade or talk_over:
+            lengths = {key(s[0]): s[1] for s in json.loads(row["songs"])}
+            spoken = breaks.link_lengths(station_id) if breaks else {}
+            starts = {int(e[0] * 1000): n for n, e in enumerate(entries)}
+            for item in heard[1:]:
+                n = starts[item["start"]]
+                before = entries[n - 1]
+                talk = key(before[1]) in spoken
+                whole = spoken.get(key(before[1])) if talk else lengths.get(key(before[1]))
+                tail = talk_over if talk else fade
+                if not whole or not tail or abs(whole - tail - before[2]) > 0.05:
+                    continue
+                item["fade"] = float(tail)
+                if talk:
+                    item["under"] = (data.get("talk_under") or 35) / 100
+                elif breaks and breaks.is_break(entries[n][1]):
+                    item["cut_in"] = True
         if not any(key(e[1]) in visible for e in entries if e[1] in songs):
             return None  # not in a library this listener can see
         station = self._describe(row)

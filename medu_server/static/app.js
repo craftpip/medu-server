@@ -1358,6 +1358,9 @@ function fmOpen(station = null, show = true) {
   $("fm-description").value = station?.description || ""; $("fm-order").value = station?.order || "shuffle";
   $("fm-library").replaceChildren(...[...$("library").options].map(o => new Option(o.value ? o.text : "All libraries", o.value)));
   $("fm-library").value = station?.library_id || "";
+  $("fm-crossfade").value = String(station?.crossfade || 0); if ($("fm-crossfade").selectedIndex < 0) $("fm-crossfade").value = "0";
+  $("fm-talk-over").value = String(station?.talk_over || 0); if ($("fm-talk-over").selectedIndex < 0) $("fm-talk-over").value = "0";
+  $("fm-talk-under").value = station?.talk_under || 35; $("fm-talk-under").dispatchEvent(new Event("input"));
   for (const option of [...$("fm-refresh").options]) if (option.dataset.own) option.remove();
   $("fm-refresh").value = String(station?.refresh_hours || (station && station.source !== "song" ? 0 : 24));
   if ($("fm-refresh").selectedIndex < 0) {  // set some other way: keep it
@@ -1376,6 +1379,7 @@ async function fmSave() {
   if (!fmBlocks.length) throw new Error("Add where the station's songs come from: a sound, playlists, artists, genres, albums or songs.");
   const body = { name: $("fm-name").value.trim(), frequency: $("fm-frequency").value.trim(),
     description: $("fm-description").value.trim(), order: $("fm-order").value, library_id: $("fm-library").value,
+    crossfade: Number($("fm-crossfade").value), talk_over: Number($("fm-talk-over").value), talk_under: Number($("fm-talk-under").value),
     refresh_hours: Number($("fm-refresh").value), sources: fmBlocks.map(block => block.source()),
     ...fmBreaksBody() };
   const editing = fmEditing;
@@ -1423,6 +1427,7 @@ async function fmListen(station) {
   audio.currentTime = Math.max(0, (fresh.server_time - fresh.now.start) / 1000);
 }
 // Show the stations whose words hold every word typed, in any order.
+$("fm-talk-under").addEventListener("input", () => setText("fm-talk-under-says", `${$("fm-talk-under").value}%`));
 $("fm-sort").value = localStorage.getItem("fm-sort") || "listeners";
 if (!$("fm-sort").value) $("fm-sort").value = "listeners";
 $("fm-sort").addEventListener("change", () => { localStorage.setItem("fm-sort", $("fm-sort").value); if (fmLast) stationsShow(...fmLast); });

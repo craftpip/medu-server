@@ -267,6 +267,13 @@ class Breaks:
     def is_break(self, item_id):
         return key(item_id) in self.known
 
+    def link_lengths(self, station_id):
+        """How long the sound of each of the station's links is: {id: seconds}."""
+        with self.catalogue.db() as db:
+            return {key(r[0]): r[1] for r in db.execute(
+                "SELECT id, seconds FROM fm_breaks WHERE station_id=? AND kind='link'",
+                (station_id,))}
+
     def ids(self, db, station_id):
         """The station's breaks: {id: kind}."""
         return {key(r[0]): r[1] for r in db.execute(
