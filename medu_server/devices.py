@@ -36,7 +36,7 @@ HIDDEN_DEVICES = {"medu-indexer"}
 REMEMBER_SECONDS = 30 * 86400
 ACTIVE_PAUSED_SECONDS = 30 * 60   # a paused device stays the active one this long
 EXTRA_COLUMNS = {"volume": "REAL", "muted": "INTEGER", "started": "REAL", "played": "REAL",
-                 "shuffle": "INTEGER", "repeat": "TEXT"}
+                 "shuffle": "INTEGER", "repeat": "TEXT", "fm": "TEXT"}
 QUEUE_HISTORY = 10      # tracks before the current one in GET /devices/{id}/queue
 REPEAT = {"RepeatNone": "off", "RepeatAll": "all", "RepeatOne": "one"}
 TRUST_REPORT_SECONDS = 30         # our report counts unless Jellyfin saw one this much newer
@@ -139,6 +139,13 @@ def tune_request(memory, now):
     """A station this device has been asked to tune in to, while the request is fresh."""
     tune = memory.get("tune")
     return tune if tune and now - tune["at"] < TUNE_SECONDS else None
+
+
+def kept_station(row, item_id):
+    """The station a device's stored state belongs to (it was on air there), or None."""
+    if not row or not row.get("fm") or key(row["item_id"]) != key(item_id):
+        return None
+    return json.loads(row["fm"])
 
 
 def fm_station(data):
@@ -300,6 +307,13 @@ class Devices:
                 memory["repeat"] = repeat
             # A MĒDU app tuned to an FM station says which, so other devices show it as live.
             memory["fm"] = None if kind == "stop" else fm_station(payload.get("MeduFm"))
+            # Kept with the device's state, so it comes back as the station, never as the song
+            # that was on air: a station stopped on (the app closed, the connection went) stays
+            # the device's station until it plays something else.
+            station = memory["fm"]
+            if (station is None and kind == "stop" and previous is not None and previous["fm"]
+                    and key(previous["item_id"]) == key(item_id)):
+                station = json.loads(previous["fm"])
             index = None
             window = memory.get("window")
             if ids and window:
@@ -325,19 +339,20 @@ class Devices:
             db.execute(
                 "INSERT INTO devices (user_id, device_id, name, client, item_id, position, "
                 "paused, queue, queue_index, updated, volume, muted, started, played, shuffle, "
-                "repeat) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "repeat, fm) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(user_id, device_id) DO UPDATE SET name=excluded.name, "
                 "client=excluded.client, item_id=excluded.item_id, position=excluded.position, "
                 "paused=excluded.paused, queue=excluded.queue, queue_index=excluded.queue_index, "
                 "updated=excluded.updated, volume=excluded.volume, muted=excluded.muted, "
                 "started=excluded.started, played=excluded.played, shuffle=excluded.shuffle, "
-                "repeat=excluded.repeat",
+                "repeat=excluded.repeat, fm=excluded.fm",
                 (identity.user_id, device["device_id"], device["name"], device["client"], item_id,
                  min(86400.0, ticks(payload.get("PositionTicks"))), int(paused), json.dumps(ids),
                  index, now, memory["volume"],
                  None if memory["muted"] is None else int(memory["muted"]),
                  memory["started"], memory["played"],
-                 None if memory["shuffle"] is None else int(memory["shuffle"]), memory["repeat"]),
+                 None if memory["shuffle"] is None else int(memory["shuffle"]), memory["repeat"],
+                 json.dumps(station) if station else None),
             )
         if self.settings.exclusive_playback and not paused and started:
             await self.pause_others(identity, device["device_id"])
@@ -450,7 +465,7 @@ class Devices:
                 paused, position = self.clock(session, stored.get(device_id), now)
                 entry["now_playing"] = {
                     "track": track(item), "paused": paused, "position_seconds": position,
-                    "fm": memory.get("fm"),
+                    "fm": memory.get("fm") or kept_station(stored.get(device_id), item["Id"]),
                     "queue_length": max(len(queue_ids(session.get("NowPlayingQueue"))),
                                         self.recorded_length(stored.get(device_id), item["Id"]))
                     or None,
@@ -526,7 +541,8 @@ class Devices:
         return {"device_id": entry["device_id"], "device_name": entry["name"],
                 "track": data["track"], "position_seconds": data["position_seconds"],
                 "paused": paused, "queue_length": data["queue_length"],
-                "shuffle": entry["shuffle"], "repeat": entry["repeat"], "updated": updated}
+                "fm": data.get("fm"), "shuffle": entry["shuffle"], "repeat": entry["repeat"],
+                "updated": updated}
 
     @staticmethod
     def recorded_length(row, item_id):
@@ -555,6 +571,7 @@ class Devices:
         if item is None:
             return None
         return {"track": track(item), "position_seconds": row["position"],
+                "fm": kept_station(row, row["item_id"]),
                 "queue_length": len(row["queue"]), "updated": row["updated"]}
 
     @staticmethod
@@ -640,10 +657,11 @@ class Devices:
             raise HTTPException(409, "Nothing is playing on that device")
         ids, index, position = state
         modes = self.recall(identity.user_id, source, stored.get(source))
-        if modes.get("fm") and source != to:
+        station = modes.get("fm") or kept_station(stored.get(source), ids[index])
+        if station:
             # A station moves as a station: the device it goes to tunes in itself (it sees the
             # request in the device list), and joins it where it has got to, never as its song.
-            station = modes["fm"]
+            # The same when a device takes up its own station again.
             party.info("transfer %s -> %s: FM station %s", short(source), described(target),
                        short(station["id"]))
             self.recall(identity.user_id, to, stored.get(to))["tune"] = {

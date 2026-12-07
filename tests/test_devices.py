@@ -539,7 +539,7 @@ async def test_last_state_is_the_active_device_else_the_latest_remembered(tmp_pa
                                   "album_id": None, "image_id": "b", "image_tag": None,
                                   "duration_seconds": None},
                         "position_seconds": 30, "paused": True, "queue_length": 3,
-                        "shuffle": True, "repeat": "all"}
+                        "fm": None, "shuffle": True, "repeat": "all"}
         # The tv plays: it is active, so it is the account's state.
         world.sessions.append(playing("s-tv", "tv", "x"))
         data = await listing(client)
@@ -885,3 +885,40 @@ async def test_moving_a_station_tunes_the_other_device_in(tmp_path):
         data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
         desk = next(d for d in data["devices"] if d["device_id"] == "desk")
         assert desk["tune"]["station_id"] == "st1"
+
+
+async def test_a_station_stays_a_station_while_its_device_is_away(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), session("s-phone", "phone", item="song")]
+        station = {"Id": "st1", "Name": "Flash FM", "Frequency": "97.9"}
+        tuned = {"id": "st1", "name": "Flash FM", "frequency": "97.9"}
+        await client.post("/Sessions/Playing", json={"ItemId": "song", "MeduFm": station},
+                          headers=auth("phone"))
+        # Its connection goes: what it has to come back to is the station, not the song.
+        world.sessions = [session("s-desk", "desk")]
+        data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
+        phone = next(d for d in data["devices"] if d["device_id"] == "phone")
+        assert phone["resume"]["fm"] == tuned
+        assert data["last_state"]["fm"] == tuned
+        # Back, with nothing on its player (the app was closed meanwhile, say): still the station.
+        await client.post("/Sessions/Playing/Stopped", json={"ItemId": "song"},
+                          headers=auth("phone"))
+        world.sessions = [session("s-desk", "desk"), session("s-phone", "phone")]
+        data = (await client.get("/backend/v1/devices", headers=auth("phone"))).json()
+        phone = next(d for d in data["devices"] if d["device_id"] == "phone")
+        assert phone["resume"]["fm"] == tuned and data["last_state"]["fm"] == tuned
+        # Taking it up again there tunes in; the song is never sent as a song.
+        world.commands.clear()
+        moved = await client.post("/backend/v1/devices/transfer", headers=auth("phone"),
+                                  json={"to": "phone"})
+        assert moved.status_code == 200 and moved.json()["station_id"] == "st1"
+        assert not any("/Playing" in c[0] for c in world.commands)
+        data = (await client.get("/backend/v1/devices", headers=auth("phone"))).json()
+        phone = next(d for d in data["devices"] if d["device_id"] == "phone")
+        assert phone["tune"]["station_id"] == "st1"
+        # Something else played there: no longer a station.
+        await client.post("/Sessions/Playing", json={"ItemId": "other"}, headers=auth("phone"))
+        world.sessions = [session("s-desk", "desk"), session("s-phone", "phone")]
+        data = (await client.get("/backend/v1/devices", headers=auth("phone"))).json()
+        phone = next(d for d in data["devices"] if d["device_id"] == "phone")
+        assert phone["resume"]["fm"] is None
