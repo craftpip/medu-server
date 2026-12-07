@@ -665,6 +665,7 @@ class FM:
                 add((now - self.rng.uniform(0, song[1] * 0.85), song[0],
                      slot_of(song[1], fade)))
             horizon = now + (PLAN_SECONDS if talk or adverts else 0)
+            whole = (None, 0)  # the song planned last, at its full length
             while (sum(1 for e in played() if e[0] + e[2] > now) < AHEAD + 1
                    or log[-1][0] + log[-1][2] < horizon):
                 song = self._next_song(songs, played(), order)
@@ -679,12 +680,22 @@ class FM:
                         db, station_id, log[-1][0] + log[-1][2], rj, since("link"), song[0],
                         breaks.last_kind(db, station_id))
                     kinds[link_id] = "link"
+                    own = (rj.get("mix") or {}).get(kind, {})
+                    # The song before it fades out under its start, for as long as this kind
+                    # of link has it (else as the station crossfades): that song, if it was
+                    # planned just now and isn't about to play, gives up that much of its end.
+                    into, last = own.get("fade"), log[-1]
+                    if (into is not None and into != fade and added and added[-1] is last
+                            and last[1] == whole[0] and last[0] > now + LOCK_SECONDS):
+                        log[-1] = added[-1] = (last[0], last[1], slot_of(whole[1], into))
                     # The hosts' last words go over the start of the song: it starts sooner,
                     # by as much as this kind of link is let (else as the station has it).
-                    over = (rj.get("mix") or {}).get(kind, {}).get("over", talk_over)
+                    over = own.get("over")
+                    over = talk_over if over is None else over
                     add((log[-1][0] + log[-1][2], link_id,
                          length - over if over and length >= over + 4 else length))
                 add((log[-1][0] + log[-1][2], song[0], slot_of(song[1], fade)))
+                whole = song
             db.executemany("INSERT OR REPLACE INTO fm_log VALUES (?, ?, ?, ?)",
                            [(station_id, *e) for e in added])
         return [e for e in log if e[0] + e[2] > now]
@@ -741,14 +752,14 @@ class FM:
                 talk = key(before[1]) in spoken
                 whole = spoken.get(key(before[1])) if talk else lengths.get(key(before[1]))
                 # The hosts' tail is whatever their slot was cut by when it was planned.
-                tail = round(whole - before[2], 3) if talk and whole else fade
-                if not whole or not 0.5 <= tail <= 15.05 or abs(whole - tail - before[2]) > 0.05:
+                # (As for a song: its slot is its length less what fades under what follows.)
+                tail = round(whole - before[2], 3) if whole else 0
+                if not whole or not 0.5 <= tail <= 15.05:
                     continue
                 item["fade"] = float(tail)
                 if talk:
-                    under = mix.get(link_kind.get(key(before[1])), {}).get(
-                        "under", data.get("talk_under") or 35)
-                    item["under"] = under / 100
+                    under = mix.get(link_kind.get(key(before[1])), {}).get("under")
+                    item["under"] = (under or data.get("talk_under") or 35) / 100
                 elif breaks and breaks.is_break(entries[n][1]):
                     item["cut_in"] = True
         if not any(key(e[1]) in visible for e in entries if e[1] in songs):

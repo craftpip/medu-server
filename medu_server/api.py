@@ -581,8 +581,12 @@ BED_CHOICE = r"^([a-z0-9_-]{0,40}|track:[a-z0-9_-]{1,40}/[^/\\\x00]{1,150})$"
 
 
 class LinkMix(Input):
-    over: int = Field(default=0, ge=0, le=15)
-    under: int = Field(default=35, ge=5, le=100)
+    """One kind of link, its own way; what is left out is as the station has it. `music`:
+    the music under it ("none", a mood of the bed library, "track:<mood>/<file>")."""
+    fade: int | None = Field(default=None, ge=0, le=12)  # the song before, under its start
+    over: int | None = Field(default=None, ge=0, le=15)
+    under: int | None = Field(default=None, ge=5, le=100)
+    music: str = Field(default="", pattern=BED_CHOICE)
 
 
 class CoHost(Input):

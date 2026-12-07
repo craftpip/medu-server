@@ -970,10 +970,11 @@ class Breaks:
         from the bed library, else the music generated for the station. A station ID always
         opens with a jingle; other links now and then."""
         rj = rj_of(station)
-        if not rj["music"]:
+        own = (rj["mix"].get(kind) or {}).get("music") or ""  # this kind of link's own
+        if own == "none" or not (rj["music"] or own):
             return None, 0.0, None
         state = self.music(station_id) if station_id else {}
-        picked = self.library_bed(station)
+        picked = self.library_bed(station, own or None)
         if picked:
             bed, at = picked
         elif state.get("beds"):

@@ -1162,8 +1162,12 @@ async def test_each_kind_of_link_talks_into_the_song_as_it_is_set(tmp_path):
         station = await make(client, source="playlist", playlist_id="p1", rj={
             "enabled": True, "name": "Zara", "voice_id": lead["id"], "every": 1,
             "seconds": 20, "kinds": ["time_check"], "music": False,
-            "mix": {"time_check": {"over": 6, "under": 50}}})
-        assert station["rj"]["mix"] == {"time_check": {"over": 6, "under": 50}}
+            "mix": {"time_check": {"over": 6, "under": 50}, "joke": {"music": "none"}}})
+        assert station["rj"]["mix"]["time_check"] == {"fade": None, "over": 6, "under": 50,
+                                                      "music": ""}
+        assert station["rj"]["mix"]["joke"]["music"] == "none"
+        breaks = app.state.breaks
+        assert breaks.music_for({"rj": station["rj"]}, "joke", station["id"])[0] is None
         plan = (await client.get(f"/backend/v1/admin/fm/{station['id']}/rundown",
                                  headers=ADMIN)).json()
         links = [e for e in plan["entries"] if e["type"] == "link"]
@@ -1172,3 +1176,26 @@ async def test_each_kind_of_link_talks_into_the_song_as_it_is_set(tmp_path):
             **{k: station[k] for k in ("name", "frequency")}, "source": station["source"],
             "rj": {**station["rj"], "mix": {"time_check": {"over": 40}}}})
         assert bad.status_code == 422
+
+
+async def test_the_song_before_a_link_fades_under_it_as_that_kind_is_set(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        lead = await set_up(client)
+        rj = {"enabled": True, "name": "Zara", "voice_id": lead["id"], "every": 2,
+              "seconds": 20, "kinds": ["time_check"], "music": False}
+        plain = await make(client, source="playlist", playlist_id="p1", rj=rj)
+        faded = await make(client, source="playlist", playlist_id="p1", frequency="101.1",
+                           rj={**rj, "mix": {"time_check": {"fade": 5}}})
+
+        async def before_links(station):
+            plan = (await client.get(f"/backend/v1/admin/fm/{station['id']}/rundown",
+                                     headers=ADMIN)).json()
+            entries = plan["entries"]
+            return [a["seconds"] for a, b in zip(entries, entries[1:])
+                    if b["type"] == "link" and a["start"] > plan["server_time"] + 61000], [
+                    a["seconds"] for a, b in zip(entries, entries[1:])
+                    if b["type"] != "link" and a["type"] == "song"]
+        whole = set((await before_links(plain))[0]) | set((await before_links(plain))[1])
+        cut, kept = await before_links(faded)
+        assert cut and all(any(abs(w - 5 - c) < 0.01 for w in whole) for c in cut)
+        assert all(k in whole for k in kept[1:])

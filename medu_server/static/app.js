@@ -2144,9 +2144,16 @@ function fmBreaksForm(station) {
     const row = el("div", "rj-mix-row"); row.dataset.kind = k;
     const over = el("input"), under = el("input");
     over.type = "number"; over.min = 0; over.max = 15; over.placeholder = "station"; over.className = "mix-over"; over.value = mix[k]?.over ?? "";
-    under.type = "number"; under.min = 5; under.max = 100; under.placeholder = "station"; under.className = "mix-under"; under.value = mix[k] ? mix[k].under : "";
+    under.type = "number"; under.min = 5; under.max = 100; under.placeholder = "station"; under.className = "mix-under"; under.value = mix[k]?.under ?? "";
     over.setAttribute("aria-label", `${label}: seconds over the song`); under.setAttribute("aria-label", `${label}: the song's level, percent`);
-    row.append(el("b", "", label), over, el("span", "faint small", "seconds over the song, which plays at"), under, el("span", "faint small", "%"));
+    const music = el("select"); music.className = "mix-music"; music.setAttribute("aria-label", `${label}: the music under it`);
+    fillSelect(music, bedOptions("Music: as above"), mix[k]?.music || ""); if (music.selectedIndex < 0) music.value = "";
+    const fade = el("input"); fade.type = "number"; fade.min = 0; fade.max = 12; fade.placeholder = "station"; fade.className = "mix-fade"; fade.value = mix[k]?.fade ?? "";
+    fade.setAttribute("aria-label", `${label}: seconds the song before fades under its start`);
+    const part = (...nodes) => { const cell = el("div", "mix-cell"); cell.append(...nodes); return cell; };
+    row.append(el("b", "", label), part(el("span", "faint small", "Music under it"), music),
+      part(el("span", "faint small", "Song before fades under its start"), fade, el("span", "faint small", "s")),
+      part(el("span", "faint small", "Its end goes over the next song"), over, el("span", "faint small", "s, song at"), under, el("span", "faint small", "%")));
     return row;
   }));
   stationMusic(station);
@@ -2249,8 +2256,10 @@ function fmBreaksBody() {
       seconds: Number($("rj-seconds").value), persona: $("rj-persona").value.trim(), prompt: $("rj-prompt").value.trim(), kinds: kinds.length ? kinds : ["link"],
       cohosts: [1, 2].map(n => ({ name: $(`co${n}-name`).value.trim(), voice_id: $(`co${n}-voice`).value, persona: $(`co${n}-persona`).value.trim() })).filter(h => h.name && h.voice_id),
       music: $("rj-music").checked, music_style: $("rj-music-style").value.trim(), ident_voice_id: $("rj-ident-voice").value, bed_mood: $("rj-bed-mood").value,
-      mix: Object.fromEntries([...$("rj-mix").querySelectorAll(".rj-mix-row")].filter(r => r.querySelector(".mix-over").value !== "" || r.querySelector(".mix-under").value !== "")
-        .map(r => [r.dataset.kind, { over: Math.max(0, Math.min(15, Math.round(Number(r.querySelector(".mix-over").value) || 0))), under: Math.max(5, Math.min(100, Math.round(Number(r.querySelector(".mix-under").value) || 35))) }])) },
+      mix: Object.fromEntries([...$("rj-mix").querySelectorAll(".rj-mix-row")].map(r => {
+        const over = r.querySelector(".mix-over").value, under = r.querySelector(".mix-under").value, music = r.querySelector(".mix-music").value, fade = r.querySelector(".mix-fade").value;
+        return [r.dataset.kind, { ...(fade !== "" ? { fade: Math.max(0, Math.min(12, Math.round(Number(fade) || 0))) } : {}), ...(over !== "" ? { over: Math.max(0, Math.min(15, Math.round(Number(over) || 0))) } : {}), ...(under !== "" ? { under: Math.max(5, Math.min(100, Math.round(Number(under) || 35))) } : {}), ...(music ? { music } : {}) }];
+      }).filter(([, m]) => Object.keys(m).length)) },
     ads: { enabled: $("brk-on").checked, every: Number($("brk-every").value), per_break: Number($("brk-per").value),
       ids: fmAdIds, voice_id: $("brk-voice").value, style: $("brk-style").value.trim() } };
 }
