@@ -906,3 +906,5 @@ span.does-name { display: grid; gap: 0; cursor: default; }
   .does-note { grid-column: 1 / -1; }
 }
 .does-slide input[type=range] { accent-color: var(--accent); }
+.spot-level output { font-weight: 600; margin-left: 6px; }
+.spot-level input[type=range] { width: 100%; accent-color: var(--accent); cursor: ew-resize; }

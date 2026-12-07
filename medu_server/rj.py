@@ -390,12 +390,13 @@ def fit(seconds, spoken_seconds):
 
 
 def produce(ffmpeg, voice_pcm, path, seconds=None, tempo=1.0, bed=None, sting=None,
-            bed_at=0.0):
+            bed_at=0.0, bed_under=None):
     """The link as it airs: the voices (PCM), `tempo` times as fast, over a music `bed` (a
     file, looped) that ducks under them and swells between them, after a `sting` (a
     jingle: a file) if given; exactly `seconds` long if given (else as long as it takes),
     fading out at the end. `bed_at`: where in the bed's file to start (a track from the bed
-    library is used from somewhere in its middle)."""
+    library is used from somewhere in its middle). `bed_under`: how loud the bed stays
+    under the voices, 0 to 1 of its level between them (None: ducked right down)."""
     if bed is None:
         return encode(ffmpeg, voice_pcm, path, seconds, tempo)
     start = lead_of(ffmpeg, sting)
@@ -410,7 +411,8 @@ def produce(ffmpeg, voice_pcm, path, seconds=None, tempo=1.0, bed=None, sting=No
              "[v]asplit[v1][vk]",
              f"[1:a]{stereo},dynaudnorm=f=250:g=15:p=0.7,volume={BED_LEVEL},afade=t=in:d=0.5,"
              f"adelay={bed_from}|{bed_from}[bed]",
-             "[bed][vk]sidechaincompress=threshold=0.015:ratio=10:attack=30:release=600[duck]"]
+             "[bed][vk]sidechaincompress=threshold=0.015:ratio=10:attack=30:release=600"
+             f":mix={min(1, max(0, (1 - (bed_under or 0)) / 0.89)):.2f}[duck]"]
     mix = "[duck][v1]"
     inputs = ["-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0",
               "-stream_loop", "-1", *(["-ss", f"{bed_at:.2f}"] if bed_at else []),
@@ -1515,7 +1517,8 @@ class AI:
         return await asyncio.to_thread(trimmed, self.ffmpeg, pcm)
 
     async def render(self, voice, text, path, seconds=None, language="English",
-                     style="classic", bed=None, sting=None, voices=None, bed_at=0.0):
+                     style="classic", bed=None, sting=None, voices=None, bed_at=0.0,
+                     bed_under=None):
         """Speak `text` in `voice` into an MP3 at `path`, over a music `bed` (after a
         `sting`) if given; `voices` {name: voice}: `text` is a script for several hosts
         ("Name: line" a line). With `seconds`, fitted to exactly that long. Returns (how
@@ -1525,7 +1528,7 @@ class AI:
         stage("Mixing it with the music" if bed else "Finishing the audio")
         if seconds is None:
             await asyncio.to_thread(produce, self.ffmpeg, pcm, path, None, 1.0, bed, sting,
-                                    bed_at)
+                                    bed_at, bed_under)
             return said, True
         if bed is None:
             tempo = fit(seconds, said)
@@ -1535,7 +1538,7 @@ class AI:
         if tempo is None:
             return said, False
         await asyncio.to_thread(produce, self.ffmpeg, pcm, path, seconds, tempo, bed, sting,
-                                bed_at)
+                                bed_at, bed_under)
         return said, True
 
     async def audio_length(self, data):

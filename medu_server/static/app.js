@@ -2301,6 +2301,7 @@ function adForm(ad = null) {
   $("spot-rewrite").checked = Boolean(ad?.rewrite); $("spot-voice").value = ad?.voice_id || "";
   $("spot-language").value = ad?.language || ""; $("spot-seconds").value = String(ad?.seconds || 20);
   fillSelect($("spot-music"), bedOptions("Automatic"), ad?.music || ""); if ($("spot-music").selectedIndex < 0) $("spot-music").value = "";
+  $("spot-level").value = String(ad?.music_level || 0); spotLevel();
   $("spot-file").value = "";
   adKindFields(); adFormPlace();
 }
@@ -2324,7 +2325,7 @@ $("fm-spot-form").addEventListener("submit", event => {
       every_hours: Number($("spot-every").value), keep: Number($("spot-keep").value),
       brief: $("spot-brief").value.trim(), text: $("spot-text").value.trim(), rewrite: $("spot-rewrite").checked,
       voice_id: $("spot-voice").value, language: $("spot-language").value || "English",
-      seconds: Number($("spot-seconds").value), music: $("spot-music").value, enabled: adEditing ? adEditing.enabled : true };
+      seconds: Number($("spot-seconds").value), music: $("spot-music").value, music_level: Number($("spot-level").value), enabled: adEditing ? adEditing.enabled : true };
     const file = $("spot-file").files[0];
     if (body.kind === "audio" && !file && !adEditing) throw new Error("Choose the ad's audio file.");
     let saved = await api(adEditing ? adPath(adEditing) : AD_BASE,
@@ -3073,3 +3074,8 @@ async function deviceMenu(row, actions, item) {
   if (box.bottom > floor - 8 && actions.getBoundingClientRect().top - box.height > 8) menu.classList.add("up");
   openMenu = { row, menu };
 }
+
+// An ad's music under the voice: a slider, set by dragging or the scroll wheel; 0 is automatic.
+function spotLevel() { const v = Number($("spot-level").value); $("spot-level-out").textContent = v ? `${v}%` : "automatic (very quiet)"; }
+$("spot-level").addEventListener("input", spotLevel);
+$("spot-level").addEventListener("wheel", event => { event.preventDefault(); const box = $("spot-level"); box.value = Math.max(0, Math.min(100, Number(box.value) + (event.deltaY < 0 ? 5 : -5))); spotLevel(); }, { passive: false });

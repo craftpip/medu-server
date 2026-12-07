@@ -1263,6 +1263,9 @@ class Ad(Input):
     # The music under it: "" as the station's hosts have it, "none", a mood of the bed
     # library, or "track:<mood>/<file>" for one track.
     music: str = Field(default="", pattern=BED_CHOICE)
+    # How loud that music stays while the voice talks, percent of its level in the gaps
+    # (0: automatic, ducked right down).
+    music_level: int = Field(default=0, ge=0, le=100)
     refresh_days: int = Field(default=7, ge=0, le=365)
     every_hours: int | None = Field(default=None, ge=0, le=24 * 90)
     keywords: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(

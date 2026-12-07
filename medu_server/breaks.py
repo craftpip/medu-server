@@ -107,6 +107,8 @@ def version_of(ad):
                                    "keywords", "spot")}
     if ad.get("music"):  # the music chosen for it (none before: old ads keep their version)
         data["music"] = ad["music"]
+    if ad.get("music_level"):
+        data["music_level"] = ad["music_level"]
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
 
 
@@ -1315,15 +1317,16 @@ class Breaks:
             language = data.get("language") or rj["language"] or "English"
             style = "morning" if data.get("spot") != "news" else rj["style"]
             bed, bed_at = self.ad_bed(ad["station_id"], station, data.get("music") or "")
+            under = (data.get("music_level") or 0) / 100 or None
             said, _ = await self.ai.render(voice, text, self.audio_dir / name, None,
-                                           language, style, bed, bed_at=bed_at)
+                                           language, style, bed, bed_at=bed_at, bed_under=under)
             if said > data["seconds"] * 1.3:  # far too long: once more, shorter
                 text = await self.ai.chat(
                     "Shorten this radio spot to about the given number of words, keeping "
                     "what it is about and its ending. Spoken words only.",
                     f"About {words_for(data['seconds'] * 0.9)} words:\n{text}")
                 said, _ = await self.ai.render(voice, text, self.audio_dir / name, None,
-                                               language, style, bed, bed_at=bed_at)
+                                               language, style, bed, bed_at=bed_at, bed_under=under)
             self._ad_made(ad_id, state, {"path": name, "seconds": round(said, 3),
                                          "text": text, "sources": sources,
                                          "keyword": keyword, "made": self.clock()},
