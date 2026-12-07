@@ -2392,17 +2392,23 @@ function deskBuild(station) {
   // Generating takes a while: it carries on by itself, the box is free to type the next
   // one, and what is said lands in the list below, to hear and put on air from there.
   desk.saying = [];
-  const generate = el("button", "primary", "Generate"); generate.type = "button";
-  generate.addEventListener("click", () => {
-    const text = e.text.value.trim();
-    if (!text) { e.text.focus(); notice("Type what to say first.", true); return; }
-    const job = { text }; desk.saying.push(job); e.text.value = ""; e.text.focus(); deskSaying();
-    api(`/backend/v1/admin/fm/${station.id}/talks`, { method: "POST", body: JSON.stringify({ text }) })
-      .then(() => notice("It is in the list below: hear it, play it over the station, or put it next."))
-      .catch(error => { notice(error.message, true); if (!e.text.value) e.text.value = text; })
-      .finally(() => { if (desk?.saying) desk.saying = desk.saying.filter(j => j !== job); deskSaying(); deskTalks(); });
-  });
-  const talkRow = el("div", "desk-talk-go"); talkRow.append(generate);
+  const say = (label, tip, then, extra = "") => {
+    const b = el("button", extra, label); b.type = "button"; b.title = tip;
+    b.addEventListener("click", () => {
+      const text = e.text.value.trim();
+      if (!text) { e.text.focus(); notice("Type what to say first.", true); return; }
+      const job = { text, label }; desk.saying.push(job); e.text.value = ""; e.text.focus(); deskSaying();
+      api(`/backend/v1/admin/fm/${station.id}/talks`, { method: "POST", body: JSON.stringify({ text }) })
+        .then(talk => { if (desk?.station.id === station.id) return then(talk); })
+        .catch(error => { notice(error.message, true); if (!e.text.value) e.text.value = text; })
+        .finally(() => { if (desk?.saying) desk.saying = desk.saying.filter(j => j !== job); deskSaying(); deskTalks(); });
+    });
+    return b;
+  };
+  const talkRow = el("div", "desk-talk-go");
+  talkRow.append(say("Hear", "Generates it and plays it to you; nothing goes on air. Put it on air from the list below.", talk => talkHear(talk)),
+    say("Over", "Generates it, then plays it over the station right away, without hearing it first", talk => talkAir(talk, "over"), "primary"),
+    say("Next", "Generates it, then puts it on the schedule after the next minute, without hearing it first", talk => talkAir(talk, "next")));
   e.talks = el("ul", "takes");
   e.talk.append(e.who, e.text, talkRow, e.micState, el("p", "small desk-said", "Generated"), e.talks);
   deskTalks();
@@ -2462,7 +2468,7 @@ async function talkAir(talk, how) {
 }
 function deskSaying() {
   if (!desk?.els.micState) return;
-  desk.els.micState.replaceChildren(...desk.saying.map(job => { const line = progressLine(null, `Being said: "${job.text.length > 60 ? `${job.text.slice(0, 60)}…` : job.text}"`); return line; }));
+  desk.els.micState.replaceChildren(...desk.saying.map(job => { const line = progressLine(null, `Generating (${job.label}): "${job.text.length > 60 ? `${job.text.slice(0, 60)}…` : job.text}"`); return line; }));
 }
 async function deskTalks() {
   const station = desk.station;
