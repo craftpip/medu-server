@@ -112,8 +112,8 @@ IDENTS = ["{frequency}! {name}!", "You're locked in to {frequency}, {name}!",
 def takes_of(state):
     """An ad's takes, oldest first: [{path, seconds, text, sources, keyword, made}]. Older
     versions kept one, as `path` and `seconds`."""
-    if state.get("takes"):
-        return state["takes"]
+    if state.get("takes"):  # never one where the language model wrote a refusal
+        return [t for t in state["takes"] if not refusal(t.get("text", ""))]
     if state.get("path") and state.get("status") == "ready":
         return [{"path": state["path"], "seconds": state.get("seconds") or 0,
                  "text": state.get("text", ""), "sources": state.get("sources", []),
