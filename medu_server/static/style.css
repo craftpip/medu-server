@@ -562,5 +562,4 @@ textarea { width: 100%; font: inherit; color: inherit; background: var(--panel2,
 .fm-station > #fm-ads { grid-column: 1 / -1; margin: 4px 0 0; min-width: 0; }
 .fm-ad { grid-template-columns: minmax(0, 1fr); align-items: start; }
 .fm-ad .row-actions { justify-content: flex-start; flex-wrap: wrap; }
-.fm-ad .ad-script-text { max-width: 75ch; }
 .fm-ad a { word-break: break-all; }
