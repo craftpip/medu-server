@@ -29,7 +29,7 @@ from fastapi import HTTPException
 from .audiomuse import ProviderUnavailable
 from .breaks import ads_of, rj_of
 from .jellyfin import key, valid_id
-from .rj import LINK_KINDS
+from .rj import LINK_KINDS, title_of
 
 logger = logging.getLogger(__name__)
 
@@ -706,7 +706,8 @@ class FM:
                     row.update(title=item["Name"])
             else:
                 item = found.get(key(item_id)) or {}
-                row.update(type="song", title=item.get("Name") or "(not visible to you)",
+                row.update(type="song",
+                           title=title_of(item) if item else "(not visible to you)",
                            artist=", ".join(item.get("Artists") or []),
                            album=item.get("Album") or "")
             rows.append(row)
