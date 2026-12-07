@@ -1111,7 +1111,7 @@ class AI:
                 "model_pack_name": "resembleai_default_voice",
                 "model_version": "t3_mtl23ls_v3.safetensors", "language": code,
                 "text": text, "exaggeration": lively, "temperature": 0.8,
-                "cfg_weight": weight, "repetition_penalty": 1.2, "min_p": 0.05, "top_p": 1.0,
+                "cfg_weight": weight, "repetition_penalty": 2.0, "min_p": 0.05, "top_p": 1.0,
                 "seed": seed, "use_watermark": False, "device": "auto", "dtype": "auto",
                 "attention_mode": "sdpa", "crash_protection_template": "hmm ,, {seg} hmm ,,",
                 "audio_prompt": ["1", 0]}}, "3": self._save("2")})
