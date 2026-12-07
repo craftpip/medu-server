@@ -1365,6 +1365,7 @@ async function loadStations() {
     }));
     actions.append(button("Studio", async () => fmToggleRundown(li, station)));
     actions.append(button("Ads & news", async () => openStationAds(li, station)));
+    actions.append(button("Talk-over music", async () => openStationBeds(li, station)));
     if (station.rj?.enabled) actions.append(button("Hear the RJ", async () => {
       notice("Writing and speaking a link…");
       const said = await api(`/backend/v1/admin/fm/${station.id}/sample`, { method: "POST", body: "{}" });
@@ -1384,6 +1385,7 @@ async function loadStations() {
     // An open studio stays as it is (what is typed or picked in it), under the new card.
     if (fmOpenRundowns.has(station.id)) { const open = fmStudioBoxes.get(station.id); if (open) li.append(open); else fmToggleRundown(li, station, true); }
     if (adStation?.id === station.id && !$("fm-ads").hidden) { adStation = station; li.append($("fm-ads")); }
+    if (bedsStation?.id === station.id && !$("fm-beds").hidden) { bedsStation = station; li.append($("fm-beds")); }
     return li;
   }));
   fmFilter();
@@ -1856,12 +1858,16 @@ async function loadBeds(data = null) {
   const moods = Object.keys(data.moods);
   $("beds-moods").replaceChildren(...moods.map(m => new Option(m)));
   const total = moods.reduce((n, m) => n + data.moods[m].length, 0);
-  $("beds-summary").textContent = total ? `${total} tracks in ${moods.length} ${moods.length === 1 ? "mood" : "moods"}. A station picks a mood in its settings (Change → Music & jingles); each link and ad then plays over a different track.` : "No music yet. Bring some in below.";
+  const mine = bedsStation ? bedsMoodOf(bedsStation) : "";
+  const generated = bedsStation?.rj?.bed_mood === "generated";
+  $("beds-summary").textContent = generated ? `${bedsStation.name} uses music generated for it, not these tracks. Change that under Change → Music & jingles.`
+    : mine ? `${bedsStation.name} talks over the "${mine}" tracks (${(data.moods[mine] || []).length} of them): each link and ad plays over a different one. Pick another mood under Change → Music & jingles. Moods are shared by all your stations.`
+    : `${total} tracks in ${moods.length} moods.`;
   const open = new Set([...$("beds-list").querySelectorAll("details[open]")].map(d => d.dataset.mood));
   $("beds-list").replaceChildren(...moods.map(mood => {
     const tracks = data.moods[mood];
     const d = el("details", "beds-mood"); d.dataset.mood = mood; d.open = open.has(mood);
-    const sum = el("summary", ""); sum.append(el("b", "", mood), el("span", "dim small", ` ${tracks.length} ${tracks.length === 1 ? "track" : "tracks"} · ${clock(tracks.reduce((n, t) => n + t.seconds, 0))}`));
+    const sum = el("summary", ""); sum.append(el("b", "", mood), ...(mood === mine && !generated ? [el("span", "studio-live beds-mine", "This station")] : []), el("span", "dim small", ` ${tracks.length} ${tracks.length === 1 ? "track" : "tracks"} · ${clock(tracks.reduce((n, t) => n + t.seconds, 0))}`));
     d.append(sum);
     const path = name => `/backend/v1/admin/fm/beds/${mood}/${encodeURIComponent(name)}`;
     for (const track of tracks) {
@@ -1942,11 +1948,22 @@ $("beds-search").addEventListener("input", () => {
   }, 300);
 });
 $("beds-type").addEventListener("change", () => bedsSource().catch(e => notice(e.message, true)));
-$("beds-open").addEventListener("click", () => action($("beds-open"), async () => {
-  $("fm-beds").hidden = !$("fm-beds").hidden;
-  if (!$("fm-beds").hidden) { await loadBeds(); await bedsSource(); $("fm-beds").scrollIntoView({ behavior: "smooth", block: "nearest" }); }
-}));
-$("beds-close").addEventListener("click", () => { $("fm-beds").hidden = true; });
+// Opens under a station's card, on that station's mood.
+let bedsStation = null;
+const bedsMoodOf = station => station.rj?.bed_mood && station.rj.bed_mood !== "generated" ? station.rj.bed_mood : ({ late_night: "chill", minimal: "chill" }[station.rj?.style] || "upbeat");
+async function openStationBeds(li, station) {
+  const panel = $("fm-beds");
+  if (bedsStation?.id === station.id && !panel.hidden) { panel.hidden = true; bedsStation = null; return; }
+  bedsStation = station; li.append(panel); panel.hidden = false;
+  const mood = bedsMoodOf(station);
+  $("fm-beds-title").textContent = `Talk-over music · ${station.name}`;
+  $("beds-mood").value = mood;
+  await loadBeds();
+  for (const d of $("beds-list").querySelectorAll("details")) d.open = d.dataset.mood === mood;
+  await bedsSource();
+  panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+$("beds-close").addEventListener("click", () => { $("fm-beds").hidden = true; bedsStation = null; });
 const bedsMood = () => $("beds-mood").value.trim().toLowerCase().replace(/\s+/g, "-");
 $("beds-import").addEventListener("click", () => action($("beds-import"), async () => {
   if (!bedsMood()) throw new Error("Name the mood these tracks are for: upbeat, chill, or your own.");

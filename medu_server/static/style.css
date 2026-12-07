@@ -619,3 +619,5 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
   .fm-rundown .rd-row { grid-template-columns: 48px minmax(0, 1fr) auto; }
   .fm-rundown .rd-row > .faint { display: none; }
 }
+.fm-station > #fm-beds { grid-column: 1 / -1; margin: 4px 0 0; min-width: 0; }
+.beds-mine { margin: 0 6px; background: var(--accent); }
