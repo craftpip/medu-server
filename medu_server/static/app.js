@@ -2385,10 +2385,45 @@ function deskBuild(station) {
   play.append(tabs, e.search, e.list);
 
   const left = el("div", "desk"); left.append(now, over, mic, play);
-  e.summary = el("p", "small dim"); e.rundown = el("ol", "rundown");
+  e.summary = el("p", "small dim"); e.rundown = el("ol", "rundown"); deskDrag(e.rundown);
   const right = el("div", "desk-schedule"); right.append(e.summary, e.rundown);
   box.replaceChildren(left, right);
   deskPlay();
+}
+// The schedule is put in order by dragging: a row is dropped before or after another. What
+// is on air, and what starts within the minute (settled), can't be moved or moved in front of.
+function deskDrag(list) {
+  let from = null, mark = null, after = false;
+  const rowOf = target => target.closest?.("[data-n]");
+  const fixed = row => row.classList.contains("locked") || row.classList.contains("now") || row.classList.contains("done");
+  const clear = () => { mark?.classList.remove("drop-before", "drop-after"); mark = null; };
+  list.addEventListener("dragstart", event => {
+    const row = rowOf(event.target);
+    if (!row || fixed(row)) { event.preventDefault(); if (row) notice("That plays within the next minute: it can't be moved any more."); return; }
+    from = row; row.classList.add("dragging");
+    event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", row.dataset.id);
+  });
+  list.addEventListener("dragover", event => {
+    const row = from && rowOf(event.target);
+    if (!row || row === from || fixed(row)) { clear(); return; }
+    event.preventDefault(); event.dataTransfer.dropEffect = "move";
+    const box = row.getBoundingClientRect(), below = event.clientY > box.top + box.height / 2;
+    if (row !== mark || below !== after) { clear(); mark = row; after = below; row.classList.add(below ? "drop-after" : "drop-before"); }
+  });
+  list.addEventListener("dragleave", event => { if (!list.contains(event.relatedTarget)) clear(); });
+  list.addEventListener("dragend", () => { from?.classList.remove("dragging"); from = null; clear(); });
+  list.addEventListener("drop", async event => {
+    event.preventDefault();
+    const row = mark, moved = from;
+    clear(); if (!row || !moved) return;
+    const n = Number(moved.dataset.n);
+    let to = Number(row.dataset.n) + (after ? 1 : 0);
+    if (n < to) to -= 1;
+    const by = Math.max(-50, Math.min(50, to - n));
+    if (!by) return;
+    try { await deskAct({ action: "move", item: moved.dataset.id, start: Number(moved.dataset.start), by }); }
+    catch (error) { notice(error.message, true); }
+  });
 }
 async function deskAct(body) {
   deskUpdate(await api(`/backend/v1/admin/fm/${desk.station.id}/studio`, { method: "POST", body: JSON.stringify(body) }));
@@ -2446,7 +2481,7 @@ function deskSchedule() {
   const at = ms => new Date(ms + desk.shift).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const songs = entries.filter(e => e.type === "song").length, links = entries.filter(e => e.type === "link").length, ads = entries.filter(e => e.type === "ad").length;
   const end = entries.length ? entries.at(-1).start + entries.at(-1).seconds * 1000 : plan.server_time;
-  els.summary.textContent = `Planned until ${at(end)}: ${songs} songs, ${links} RJ links, ${ads} ads and jingles. Links are written and spoken about 20 minutes before they air, while someone is listening. What plays within the next minute is settled and can't be changed.`;
+  els.summary.textContent = `Planned until ${at(end)}: ${songs} songs, ${links} RJ links, ${ads} ads and jingles. Links are written and spoken about 20 minutes before they air, while someone is listening. Drag a row to move it. What plays within the next minute is settled and can't be changed.`;
   const controls = (entry, n) => {
     const box = el("span", "rd-ctl");
     const ref = { item: entry.id, start: entry.start };
@@ -2464,6 +2499,7 @@ function deskSchedule() {
     if (entry.type === "link") {
       group = null;
       const link = el("li", `rd-link ${entry.status}`); link.dataset.start = entry.start; link.dataset.end = entry.start + entry.seconds * 1000;
+      link.dataset.n = n; link.dataset.id = entry.id; link.draggable = n > 0;
       const status = { planned: "to be written", making: "being made", ready: "ready", failed: "failed: music instead" }[entry.status] || entry.status;
       const head = el("div", "rd-row");
       head.append(el("span", "rd-time", at(entry.start)), el("b", "", deskTitle(entry)), el("span", "faint small", `${clock(entry.seconds)} · ${status}`));
@@ -2481,6 +2517,7 @@ function deskSchedule() {
       nodes.push(group);
     }
     const row = el("div", "rd-row"); row.dataset.start = entry.start; row.dataset.end = entry.start + entry.seconds * 1000;
+    row.dataset.n = n; row.dataset.id = entry.id; row.draggable = n > 0;
     const title = el("span", "rd-title", entry.type === "song" ? `${entry.title}${entry.artist ? ` · ${entry.artist}` : ""}` : entry.title);
     if (entry.resumed) title.append(el("span", "faint small", "  carries on"));
     row.append(el("span", "rd-time", at(entry.start)), title, el("span", "faint small", clock(entry.seconds)));

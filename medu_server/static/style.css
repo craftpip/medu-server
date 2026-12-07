@@ -725,6 +725,11 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .desk-level b { font-variant-numeric: tabular-nums; }
 .desk-over-now { margin: 0; padding: 8px 12px; border-radius: 10px; background: var(--hover); font-size: 14px; }
 .desk-over-now[hidden] { display: none; }
+.rundown [draggable=true] { cursor: grab; }
+.rundown .locked[draggable=true], .rundown .now[draggable=true] { cursor: default; }
+.rundown .dragging { opacity: .4; }
+.rundown .drop-before { box-shadow: 0 -3px 0 var(--accent); }
+.rundown .drop-after { box-shadow: 0 3px 0 var(--accent); }
 .locked > .rd-ctl, .locked > .rd-row > .rd-ctl { visibility: hidden; }
 .locked > .rd-time::after, .locked > .rd-row > .rd-time::after { content: "settled"; display: block; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; opacity: .6; }
 .desk-choice { display: grid; gap: 1px; text-align: left; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--border2); background: transparent; color: var(--text); cursor: pointer; width: 100%; justify-items: start; }
