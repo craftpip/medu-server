@@ -428,11 +428,6 @@
                 <div class="fm-grid cohost"><label>Pick a host<select id="co1-pick"></select></label><label>Name<input id="co1-name" maxlength="60" placeholder="Max"></label><label>Voice<select id="co1-voice"></select></label><label>Who they are<input id="co1-persona" maxlength="500" placeholder="The cheeky hype man who teases everyone"></label><button type="button" id="co1-remove" class="ghost small-btn" title="Take this co-host off the show">Remove</button></div>
                 <div class="fm-grid cohost"><label>Pick a host<select id="co2-pick"></select></label><label>Name<input id="co2-name" maxlength="60" placeholder="Dev"></label><label>Voice<select id="co2-voice"></select></label><label>Who they are<input id="co2-persona" maxlength="500" placeholder="The deadpan producer, one dry line at a time"></label><button type="button" id="co2-remove" class="ghost small-btn" title="Take this co-host off the show">Remove</button></div>
               </div>
-              <div class="wide rj-bed"><p class="small">Music under the hosts <span class="faint">what plays quietly while they talk; each ad, news spot and jingle has its own</span></p>
-                <div class="fm-grid"><label class="check"><input type="checkbox" id="rj-music" checked> Music under the hosts</label>
-                <label>Which music<select id="rj-bed-mood"></select></label>
-                <label class="wide" id="rj-music-style-row">Sound of generated music<input id="rj-music-style" maxlength="500" placeholder="upbeat modern pop, bright synths, punchy drums, feel-good"></label></div>
-              </div>
               <div class="wide station-music" data-part="music">
                 <div class="jingle-make">
                   <p class="small"><b>Make a jingle</b> <span class="faint">a voice over the opening of a piece of music; it joins the ones on air</span></p>
@@ -446,11 +441,16 @@
                 </div>
                 <div class="music-row"><span id="music-state" class="faint small"></span><div class="row-actions" id="music-actions"></div></div>
               </div>
-              <div class="wide"><p class="small">What the RJ does <span class="faint">one of these in each break, never the same twice running</span></p><div id="rj-kinds" class="chips"></div></div>
-              <details class="wide rj-mix"><summary>Each thing the RJ does, its own way <span class="faint small">the music under it, how many seconds of its end go over the start of the next song, and how loud the song is meanwhile</span></summary>
-                <div id="rj-mix" class="rj-mix-rows"></div>
-                <p class="faint small">Left alone, a row uses the music chosen above and the station's mix (Songs &amp; station). 0 seconds: the song waits for the hosts to finish.</p>
-              </details>
+              <div class="wide rj-does"><p class="small"><b>What the RJ does</b> <span class="faint">one of the ticked ones in each break, never the same twice running. Each has its own music and its own way in and out of the songs.</span></p>
+                <div class="does-table">
+                  <div class="does-head"><span>Does it</span><span>Music under it</span><span>Song before fades under it</span><span>Talks over the next song</span><span>Song's level meanwhile</span></div>
+                  <div class="does-row does-all"><span class="does-name"><b>All of them</b><span class="faint small">unless set on its own row</span></span>
+                    <div class="does-cell"><span class="does-label faint small">Music under it</span><select id="rj-bed-mood" aria-label="The music under everything the RJ does"></select></div>
+                    <div class="does-cell does-note faint small">Left empty, a row crossfades and talks over as the station does (Songs &amp; station).</div></div>
+                  <div id="rj-kinds"></div>
+                </div>
+                <label class="wide" id="rj-music-style-row">Sound of generated music<input id="rj-music-style" maxlength="500" placeholder="upbeat modern pop, bright synths, punchy drums, feel-good"></label>
+              </div>
             </div>
           </fieldset>
           <fieldset class="fm-part" data-part="brk">

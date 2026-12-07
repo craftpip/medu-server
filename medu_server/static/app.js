@@ -2128,9 +2128,9 @@ function fmBreaksForm(station) {
     $(`co${n}-name`).value = host.name || ""; $(`co${n}-persona`).value = host.persona || "";
     fillSelect($(`co${n}-voice`), voiceOptions("No one"), host.voice_id || "");
   });
-  $("rj-music").checked = rj.music !== false; $("rj-music-style").value = rj.music_style || "";
+  $("rj-music-style").value = rj.music_style || "";
   fillSelect($("rj-ident-voice"), voiceOptions("The RJ's voice"), rj.ident_voice_id || "");
-  fillSelect($("rj-bed-mood"), [...bedOptions("The mood for the style", false), ["generated", "Generated for this station (ACE-Step)"]], rj.bed_mood || "");
+  fillSelect($("rj-bed-mood"), [...bedOptions("The mood for the show's style"), ["generated", "Generated for this station (ACE-Step)"]], rj.music === false ? "none" : rj.bed_mood || "");
   if ($("rj-bed-mood").selectedIndex < 0) $("rj-bed-mood").value = "";
   bedStyleRow();
   fillSelect($("jingle-music"), bedOptions("The station's music"), "");
@@ -2138,29 +2138,25 @@ function fmBreaksForm(station) {
   const said = [station?.frequency ? `${station.frequency}! ${station.name}!` : "", station?.name ? `You're listening to ${station.name}!` : "", station?.name ? `${station.name}! More music, less talk!` : ""].filter(Boolean);
   $("jingle-ideas").replaceChildren(el("span", "faint small", "Start from:"), ...said.map(line => { const chip = el("button", "chip", line); chip.type = "button"; chip.addEventListener("click", () => { $("jingle-text").value = line; $("jingle-text").focus(); }); return chip; }));
   $("jingle-ideas").hidden = !said.length;
-  // Talking into the next song, kind by kind.
-  const mix = rj.mix || {};
-  $("rj-mix").replaceChildren(...Object.entries(ai.link_kinds).map(([k, label]) => {
-    const row = el("div", "rj-mix-row"); row.dataset.kind = k;
-    const over = el("input"), under = el("input");
-    over.type = "number"; over.min = 0; over.max = 15; over.placeholder = "station"; over.className = "mix-over"; over.value = mix[k]?.over ?? "";
-    under.type = "number"; under.min = 5; under.max = 100; under.placeholder = "station"; under.className = "mix-under"; under.value = mix[k]?.under ?? "";
-    over.setAttribute("aria-label", `${label}: seconds over the song`); under.setAttribute("aria-label", `${label}: the song's level, percent`);
-    const music = el("select"); music.className = "mix-music"; music.setAttribute("aria-label", `${label}: the music under it`);
-    fillSelect(music, bedOptions("Music: as above"), mix[k]?.music || ""); if (music.selectedIndex < 0) music.value = "";
-    const fade = el("input"); fade.type = "number"; fade.min = 0; fade.max = 12; fade.placeholder = "station"; fade.className = "mix-fade"; fade.value = mix[k]?.fade ?? "";
-    fade.setAttribute("aria-label", `${label}: seconds the song before fades under its start`);
-    const part = (...nodes) => { const cell = el("div", "mix-cell"); cell.append(...nodes); return cell; };
-    row.append(el("b", "", label), part(el("span", "faint small", "Music under it"), music),
-      part(el("span", "faint small", "Song before fades under its start"), fade, el("span", "faint small", "s")),
-      part(el("span", "faint small", "Its end goes over the next song"), over, el("span", "faint small", "s, song at"), under, el("span", "faint small", "%")));
-    return row;
-  }));
   stationMusic(station);
+  // What the RJ does, one row each: whether they do it, the music under it, how the song
+  // before fades under its start, and how its end goes over the song after.
   const kinds = new Set(rj.kinds || ["link", "that_was", "coming_up", "station_id", "time_check"]);
+  const mix = rj.mix || {};
+  const number = (cls, max, value, label, min = 0) => { const box = el("input"); box.type = "number"; box.min = min; box.max = max; box.className = cls; box.placeholder = "–"; box.value = value ?? ""; box.setAttribute("aria-label", label); return box; };
   $("rj-kinds").replaceChildren(...Object.entries(ai.link_kinds).map(([k, label]) => {
-    const chip = el("label", "chip"); const box = document.createElement("input"); box.type = "checkbox"; box.value = k; box.checked = kinds.has(k);
-    chip.append(box, ` ${label}`); return chip;
+    const row = el("div", "does-row"); row.dataset.kind = k;
+    const name = el("label", "does-name"), box = el("input"); box.type = "checkbox"; box.value = k; box.checked = kinds.has(k);
+    name.append(box, el("b", "", label));
+    const music = el("select"); music.className = "mix-music"; music.setAttribute("aria-label", `${label}: the music under it`);
+    fillSelect(music, bedOptions("Same as all"), mix[k]?.music || ""); if (music.selectedIndex < 0) music.value = "";
+    const cell = (text, ...nodes) => { const c = el("div", "does-cell"); c.append(el("span", "does-label faint small", text), ...nodes); return c; };
+    row.append(name, cell("Music under it", music),
+      cell("Song before fades under it", number("mix-fade", 12, mix[k]?.fade, `${label}: seconds the song before fades under its start`), el("span", "faint small", "s")),
+      cell("Talks over the next song", number("mix-over", 15, mix[k]?.over, `${label}: seconds its end goes over the next song`), el("span", "faint small", "s")),
+      cell("Song's level meanwhile", number("mix-under", 100, mix[k]?.under, `${label}: the song's level under the talk, percent`, 5), el("span", "faint small", "%")));
+    const dim = () => row.classList.toggle("off", !box.checked); box.addEventListener("change", dim); dim();
+    return row;
   }));
   $("brk-on").checked = Boolean(ads.enabled); $("brk-every").value = String(ads.every || 4); $("brk-per").value = String(ads.per_break || 2);
   if ($("brk-every").selectedIndex < 0) $("brk-every").value = "4";
@@ -2249,14 +2245,14 @@ function breakFields() { $("rj-fields").hidden = !$("rj-on").checked; $("brk-fie
 $("rj-on").addEventListener("change", breakFields); $("brk-on").addEventListener("change", breakFields);
 let fmAdIds = [];
 function fmBreaksBody() {
-  const kinds = [...$("rj-kinds").querySelectorAll("input:checked")].map(b => b.value);
+  const kinds = [...$("rj-kinds").querySelectorAll("input[type=checkbox]:checked")].map(b => b.value);
   return {
     rj: { enabled: $("rj-on").checked, name: $("rj-name").value.trim(), style: $("rj-style").value || "classic",
       voice_id: $("rj-voice").value, language: $("rj-language").value || "English", every: Number($("rj-every").value),
       seconds: Number($("rj-seconds").value), persona: $("rj-persona").value.trim(), prompt: $("rj-prompt").value.trim(), kinds: kinds.length ? kinds : ["link"],
       cohosts: [1, 2].map(n => ({ name: $(`co${n}-name`).value.trim(), voice_id: $(`co${n}-voice`).value, persona: $(`co${n}-persona`).value.trim() })).filter(h => h.name && h.voice_id),
-      music: $("rj-music").checked, music_style: $("rj-music-style").value.trim(), ident_voice_id: $("rj-ident-voice").value, bed_mood: $("rj-bed-mood").value,
-      mix: Object.fromEntries([...$("rj-mix").querySelectorAll(".rj-mix-row")].map(r => {
+      music: $("rj-bed-mood").value !== "none", music_style: $("rj-music-style").value.trim(), ident_voice_id: $("rj-ident-voice").value, bed_mood: $("rj-bed-mood").value === "none" ? "" : $("rj-bed-mood").value,
+      mix: Object.fromEntries([...$("rj-kinds").querySelectorAll(".does-row")].map(r => {
         const over = r.querySelector(".mix-over").value, under = r.querySelector(".mix-under").value, music = r.querySelector(".mix-music").value, fade = r.querySelector(".mix-fade").value;
         return [r.dataset.kind, { ...(fade !== "" ? { fade: Math.max(0, Math.min(12, Math.round(Number(fade) || 0))) } : {}), ...(over !== "" ? { over: Math.max(0, Math.min(15, Math.round(Number(over) || 0))) } : {}), ...(under !== "" ? { under: Math.max(5, Math.min(100, Math.round(Number(under) || 35))) } : {}), ...(music ? { music } : {}) }];
       }).filter(([, m]) => Object.keys(m).length)) },
