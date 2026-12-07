@@ -205,11 +205,12 @@ BED_SECONDS = 32
 STING_SECONDS = 5
 BED_LEVEL = 0.32  # the bed's level under the voices (and full in the gaps between them)
 LEAD_IN = 1.2  # the bed alone before the voices start
-# How radio processes a voice: rumble cut, a compressor that keeps it up front, presence and
-# a little air (the speech model stops at 12 kHz), a limiter. Then as loud as pop records.
-VOICE_CHAIN = ("highpass=f=90,acompressor=threshold=-22dB:ratio=4:attack=4:release=90:"
-               "makeup=5,equalizer=f=180:t=q:w=1:g=1.5,equalizer=f=3200:t=q:w=1.2:g=3,"
-               "treble=g=2:f=9000,deesser=i=0.5:m=0.6:f=0.5,alimiter=limit=0.95:level=false")
+# How radio processes a voice: harsh "s" sounds turned down first (after the compressor a
+# de-esser crackles), rumble cut, a compressor that keeps it up front, presence, a limiter.
+# Then as loud as pop records.
+VOICE_CHAIN = ("deesser=i=0.5:m=0.6:f=0.5,highpass=f=90,acompressor=threshold=-22dB:ratio=4:"
+               "attack=4:release=90:makeup=5,equalizer=f=180:t=q:w=1:g=1.5,"
+               "equalizer=f=3200:t=q:w=1.2:g=3,alimiter=limit=0.95:level=false")
 LOUDNESS = "loudnorm=I=-14:TP=-1:LRA=9"
 TAIL = 1.8  # the bed alone after they finish, fading out
 
