@@ -34,6 +34,7 @@ WORDS_PER_SECOND = 2.6
 TEMPO = (0.9, 1.12)
 # How long ComfyUI may take over one clip (a cold model load is slow).
 COMFY_TIMEOUT = 600
+MUSIC_TIMEOUT = 1800  # the music model can take many minutes to load from a slow disk
 LLM_TIMEOUT = 120
 
 # The speech models MĒDU knows how to drive, by the ComfyUI node that provides each.
@@ -681,7 +682,7 @@ class AI:
                 "others": [label for node, label in OTHER_NODES.items() if node in nodes],
                 "recommended": ready[0] if ready else None}
 
-    async def _run(self, graph, every=False):
+    async def _run(self, graph, every=False, timeout=COMFY_TIMEOUT):
         """Run a ComfyUI graph that saves audio: the bytes of its first file (`every`: of
         all of them, in the order of their save nodes' ids)."""
         base = self._comfy()
@@ -705,7 +706,7 @@ class AI:
                 entry = history.get(prompt_id)
                 if entry:
                     break
-                if time.monotonic() - started > COMFY_TIMEOUT:
+                if time.monotonic() - started > timeout:
                     raise HTTPException(504, "ComfyUI took too long")
         status = entry.get("status") or {}
         if status.get("status_str") == "error":
@@ -849,7 +850,7 @@ class AI:
             }
         await self.free()
         try:
-            return await self._run(graph, every=True)
+            return await self._run(graph, every=True, timeout=MUSIC_TIMEOUT)
         finally:
             await self.free()
 
