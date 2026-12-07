@@ -2187,7 +2187,7 @@ $("jingle-make").addEventListener("click", event => action(event.currentTarget, 
   $("music-state").textContent = "Making the jingle…";
   try {
     const music = await api(`${jinglePath()}/jingle`, { method: "POST", body: JSON.stringify({ text, voice_id: $("rj-ident-voice").value, music: $("jingle-music").value }) });
-    $("jingle-text").value = ""; musicSig = ""; musicShow(station, music); notice("The jingle is made and on air. Play it below.");
+    musicSig = ""; musicShow(station, music); notice("The jingle is made and on air. Play it below.");
   } catch (error) { musicSig = ""; stationMusic(station).catch(() => {}); throw error; }
 }));
 $("jingle-three").addEventListener("click", event => action(event.currentTarget, async () => {
