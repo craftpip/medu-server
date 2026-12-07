@@ -1329,8 +1329,9 @@ class AI:
                 "Example of the form only (never reuse its words): Oh my gosh, that was SO "
                 "good! Did you hear that chorus? Okay, okay... coming up next, a big one!")
         lines = [f"This break: {LINK_KINDS[kind][1]}",
-                 f"Time now: {time_words(moment or time.localtime())} (say the time only "
-                 "if this break is a time check; a greeting for the time of day is fine).",
+                 f"The time when this is heard: {time_words(moment or time.localtime())} "
+                 "(say the time only if this break is a time check; a greeting for the "
+                 "time of day is fine).",
                  "Just played (oldest first): " + ("; ".join(describe_song(i) for i in before)
                                                    or "nothing yet: the show is starting"),
                  f"Playing next: {describe_song(after)}."]

@@ -669,6 +669,7 @@ class Breaks:
             if key(item_id) not in kinds:
                 run.append(item_id)
                 continue
+            was = db.execute("SELECT start FROM fm_breaks WHERE id=?", (item_id,)).fetchone()
             db.execute("UPDATE fm_breaks SET start=? WHERE id=?", (start, item_id))
             if kinds[key(item_id)] != "link":
                 continue
@@ -677,6 +678,11 @@ class Breaks:
             data = json.loads(row[0])
             if data.get("kind") == "say":  # the studio's own words: about no song
                 continue
+            # A time check says the time it airs at: moved by a minute, it is said again.
+            if (data.get("kind") == "time_check" and was and abs(start - was[0]) >= 60
+                    and start > now + 45 and row[1] != "making"):
+                db.execute("UPDATE fm_breaks SET status='planned', tries=0 WHERE id=?",
+                           (item_id,))
             after = next((e[1] for e in entries[n + 1:] if key(e[1]) not in kinds), None)
             if n > 0 and run and (
                     data.get("after") != after or data.get("before", [])[-1:] != run[-1:]):
@@ -721,7 +727,7 @@ class Breaks:
                 db.execute("UPDATE fm_breaks SET tries=tries+1 WHERE id=?", (break_id,))
             text, path = await self.link(identity, station, json.loads(row["data"]),
                                          row["seconds"], f"links/{break_id}.mp3",
-                                         row["station_id"])
+                                         row["station_id"], at=row["start"])
             with self.catalogue.db() as db:
                 if db.execute("SELECT 1 FROM fm_breaks WHERE id=?", (break_id,)).fetchone():
                     db.execute("UPDATE fm_breaks SET status='ready', path=?, text=? WHERE id=?",
@@ -741,7 +747,7 @@ class Breaks:
         finally:
             self.tasks.pop(break_id, None)
 
-    async def link(self, identity, station, data, seconds, name, station_id=""):
+    async def link(self, identity, station, data, seconds, name, station_id="", at=None):
         """Write and speak one link into audio/`name`, fitted to `seconds`: (text, name)."""
         rj = rj_of(station)
         voice = (self.ai.voice(rj["voice_id"]) if rj["voice_id"] else None) \
@@ -789,7 +795,8 @@ class Breaks:
             try:
                 text = await self.ai.write_link(station, {**rj, "seconds": round(talk)}, kind,
                                                 before, after, notes=notes, words=words,
-                                                recent=self.recent_links(station_id))
+                                                recent=self.recent_links(station_id),
+                                                moment=time.localtime(at) if at else None)
             except HTTPException as error:
                 logger.warning("FM link written without the language model: %s", error.detail)
                 text = fallback_link(station, before, after, talk)
