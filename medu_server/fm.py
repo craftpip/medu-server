@@ -44,6 +44,11 @@ AHEAD = 4
 # and plays what comes next from its start. Talking over a song needs a little longer: the
 # mix is made in that time.
 NOW_LEAD, OVER_LEAD = 4.0, 9.0
+# What plays within the next minute is settled: the studio can't change it (devices have
+# it loaded, and a change that close is heard as a jolt). Something can be played OVER
+# what is on air instead, starting this long after it is asked for: time for every device
+# tuned in to hear of it and load it, so they all start it together.
+LOCK_SECONDS, OVER_START = 60.0, 5.0
 # A station with breaks is planned at least this far ahead, so its rundown (songs, links,
 # ads) can be shown on the dashboard as it will really air.
 PLAN_SECONDS = 3600
@@ -158,10 +163,6 @@ def _dial(frequency):
     return (0, number) if math.isfinite(number) else (1, 0.0)
 
 
-class SongChanged(Exception):
-    """The song to talk over ended before the hosts were ready."""
-
-
 class FM:
     devices = None  # the device list (set by the app): who is tuned in, and re-tuning them
 
@@ -249,8 +250,11 @@ class FM:
         """Every station with its settings, for the dashboard."""
         rows = self._rows()
         self.keep_fresh(identity, rows)
-        return {"stations": [self._describe(row, admin=True) for row in rows],
-                "server_time": int(self.clock() * 1000)}
+        stations = [self._describe(row, admin=True) for row in rows]
+        for station in stations:
+            station["listeners"] = (self.devices.fm_listeners(station["id"])
+                                    if self.devices else 0)
+        return {"stations": stations, "server_time": int(self.clock() * 1000)}
 
     async def _pick(self, identity, data, vary=False, old=None):
         """What each source of the station brings (see parts_of), read with the admin's
@@ -434,7 +438,20 @@ class FM:
         """The state of a station whose songs have just been read."""
         return {"read": self.clock(), "parts": parts}
 
+    def _dial_free(self, data, station_id=None):
+        """Two stations can't be on one frequency."""
+        mine = _dial(data.get("frequency"))
+        if mine[0]:
+            return
+        for row in self._rows():
+            other = json.loads(row["data"])
+            if row["id"] != station_id and _dial(other.get("frequency")) == mine:
+                raise HTTPException(409, f"{data['frequency']} is already "
+                                    f"{other.get('name') or 'another station'}'s frequency: "
+                                    "pick another.")
+
     async def create(self, identity, data):
+        self._dial_free(data)
         parts, _ = await self._pick(identity, data)
         songs = self._songs(parts)
         station_id = uuid.uuid4().hex
@@ -453,6 +470,8 @@ class FM:
             row = self._row(station_id)
             old = settings_of(json.loads(row["data"]))
             new = settings_of(data)
+            if _dial(old.get("frequency")) != _dial(new.get("frequency")):
+                self._dial_free(data, station_id)
             songs, state = json.loads(row["songs"]), row["state"]
             if any(old.get(k) != new.get(k) for k in ("sources", "library_id")):
                 parts, _ = await self._pick(identity, data)
@@ -692,6 +711,8 @@ class FM:
         station = self._describe(row)
         station["now"], station["next"] = heard[0], heard[1:ahead + 1]
         station["server_time"] = int(self.clock() * 1000)
+        station["over"] = [{k: o[k] for k in ("id", "start", "seconds", "duck", "name")}
+                           for o in breaks.overs(station_id, self.clock())] if breaks else []
         return station
 
     async def rundown(self, identity, station_id):
@@ -706,8 +727,10 @@ class FM:
         found = {key(i["Id"]): i for i in await self.jellyfin.hydrate(
             identity, [e[1] for e in entries if key(e[1]) not in made])}
         rows = []
+        fixed = self.clock() + LOCK_SECONDS
         for start, item_id, length in entries:
-            row = {"start": int(start * 1000), "seconds": length, "id": item_id}
+            row = {"start": int(start * 1000), "seconds": length, "id": item_id,
+                   "locked": start < fixed}
             info = made.get(key(item_id))
             if info:
                 row.update(type=info["kind"], status=info["status"], text=info["text"],
@@ -730,23 +753,9 @@ class FM:
             rows.append(row)
         station = self._describe(self._row(station_id), admin=True)
         return {"station": station, "entries": rows, "server_time": int(self.clock() * 1000),
-                "read": read,
+                "read": read, "lock_seconds": LOCK_SECONDS,
+                "over": breaks.overs(station_id, self.clock()) if breaks else [],
                 "listeners": self.devices.fm_listeners(station_id) if self.devices else 0}
-
-    async def _over_song(self, identity, station_id, over):
-        """The song on air now, and its audio, for the hosts to talk over."""
-        async with self.locks.setdefault(station_id, asyncio.Lock()):
-            on_air = self.schedule(station_id)[0]
-            with self.catalogue.db() as db:
-                source_id, _ = self.breaks.source_of(db, on_air[1])
-        if not source_id:
-            raise HTTPException(409, "There is no song on air to talk over right now: say "
-                                "it after this instead.")
-        song = await self.jellyfin.hydrate(identity, [source_id])
-        if not song:
-            raise HTTPException(404, "The song on air can't be read.")
-        over.update(on_air=on_air[1], song=song[0],
-                    source=await self.breaks.song_file(identity, source_id))
 
     async def pulse(self, station_id):
         """What a studio page shows that can change, cheaply (no Jellyfin): compared from
@@ -758,23 +767,68 @@ class FM:
         return ([(round(e[0], 1), e[1], round(e[2], 1)) for e in entries],
                 [(b["id"], b["status"], b["text"], b["error"], (b["progress"] or {}).get("stage"))
                  for b in made],
-                self.devices.fm_listeners(station_id) if self.devices else 0)
+                self.devices.fm_listeners(station_id) if self.devices else 0,
+                [o["id"] for o in breaks.overs(station_id, self.clock())] if breaks else [])
 
     # ------------------------------------------------------------------ the studio
 
-    async def studio(self, identity, station_id, action, item=None, start=None, by=0,
-                     what=None, ref=None, text="", when="next"):
-        """Change what the station plays, live. Everyone tuned in follows: their devices
-        are asked to tune in again.
+    async def _play_over(self, identity, station_id, what, ref, text, duck):
+        """Play something over what is on air, which carries on underneath at `duck`
+        percent of its level: an "ad" (`ref` its id), a "jingle" (`ref` which one, or any)
+        or words for the hosts to "say" (`text`). The schedule doesn't change: the devices
+        tuned in are told, and each plays it on top, all starting at the same moment."""
+        breaks = self.breaks
+        spoken = None
+        if what == "say":
+            if not text.strip():
+                raise HTTPException(422, "Write what the hosts should say.")
+            station = settings_of(json.loads(self._row(station_id)["data"]))
+            spoken = await breaks.speak_plain(station, text.strip())
+        elif what not in ("ad", "jingle"):
+            raise HTTPException(422, "An ad, a jingle or words can be played over the station.")
+        async with self.locks.setdefault(station_id, asyncio.Lock()):
+            now = self.clock()
+            with self.catalogue.db() as db:
+                if breaks.overs(station_id, now, db):
+                    raise HTTPException(409, "Something is already playing over the station: "
+                                        "wait for it to finish.")
+                if what == "say":
+                    new_id, _ = breaks.air_words(db, station_id, spoken)
+                    name = "Announcement"
+                elif what == "ad":
+                    new_id, _ = breaks.air_ad(db, station_id, ref or "")
+                    name = json.loads(db.execute("SELECT data FROM fm_breaks WHERE id=?",
+                                                 (new_id,)).fetchone()[0]).get("name") or "Ad"
+                else:
+                    new_id, _ = breaks.air_jingle(
+                        db, station_id, int(ref) if str(ref or "").isdigit() else None)
+                    name = "Jingle"
+                breaks.air_over(db, station_id, new_id, now + OVER_START,
+                                max(0, min(100, duck)) / 100, name)
+        if self.devices:
+            self.devices.retune(station_id)
+        return await self.rundown(identity, station_id)
 
-        `skip`: the item on air ends now. `remove`: an upcoming entry (`item`, `start` in
-        ms) goes. `move`: it moves `by` places (-1 up, 1 down). `play`: put `what` on air,
-        `when` "next" (after the item on air) or "now" (cutting it short): an "ad" (`ref`
-        its id), a "jingle" (`ref` which one, or any), a "song" (`ref` its Jellyfin id) or
-        "say" (`text` for the hosts to say). Returns the new rundown."""
+    async def studio(self, identity, station_id, action, item=None, start=None, by=0,
+                     what=None, ref=None, text="", when="next", duck=30):
+        """Change what the station plays, live. Everyone tuned in follows.
+
+        What plays within the next minute (`LOCK_SECONDS`) is settled and can't be changed.
+        `skip`: the item on air ends a minute from now. `remove`: an upcoming entry (`item`,
+        `start` in ms) goes. `move`: it moves `by` places (-1 up, 1 down). `play`: put
+        `what` on the schedule at the first place past the minute: an "ad" (`ref` its id),
+        a "jingle" (`ref` which one, or any), a "song" (`ref` its Jellyfin id) or "say"
+        (`text` for the hosts to say). `over`: play an "ad", a "jingle" or words to "say"
+        over what is on air, in a few seconds, the station at `duck` percent of its level
+        underneath. Returns the new rundown."""
         breaks = self.breaks
         if not breaks:
             raise HTTPException(503, "The studio isn't available on this server")
+        if action == "over":
+            return await self._play_over(identity, station_id, what, ref, text, duck)
+        if when != "next":
+            raise HTTPException(422, "Nothing changes within the next minute: play it over "
+                                "what is on air, or put it next.")
         song_length = None
         if action == "play" and what == "song":
             found = await self.jellyfin.hydrate(identity, [ref or ""])
@@ -782,108 +836,79 @@ class FM:
             if not song_length:
                 raise HTTPException(404, "That song can't be found, or has no length.")
             song_length = min(song_length, LONGEST)
-        spoken = over = None
+        spoken = None
         if action == "play" and what == "say":
             if not text.strip():
                 raise HTTPException(422, "Write what the hosts should say.")
             station = settings_of(json.loads(self._row(station_id)["data"]))
-            if when == "over":
-                # Over the song on air, which carries on after: its audio and the voices
-                # are got ready first, then mixed from where the song will have got to.
-                over = {"pcm": await breaks.words(station, text.strip())}
-                await self._over_song(identity, station_id, over)
-            else:
-                # Spoken first (some seconds), so it is ready the moment it goes on air.
-                spoken = await breaks.speak(identity, station_id, station, text.strip())
-        elif when == "over":
-            raise HTTPException(422, "Only words can go over the song.")
-        for attempt in range(3):
-            try:
-                async with self.locks.setdefault(station_id, asyncio.Lock()):
-                    entries = self.schedule(station_id)
-                    now = self.clock()
-                    data = settings_of(json.loads(self._row(station_id)["data"]))
-                    current, rest = entries[0], list(entries[1:])
-                    dropped = []
-                    with self.catalogue.db() as db:
-                        kinds = breaks.ids(db, station_id)
+            # Spoken first (some seconds), so it is ready when it goes on air.
+            spoken = await breaks.speak(identity, station_id, station, text.strip())
+        async with self.locks.setdefault(station_id, asyncio.Lock()):
+            entries = self.schedule(station_id)
+            now = self.clock()
+            data = settings_of(json.loads(self._row(station_id)["data"]))
+            current, rest = entries[0], list(entries[1:])
+            dropped = []
+            # The entries that start within the minute: they stay as they are.
+            fixed = sum(1 for e in rest if e[0] < now + LOCK_SECONDS)
+            settled = HTTPException(409, "That plays within the next minute: it "
+                                    "can't be changed any more.")
+            with self.catalogue.db() as db:
+                kinds = breaks.ids(db, station_id)
 
-                        def find():
-                            for n, entry in enumerate(rest):
-                                if key(entry[1]) == key(item or "") and (
-                                        start is None or abs(entry[0] * 1000 - start) < 1500):
-                                    return n
-                            raise HTTPException(404, "That isn't on the schedule any more.")
+                def find():
+                    for n, entry in enumerate(rest):
+                        if key(entry[1]) == key(item or "") and (
+                                start is None or abs(entry[0] * 1000 - start) < 1500):
+                            return n
+                    raise HTTPException(404, "That isn't on the schedule any more.")
 
-                        def cut(lead=NOW_LEAD):
-                            """The item on air ends in a moment: long enough for the devices tuned
-                            in to hear of it, so what comes next starts cleanly on all of them."""
-                            nonlocal current
-                            current = (current[0], current[1],
-                                       max(0.5, min(current[2], now + lead - current[0])))
-
-                        if action == "skip":
-                            cut()
-                        elif action == "remove":
-                            gone = rest.pop(find())
-                            if key(gone[1]) in kinds:
-                                dropped.append(gone[1])
-                        elif action == "move":
-                            n = find()
-                            to = max(0, min(len(rest) - 1, n + (by or 0)))
-                            rest.insert(to, rest.pop(n))
-                        elif action == "play":
-                            if what == "ad":
-                                new_id, length = breaks.air_ad(db, station_id, ref or "")
-                            elif what == "jingle":
-                                new_id, length = breaks.air_jingle(
-                                    db, station_id, int(ref) if str(ref or "").isdigit() else None)
-                            elif what == "say" and over:
-                                if key(current[1]) != key(over["on_air"]):
-                                    raise SongChanged()
-                                _, offset = breaks.source_of(db, current[1])
-                                at = offset + now + OVER_LEAD - current[0]
-                                talk = len(over["pcm"]) / 88200 + 2.4
-                                if at + talk + 6 > offset + current[2]:
-                                    raise HTTPException(
-                                        409, "The song is about to end: say it after it.")
-                                (new_id, length), rest_of_song = await breaks.over(
-                                    db, station_id, over["pcm"], text.strip(), over["source"],
-                                    over["song"], at)
-                                if self.clock() > now + OVER_LEAD - 1:
-                                    raise HTTPException(
-                                        503, "That took too long to mix: try again.")
-                                current = (current[0], current[1], now + OVER_LEAD - current[0])
-                                rest.insert(0, (0.0, *rest_of_song))
-                            elif what == "say":
-                                new_id, length = breaks.air_words(db, station_id, spoken)
-                            elif what == "song":
-                                new_id, length = ref, song_length
-                            else:
-                                raise HTTPException(422, "Play an ad, a jingle, a song or words.")
-                            if when == "now":
-                                cut()
-                            rest.insert(0, (0.0, new_id, length))  # before the rest of the song
-                        else:
-                            raise HTTPException(422, "Unknown studio action")
-                        # Everything after the item on air, back to back from its end.
-                        at = current[0] + current[2]
-                        timed = [current]
-                        for _, item_id, length in rest:
-                            timed.append((at, item_id, length))
-                            at += length
-                        db.execute("DELETE FROM fm_log WHERE station_id=? AND start>=?",
-                                   (station_id, entries[0][0] - 0.001))
-                        db.executemany("INSERT OR REPLACE INTO fm_log VALUES (?, ?, ?, ?)",
-                                       [(station_id, *e) for e in timed])
-                        breaks.drop(db, dropped)
-                        breaks.retime(db, station_id, timed, now)
-                break
-            except SongChanged:
-                # The song ended while the hosts were being recorded: over the next.
-                if attempt == 2:
-                    raise HTTPException(409, "The songs keep changing: try again.") from None
-                await self._over_song(identity, station_id, over)
+                if action == "skip":
+                    # The item on air ends a minute from now, not at once.
+                    if current[0] + current[2] <= now + LOCK_SECONDS + 1:
+                        raise HTTPException(409, "It ends within the minute anyway.")
+                    current = (current[0], current[1], now + LOCK_SECONDS - current[0])
+                elif action == "remove":
+                    n = find()
+                    if n < fixed:
+                        raise settled
+                    gone = rest.pop(n)
+                    if key(gone[1]) in kinds:
+                        dropped.append(gone[1])
+                elif action == "move":
+                    n = find()
+                    to = max(fixed, min(len(rest) - 1, n + (by or 0)))
+                    if n < fixed:
+                        raise settled
+                    rest.insert(to, rest.pop(n))
+                elif action == "play":
+                    if what == "ad":
+                        new_id, length = breaks.air_ad(db, station_id, ref or "")
+                    elif what == "jingle":
+                        new_id, length = breaks.air_jingle(
+                            db, station_id, int(ref) if str(ref or "").isdigit() else None)
+                    elif what == "say":
+                        new_id, length = breaks.air_words(db, station_id, spoken)
+                    elif what == "song":
+                        new_id, length = ref, song_length
+                    else:
+                        raise HTTPException(422, "Play an ad, a jingle, a song or words.")
+                    # At the first place past the minute.
+                    rest.insert(fixed, (0.0, new_id, length))
+                else:
+                    raise HTTPException(422, "Unknown studio action")
+                # Everything after the item on air, back to back from its end.
+                at = current[0] + current[2]
+                timed = [current]
+                for _, item_id, length in rest:
+                    timed.append((at, item_id, length))
+                    at += length
+                db.execute("DELETE FROM fm_log WHERE station_id=? AND start>=?",
+                           (station_id, entries[0][0] - 0.001))
+                db.executemany("INSERT OR REPLACE INTO fm_log VALUES (?, ?, ?, ?)",
+                               [(station_id, *e) for e in timed])
+                breaks.drop(db, dropped)
+                breaks.retime(db, station_id, timed, now)
         breaks.make_links(identity, station_id, data)
         if self.devices:
             self.devices.retune(station_id)

@@ -216,6 +216,7 @@ class Devices:
         # Per user, per device: when it last started and last played, whether it is
         # playing, and its last known volume. Seeded from the table after a restart.
         self.memory = {}
+        self.names = {}  # what each device calls itself: {(user, device): name}
         self.active_seen = {}   # user -> active device id last computed, for the log
         self.hub = DeviceHub(self)
         self.prune()
@@ -247,6 +248,14 @@ class Devices:
                                   else bool(row["shuffle"]),
                                   "repeat": row.get("repeat")}
         return devices[device_id]
+
+    def named(self, user_id, info):
+        """A device says what it is called (in every request it makes). Jellyfin keeps the
+        name a device signed in with, so a device renamed in its app would never show its
+        new name: the device's own word is used instead."""
+        if info.get("device_id") and info.get("name"):
+            self.names[(key(user_id), info["device_id"])] = info["name"]
+        return info.get("device_id")
 
     # ------------------------------------------------------------------ FM listeners
 
@@ -288,6 +297,7 @@ class Devices:
                                   (identity.user_id, device["device_id"])).fetchone()
             started = kind == "start" or (previous is not None and bool(previous["paused"]))
             memory = self.recall(identity.user_id, device["device_id"], previous)
+            self.named(identity.user_id, device)
             if not paused and (started or not memory["playing"] or not memory["started"]):
                 memory["started"] = now
             if not paused or memory["playing"]:
@@ -452,7 +462,9 @@ class Devices:
             times[device_id] = memory
             entry = {
                 "device_id": device_id, "session_id": session["Id"],
-                "name": session.get("DeviceName") or device_id, "client": session.get("Client"),
+                "name": self.names.get((key(identity.user_id), device_id))
+                or session.get("DeviceName") or device_id,
+                "client": session.get("Client"),
                 "online": True, "controllable": controllable, "current": False, "active": False,
                 "last_seen": jellyfin_time(session.get("LastActivityDate")),
                 "now_playing": None, "resume": None,
@@ -492,7 +504,9 @@ class Devices:
             memory = self.recall(identity.user_id, row["device_id"], row)
             devices.append({
                 "device_id": row["device_id"], "session_id": None,
-                "name": row["name"] or row["device_id"], "client": row["client"],
+                "name": self.names.get((key(identity.user_id), row["device_id"]))
+                or row["name"] or row["device_id"],
+                "client": row["client"],
                 "online": False, "controllable": False, "current": False, "active": False,
                 "last_seen": row["updated"], "now_playing": None, "resume": resume,
                 "volume": None, "muted": False,

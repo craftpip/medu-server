@@ -942,3 +942,12 @@ async def test_changing_what_it_plays_does_not_hand_the_music_to_a_paused_device
                           session("s-phone", "phone")]
         data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
         assert data["active_device_id"] == "phone"   # not the desk, in the gap
+
+
+async def test_a_device_renamed_in_its_app_shows_its_new_name(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        # Jellyfin still has the name the device signed in with.
+        world.sessions = [session("s-desk", "desk", item="one")]
+        data = (await client.get("/backend/v1/devices",
+                                 headers=auth("desk", name="Study"))).json()
+        assert [d["name"] for d in data["devices"]] == ["Study"]

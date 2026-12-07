@@ -354,7 +354,8 @@ class Breaks:
         all of them; their links' audio too."""
         where, args = "station_id=?", [station_id]
         if after is not None:
-            where += " AND start>?"
+            # What plays over the station isn't part of the plan: it stays.
+            where += " AND start>? AND kind!='over'"
             args.append(after)
         if before is not None:
             where += " AND start+seconds<?"
@@ -366,7 +367,7 @@ class Breaks:
             task = self.tasks.pop(row[0], None)
             if task:
                 task.cancel()
-            if row[1] == "link" and row[2]:
+            if row[2] and (row[1] == "link" or (row[1] == "over" and row[2].startswith("links/"))):
                 (self.audio_dir / row[2]).unlink(missing_ok=True)
         db.execute(f"DELETE FROM fm_breaks WHERE {where}", args)
 
@@ -431,6 +432,48 @@ class Breaks:
         if seconds < 1:
             raise HTTPException(502, "That couldn't be spoken: try again.")
         return {"id": break_id, "seconds": seconds, "text": text, "path": path}
+
+    async def speak_plain(self, station, text):
+        """Words for the hosts to say with no music of their own, to play over what is on
+        air: what `air_words` takes."""
+        from .rj import encode
+        break_id = uuid.uuid4().hex
+        path = f"links/{break_id}.mp3"
+        pcm = await self.words(station, text)
+        (self.audio_dir / "links").mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(encode, self.ai.ffmpeg, pcm, self.audio_dir / path)
+        seconds = round(await asyncio.to_thread(
+            duration_of, self.ai.ffmpeg, self.audio_dir / path), 3)
+        if seconds < 0.5:
+            raise HTTPException(502, "That couldn't be spoken: try again.")
+        return {"id": break_id, "seconds": seconds, "text": text, "path": path}
+
+    def air_over(self, db, station_id, break_id, start, duck, name):
+        """A break made ready to air (`air_ad`, `air_jingle`, `air_words`) is played over
+        the station instead, from `start`, the station's own sound at `duck` (0 to 1) of
+        its level meanwhile. It is no part of the schedule."""
+        row = db.execute("SELECT kind, data FROM fm_breaks WHERE id=?", (break_id,)).fetchone()
+        data = {**json.loads(row[1]), "duck": duck, "was": row[0], "title": name}
+        db.execute("UPDATE fm_breaks SET kind='over', start=?, data=? WHERE id=?",
+                   (start, json.dumps(data), break_id))
+
+    def overs(self, station_id, now, db=None):
+        """What plays over the station now or soon: [{id, start (ms), seconds, duck,
+        name}], for the apps to play on top of what is on air."""
+        query = ("SELECT id, start, seconds, data, text FROM fm_breaks WHERE station_id=? "
+                 "AND kind='over' AND start+seconds>? ORDER BY start")
+        if db is None:
+            with self.catalogue.db() as own:
+                rows = own.execute(query, (station_id, now)).fetchall()
+        else:
+            rows = db.execute(query, (station_id, now)).fetchall()
+        out = []
+        for row in rows:
+            data = json.loads(row[3])
+            out.append({"id": row[0], "start": int(row[1] * 1000), "seconds": row[2],
+                        "duck": data.get("duck", 0.3), "name": data.get("title") or "On air",
+                        "text": row[4] or ""})
+        return out
 
     def cast(self, station):
         """The station's lead voice and its hosts' voices by name: (voice, voices, rj)."""

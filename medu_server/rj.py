@@ -632,6 +632,9 @@ class AI:
             queries = ((body.get("params") or {}).get("arguments") or {}).get("queries")
             action = "Search the web"
             detail = ", ".join(queries) if queries else str(params.get("q") or "")
+        # Reading which models a server has is the dashboard looking, not work asked of it.
+        if action == "List its models":
+            return
         self.record(service, action, target, " ".join(detail.split())[:400], status, ms, error)
 
     def record(self, service, action, target, detail, status, ms, error=""):
@@ -648,7 +651,8 @@ class AI:
         with self.catalogue.db() as db:
             rows = db.execute(
                 "SELECT id, at, service, action, target, detail, status, ms, error "
-                "FROM fm_requests WHERE (?='' OR service=?) ORDER BY id DESC LIMIT ?",
+                "FROM fm_requests WHERE (?='' OR service=?) AND action!='List its models' "
+                "ORDER BY id DESC LIMIT ?",
                 (service, service, max(1, min(int(limit), 1000)))).fetchall()
             counts = db.execute("SELECT service, COUNT(*), SUM(error<>'' OR status>=400) "
                                 "FROM fm_requests GROUP BY service ORDER BY service").fetchall()

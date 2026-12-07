@@ -1423,6 +1423,10 @@ async function fmListen(station) {
   audio.currentTime = Math.max(0, (fresh.server_time - fresh.now.start) / 1000);
 }
 // Show the stations whose words hold every word typed, in any order.
+$("fm-sort").value = localStorage.getItem("fm-sort") || "listeners";
+if (!$("fm-sort").value) $("fm-sort").value = "listeners";
+$("fm-sort").addEventListener("change", () => { localStorage.setItem("fm-sort", $("fm-sort").value); if (fmLast) stationsShow(...fmLast); });
+let fmLast = null;
 function fmFilter() {
   const words = $("fm-search").value.toLowerCase().split(/\s+/).filter(Boolean);
   let shown = 0;
@@ -1451,13 +1455,19 @@ async function loadStations() {
 // The list of stations, each card made again only when what it shows changed; the time left
 // of the song on air counts down by itself (stationsTick).
 function stationsShow(settings, live) {
+  fmLast = [settings, live];
   const onAir = Object.fromEntries(live.stations.map(s => [s.id, s]));
   setHidden("fm-empty", settings.stations.length > 0);
   fmStations = settings.stations; fmOnAir = onAir; fmServerTime = settings.server_time;
   setHidden($("fm-search").closest(".fm-search"), settings.stations.length < 2);
   const list = $("fm-stations");
   const old = new Map([...list.children].map(li => [li.dataset.station, li]));
-  place(list, settings.stations.map(station => {
+  // The order: the most listened to first (then up the dial), up the dial, or by name.
+  const order = $("fm-sort").value, dial = s => { const n = parseFloat(s.frequency); return Number.isFinite(n) ? n : Infinity; };
+  const sorted = [...settings.stations].map((s, n) => [s, n]).sort(([a, i], [b, j]) =>
+    (order === "name" ? a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true })
+      : order === "listeners" ? (b.listeners || 0) - (a.listeners || 0) : 0) || dial(a) - dial(b) || i - j).map(([s]) => s);
+  place(list, sorted.map(station => {
     const now = onAir[station.id]?.now;
     const refreshes = fmRefreshLine(station, settings.server_time);
     const failed = station.refresh_error ? `The last refresh, ${fmAgo(settings.server_time - station.refresh_failed)}, couldn't read everything; what it couldn't read kept the songs it had. ${station.refresh_error}` : "";
@@ -1505,6 +1515,7 @@ function stationCard(station, live, refreshes, failed) {
   if (now) actions.append(button("Listen", () => fmListen(station)));
   const open = el("a", "st-open", "Open studio"); open.href = `/backend/fm/${station.id}`;
   actions.append(open);
+  info.append(el("span", `fm-listening${station.listeners ? " on" : ""}`, station.listeners === 1 ? "1 device listening" : `${station.listeners || 0} devices listening`));
   li.append(el("span", "fm-dial", station.frequency || "FM"), info, actions);
   // The whole card opens the station's page.
   li.addEventListener("click", event => { if (!event.target.closest("button, a")) open.click(); });
@@ -2194,7 +2205,18 @@ function deskBuild(station) {
   e.listeners = el("span", "desk-listeners");
   const head = el("div", "desk-head"); head.append(el("span", "studio-live", "On air"), e.listeners);
   e.next = el("p", "faint small desk-next");
-  now.append(head, e.title, e.artist, e.bar, times, e.next, choice("Skip to the next", "Ends what is on air and moves on", () => deskAct({ action: "skip" }), "dark"));
+  now.append(head, e.title, e.artist, e.bar, times, e.next, choice("End it in a minute", "The next minute is settled: what is on air ends a minute from now", () => deskAct({ action: "skip" })));
+
+  // Over what is on air: how far the station comes down under it, and what is over it now.
+  const over = card("desk-over", "Play over the station", "Nothing on the schedule changes within the next minute. To be heard right away, play it over what is on air: it starts in 5 seconds on every device, and the station carries on underneath.");
+  desk.duck = Math.max(0, Math.min(100, Number(localStorage.getItem("fm-duck") ?? 30) || 0));
+  const level = el("label", "desk-level"); e.duck = el("input"); e.duck.type = "range"; e.duck.min = 0; e.duck.max = 100; e.duck.step = 5; e.duck.value = desk.duck;
+  e.duckSays = el("b", "");
+  const duckShow = () => { desk.duck = Number(e.duck.value); localStorage.setItem("fm-duck", desk.duck); e.duckSays.textContent = desk.duck === 0 ? "Silent" : desk.duck === 100 ? "Full volume" : `${desk.duck}%`; };
+  e.duck.addEventListener("input", duckShow); duckShow();
+  level.append(el("span", "", "The station's volume underneath"), e.duckSays, e.duck);
+  e.overNow = el("p", "desk-over-now"); e.overNow.hidden = true;
+  over.append(level, e.overNow);
 
   // The microphone.
   const mic = card("desk-mic", "Microphone", station.rj?.enabled ? "Type it and the hosts say it, word for word." : "This station has no RJ yet: set one up under Hosts & show.");
@@ -2214,14 +2236,13 @@ function deskBuild(station) {
       const text = e.text.value.trim();
       if (!text) { e.text.focus(); throw new Error("Type what to say first."); }
       e.micState.replaceChildren(progressLine(null, "The hosts are saying it"));
-      try { await deskAct({ action: "play", what: "say", text, when }); e.text.value = ""; notice(when === "next" ? "It plays when this song ends." : "On air in a few seconds."); }
+      try { await deskAct(when === "over" ? { action: "over", what: "say", text, duck: desk.duck } : { action: "play", what: "say", text }); e.text.value = ""; notice(when === "next" ? "It is on the schedule." : "On air over the station in 5 seconds."); }
       finally { e.micState.replaceChildren(); }
     };
     e.micState = el("div", "");
     const row = el("div", "desk-choices");
-    row.append(choice("Over the song", "The song dips under the hosts, then carries on", say("over"), "dark"),
-      choice("After this song", "Waits for the song to end", say("next")),
-      choice("Cut in now", "Stops the song and says it", say("now")));
+    row.append(choice("Say it over the station", "In 5 seconds: what is on air dips under the hosts and carries on", say("over"), "dark"),
+      choice("Put it on the schedule", "At the first place after the next minute, with the station's music", say("next")));
     mic.append(e.text, e.micState, row);
   }
 
@@ -2239,7 +2260,7 @@ function deskBuild(station) {
   e.search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(deskSongs, 300); });
   play.append(tabs, e.search, e.list);
 
-  const left = el("div", "desk"); left.append(now, mic, play);
+  const left = el("div", "desk"); left.append(now, over, mic, play);
   e.summary = el("p", "small dim"); e.rundown = el("ol", "rundown");
   const right = el("div", "desk-schedule"); right.append(e.summary, e.rundown);
   box.replaceChildren(left, right);
@@ -2254,7 +2275,9 @@ function deskRow(title, note, hearIt, ref) {
   const row = el("div", "studio-pick");
   row.append(el("span", "", title), el("span", "faint small", note || ""));
   row.append(hearIt ? button("Hear", hearIt) : el("span", ""));
-  row.append(button("Next", () => deskAct({ action: "play", ...ref, when: "next" })), button("Now", () => deskAct({ action: "play", ...ref, when: "now" })));
+  const next = button("Next", async () => { await deskAct({ action: "play", ...ref }); notice("It is on the schedule, after the next minute."); });
+  // A song is part of the schedule: only an ad, news, a jingle or words go over the station.
+  row.append(ref.what === "song" ? el("span", "") : button("Over", async () => { await deskAct({ action: "over", ...ref, duck: desk.duck }); notice("On air over the station in 5 seconds."); }), next);
   return row;
 }
 function deskPlay() {
@@ -2262,7 +2285,7 @@ function deskPlay() {
   const e = desk.els, station = desk.station;
   for (const t of e.tabs.children) t.setAttribute("aria-selected", String(t.dataset.tab === desk.tab));
   e.search.hidden = desk.tab !== "song";
-  if (desk.tab === "song") { if (desk.playSig !== "song") { desk.playSig = "song"; e.list.replaceChildren(el("p", "faint small", "Search your library, then play a song next or now.")); deskSongs(); } return; }
+  if (desk.tab === "song") { if (desk.playSig !== "song") { desk.playSig = "song"; e.list.replaceChildren(el("p", "faint small", "Search your library, then put a song on the schedule.")); deskSongs(); } return; }
   if (desk.tab === "spots") {
     const ready = fmAdList.filter(a => a.takes?.length);
     const sig = "spots" + JSON.stringify(ready.map(a => [a.id, a.name, a.length]));
@@ -2299,7 +2322,7 @@ function deskSchedule() {
   const at = ms => new Date(ms + desk.shift).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const songs = entries.filter(e => e.type === "song").length, links = entries.filter(e => e.type === "link").length, ads = entries.filter(e => e.type === "ad").length;
   const end = entries.length ? entries.at(-1).start + entries.at(-1).seconds * 1000 : plan.server_time;
-  els.summary.textContent = `Planned until ${at(end)}: ${songs} songs, ${links} RJ links, ${ads} ads and jingles. Links are written and spoken about 20 minutes before they air, while someone is listening.`;
+  els.summary.textContent = `Planned until ${at(end)}: ${songs} songs, ${links} RJ links, ${ads} ads and jingles. Links are written and spoken about 20 minutes before they air, while someone is listening. What plays within the next minute is settled and can't be changed.`;
   const controls = (entry, n) => {
     const box = el("span", "rd-ctl");
     const ref = { item: entry.id, start: entry.start };
@@ -2365,7 +2388,14 @@ function deskTick() {
   for (const row of els.rundown.querySelectorAll("[data-start]")) {
     const on = now >= Number(row.dataset.start) && now < Number(row.dataset.end);
     row.classList.toggle("now", on); row.classList.toggle("done", now >= Number(row.dataset.end));
+    // Settled: it starts within the minute.
+    row.classList.toggle("locked", !on && Number(row.dataset.start) < now + (plan.lock_seconds || 60) * 1000 && now < Number(row.dataset.end));
   }
+  // What is playing over the station, or about to.
+  const playing = (plan.over || []).find(o => now < o.start + o.seconds * 1000);
+  els.overNow.hidden = !playing;
+  if (playing) els.overNow.textContent = now < playing.start ? `${playing.name} goes over the station in ${Math.ceil((playing.start - now) / 1000)} s, the station at ${Math.round(playing.duck * 100)}%.`
+    : `${playing.name} is playing over the station (${clock((playing.start + playing.seconds * 1000 - now) / 1000)} left), the station at ${Math.round(playing.duck * 100)}%.`;
 }
 setInterval(deskTick, 1000);
 

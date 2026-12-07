@@ -322,7 +322,7 @@ async def test_stations_of_artists_genres_and_albums(tmp_path):
         assert len(listing["stations"]) == 4
         for station in [heard] + listing["stations"]:
             assert set(station) == {"id", "name", "frequency", "description", "source", "order",
-                                    "library_id", "songs", "seconds", "now", "next",
+                                    "library_id", "songs", "seconds", "now", "next", "over",
                                     "server_time"}
             assert "ar1" not in json.dumps(station) and "AR1" not in json.dumps(station)
         assert (await client.get("/backend/v1/admin/fm", headers=BOB)).status_code == 403

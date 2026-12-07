@@ -424,7 +424,7 @@
           <div class="tile-actions"><button type="submit" id="fm-save" class="primary">Put on air</button><button type="button" id="fm-cancel" class="ghost">Cancel</button></div>
         </form>
         <div id="fm-empty" class="empty" hidden><svg aria-hidden="true"><use href="#i-radio"/></svg><p>No stations yet. Make one from a sound, playlists, artists, genres, albums or single songs, or any mix of them.</p></div>
-        <label class="fm-search"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="fm-search" type="search" placeholder="Find a station: name, frequency, song, artist" autocomplete="off" aria-label="Find a station"></label>
+        <label class="fm-search"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="fm-search" type="search" placeholder="Find a station: name, frequency, song, artist" autocomplete="off" aria-label="Find a station"><select id="fm-sort" aria-label="Order the stations"><option value="listeners">Most listeners first</option><option value="frequency">By frequency</option><option value="name">A to Z</option></select></label>
         <p id="fm-none" class="dim small" hidden>No station matches.</p>
         <ol id="fm-stations" class="fm-stations"></ol>
       </section>

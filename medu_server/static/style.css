@@ -502,6 +502,9 @@ button.busy:disabled { opacity: 1; }
 .fm-search[hidden] { display: none; }
 .fm-search svg { width: 18px; height: 18px; flex: none; color: var(--muted, currentColor); opacity: .7; }
 .fm-search input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 12px 0; font: inherit; color: inherit; outline: none; }
+.fm-search select { flex: none; width: auto; border: 0; border-left: 1px solid var(--border); border-radius: 0; background: transparent; padding: 8px 4px 8px 12px; font: inherit; font-size: 14px; color: inherit; }
+.fm-listening { display: inline-block; margin-top: 6px; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--hover); }
+.fm-listening.on { background: var(--accent); color: var(--accent-contrast, #fff); }
 .fm-station[hidden] { display: none; }
 .fm-stations { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
 .fm-station { display: grid; grid-template-columns: auto 1fr auto; gap: 16px; align-items: center; padding: 18px 20px; background: var(--panel); border: 1px solid var(--border); border-radius: 18px; }
@@ -709,6 +712,14 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .desk-times { display: flex; justify-content: space-between; font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; margin-top: -6px; }
 .desk-next { margin: 0 !important; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .desk-choices { display: grid; gap: 8px; }
+.desk-over { display: grid; gap: 8px; }
+.desk-level { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: center; font-size: 14px; }
+.desk-level input[type=range] { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); }
+.desk-level b { font-variant-numeric: tabular-nums; }
+.desk-over-now { margin: 0; padding: 8px 12px; border-radius: 10px; background: var(--hover); font-size: 14px; }
+.desk-over-now[hidden] { display: none; }
+.locked > .rd-ctl, .locked > .rd-row > .rd-ctl { visibility: hidden; }
+.locked > .rd-time::after, .locked > .rd-row > .rd-time::after { content: "settled"; display: block; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; opacity: .6; }
 .desk-choice { display: grid; gap: 1px; text-align: left; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--border2); background: transparent; color: var(--text); cursor: pointer; width: 100%; justify-items: start; }
 .desk-choice b { font-size: 14px; }
 .desk-choice span { font-size: 12.5px; color: var(--dim); font-weight: 400; }

@@ -686,41 +686,57 @@ async def test_the_studio_runs_a_station_by_hand_and_listeners_follow(tmp_path):
         before = (await client.get(f"/backend/v1/admin/fm/{sid}/rundown",
                                    headers=ADMIN)).json()
         assert before["listeners"] == 1
+        assert before["lock_seconds"] == 60
+        song = before["entries"][0]
+        left = (song["start"] + song["seconds"] * 1000 - before["server_time"]) / 1000
+        assert left > 90  # the song on air goes on past the minute
         # An ad next: right after the song on air, everything after it later.
         after = await act(action="play", what="ad", ref=ad["id"])
         entries = after["entries"]
-        assert entries[0]["id"] == before["entries"][0]["id"]
+        assert entries[0]["id"] == song["id"] and entries[0]["locked"]
         assert entries[1]["type"] == "ad" and entries[1]["title"] == "Spice Garden"
+        assert not entries[1]["locked"]
         assert entries[2]["id"] == before["entries"][1]["id"] and back_to_back(entries)
-        assert memory["tune"]["station_id"] == sid  # the listener is told to tune in again
+        assert memory["tune"]["station_id"] == sid  # the listener is told to read it again
         first = memory["tune"]["request"]
-        # Skip: the song on air ends in a moment (time for devices to hear of it), then
-        # the ad is on air.
+        # Nothing changes at once: "now" is refused, and skip ends the song a minute on.
+        refused = await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN, json={
+            "action": "play", "what": "ad", "ref": ad["id"], "when": "now"})
+        assert refused.status_code == 422
         after = await act(action="skip")
         assert after["entries"][1]["type"] == "ad"
-        assert 3000 < after["entries"][1]["start"] - after["server_time"] < 4500
+        assert 58000 < after["entries"][1]["start"] - after["server_time"] < 60500
         assert memory["tune"]["request"] != first
-        app.state.fm.clock = lambda real=app.state.fm.clock: real() + 5
-        listener = (await client.get(f"/backend/v1/fm/{sid}")).json()
-        assert listener["now"]["item"]["Name"] == "Spice Garden"
-        # Words for the hosts, next: spoken as given.
+        # Within the minute the ad is settled: it can't be removed or moved, and what is
+        # put on next goes after it.
+        app.state.fm.clock = lambda real=app.state.fm.clock: real() + 10
+        settled = after["entries"][1]
+        for change in ({"action": "remove"}, {"action": "move", "by": 1}, ):
+            held = await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN, json={
+                **change, "item": settled["id"], "start": settled["start"]})
+            assert held.status_code == 409, held.text
+        assert (await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN,
+                                  json={"action": "skip"})).status_code == 409
+        # Words for the hosts, next: spoken as given, after what is settled.
         after = await act(action="play", what="say", text="Big news, Hit Squad! Free biryani.")
-        said = after["entries"][1]
-        assert said["type"] == "link" and back_to_back(after["entries"])
+        entries = after["entries"]
+        assert entries[1]["id"] == settled["id"] and entries[1]["locked"]
+        free = next(n for n, e in enumerate(entries) if not e["locked"])  # past the minute
+        assert entries[free]["type"] == "link" and back_to_back(entries)
         await app.state.breaks.settle()
         after = (await client.get(f"/backend/v1/admin/fm/{sid}/rundown", headers=ADMIN)).json()
-        assert after["entries"][1]["status"] == "ready"
-        assert after["entries"][1]["text"] == "Big news, Hit Squad! Free biryani."
-        # A song now; then it is moved down and removed.
-        after = await act(action="play", what="song", ref="seed", when="now")
-        assert after["entries"][1]["id"] == "seed"
-        assert after["entries"][1]["start"] - after["server_time"] < 4500
-        later = after["entries"][3]
+        assert after["entries"][free]["status"] == "ready"
+        assert after["entries"][free]["text"] == "Big news, Hit Squad! Free biryani."
+        # A song next; then it is moved down and removed.
+        after = await act(action="play", what="song", ref="seed")
+        assert after["entries"][free]["id"] == "seed"
+        later = after["entries"][free + 2]
         moved = await act(action="move", item=later["id"], start=later["start"], by=1)
-        assert moved["entries"][4]["id"] == later["id"] and back_to_back(moved["entries"])
-        gone = await act(action="remove", item=later["id"], start=moved["entries"][4]["start"])
+        assert moved["entries"][free + 3]["id"] == later["id"] and back_to_back(moved["entries"])
+        gone = await act(action="remove", item=later["id"],
+                         start=moved["entries"][free + 3]["start"])
         assert back_to_back(gone["entries"])
-        assert gone["entries"][4]["id"] != later["id"]
+        assert gone["entries"][free + 3]["id"] != later["id"]
         # What can't be done says so.
         bad = await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN,
                                 json={"action": "remove", "item": "nope"})
@@ -799,45 +815,63 @@ async def test_a_spot_being_made_says_what_it_is_doing(tmp_path):
         assert ad["status"] == "ready" and ad["progress"] is None
 
 
-async def test_the_hosts_talk_over_the_song_on_air_and_it_carries_on(tmp_path):
+async def test_something_is_played_over_what_is_on_air_and_the_schedule_stays(tmp_path):
     async with studio(tmp_path) as (world, app, client):
         lead = await set_up(client)
-        handle = world.handle
-
-        async def with_audio(request):
-            if request.url.path.startswith("/Audio/") and request.url.path.endswith("/stream"):
-                item = world.tracks[request.url.path.split("/")[2]]
-                return httpx.Response(200, content=tone(item["RunTimeTicks"] / 10_000_000))
-            return await handle(request)
-        app.state.jellyfin.client._transport = httpx.MockTransport(with_audio)
         station = await make(client, source="playlist", playlist_id="p1", name="Hit Squad",
                              rj={"enabled": True, "voice_id": lead["id"], "kinds": ["link"],
                                  "every": 6})
         sid = station["id"]
-        app.state.fm.rng.uniform = lambda a, b: 20.0  # on air: 20 seconds into its song
+        memory = app.state.devices.recall("alice", "phone")
+        memory["fm"] = {"id": sid, "name": "Hit Squad", "frequency": ""}
         before = (await client.get(f"/backend/v1/admin/fm/{sid}/rundown", headers=ADMIN)).json()
-        song = before["entries"][0]
+        assert before["over"] == []
         said = await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN, json={
-            "action": "play", "what": "say", "when": "over", "text": "Big news, Hit Squad!"})
+            "action": "over", "what": "say", "text": "Big news, Hit Squad!", "duck": 20})
         assert said.status_code == 200, said.text
-        now, talk, rest = said.json()["entries"][:3]
-        # The song goes on a few seconds more, the hosts talk over it, and its rest follows.
-        assert now["id"] == song["id"] and 25 < now["seconds"] < 35
-        assert talk["type"] == "link" and talk["status"] == "ready" and 3 < talk["seconds"] < 8
-        assert rest["type"] == "song" and rest["title"] == song["title"] and rest["resumed"]
-        assert abs(now["seconds"] + talk["seconds"] + rest["seconds"] - song["seconds"]) < 1.5
-        assert abs(talk["start"] - (now["start"] + now["seconds"] * 1000)) < 5
-        heard = await client.get(f"/Audio/{rest['id']}/universal")
-        assert heard.status_code == 200 and heard.headers["content-type"] == "audio/mpeg"
+        after = said.json()
+        # The schedule is as it was: the words are a thing on top of it.
+        plan = [(e["id"], e["start"], e["seconds"]) for e in before["entries"]]
+        assert [(e["id"], e["start"], e["seconds"]) for e in after["entries"]][:len(plan)] == plan
+        over, = after["over"]
+        assert over["duck"] == 0.2 and over["name"] == "Announcement" and over["seconds"] > 1
+        assert 4000 < over["start"] - after["server_time"] < 5500  # time to load it
+        assert memory["tune"]["station_id"] == sid  # the devices tuned in are told
+        # A listener's app is given it, and its audio like any item's.
         listener = (await client.get(f"/backend/v1/fm/{sid}")).json()
-        assert listener["next"][1]["item"]["MeduFm"]["break"] == "song"
-        # Not over a link or an ad.
-        await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN,
-                          json={"action": "skip"})
-        app.state.fm.clock = lambda real=app.state.fm.clock: real() + 6
+        assert listener["over"] == [{k: over[k] for k in ("id", "start", "seconds", "duck",
+                                                          "name")}]
+        assert listener["now"]["item"]["Id"] == before["entries"][0]["id"]
+        heard = await client.get(f"/Audio/{over['id']}/universal")
+        assert heard.status_code == 200 and heard.headers["content-type"] == "audio/mpeg"
+        # One thing at a time; and when it is over, it is gone from what the apps are told.
         again = await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN, json={
-            "action": "play", "what": "say", "when": "over", "text": "Again!"})
+            "action": "over", "what": "say", "text": "Again!"})
         assert again.status_code == 409, again.text
+        app.state.fm.clock = lambda real=app.state.fm.clock: real() + 60
+        assert (await client.get(f"/backend/v1/fm/{sid}")).json()["over"] == []
+        # The server's clock, for devices to set theirs by.
+        clock = (await client.get("/backend/v1/time")).json()
+        assert abs(clock["time"] - app.state.fm.clock() * 1000) < 1000
+
+
+async def test_two_stations_cannot_share_a_frequency(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        one = await make(client, source="playlist", playlist_id="p1", name="One",
+                         frequency="95.5")
+        body = {"name": "Two", "frequency": "95.50", "source": "playlist", "playlist_id": "p1"}
+        clash = await client.post("/backend/v1/admin/fm", headers=ADMIN, json=body)
+        assert clash.status_code == 409 and "One" in clash.json()["detail"]
+        two = await client.post("/backend/v1/admin/fm", headers=ADMIN,
+                                json={**body, "frequency": "98.3"})
+        assert two.status_code in (200, 201), two.text
+        moved = await client.put(f"/backend/v1/admin/fm/{two.json()['id']}", headers=ADMIN,
+                                 json={**body, "frequency": "95.5"})
+        assert moved.status_code == 409
+        # Its own frequency is no clash, and stations without one are fine together.
+        same = await client.put(f"/backend/v1/admin/fm/{one['id']}", headers=ADMIN, json={
+            **body, "name": "One again", "frequency": "95.5"})
+        assert same.status_code == 200, same.text
 
 
 async def test_every_request_to_the_ai_services_is_kept_in_a_history(tmp_path):

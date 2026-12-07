@@ -265,7 +265,10 @@ def this_device(request):
 @router.get("/v1/devices")
 async def devices(request: Request):
     """Your devices: what each is playing, or what it last played if it went offline."""
-    return await request.app.state.devices.overview(await who(request), this_device(request))
+    identity = await who(request)
+    return await request.app.state.devices.overview(
+        identity, request.app.state.devices.named(identity.user_id,
+                                                  client_info(request.headers)))
 
 
 @router.websocket("/v1/devices/socket")
@@ -278,7 +281,8 @@ async def devices_socket(websocket: WebSocket):
         return
     await websocket.accept()
     await websocket.app.state.devices.hub.serve(
-        websocket, identity, client_info(websocket.headers).get("device_id"))
+        websocket, identity, websocket.app.state.devices.named(
+            identity.user_id, client_info(websocket.headers)))
 
 
 @router.websocket("/v1/dashboard/socket")
@@ -1231,6 +1235,14 @@ async def fm_ad_audio(request: Request, ad_id: str = AD_ID):
     return FileResponse(request.app.state.breaks.ad_audio(ad_id), media_type="audio/mpeg")
 
 
+@router.get("/v1/time")
+async def server_time(request: Request):
+    """The server's clock, `{"time": ms}`: asked a few times in a row, a device works out
+    how far its own clock is off (the answer with the shortest round trip is the truest),
+    so every device plays a station at the same moment."""
+    return {"time": int(request.app.state.fm.clock() * 1000)}
+
+
 @router.get("/v1/fm")
 async def fm_stations(request: Request):
     """The FM stations you can hear, each with what's on air: `{"stations": [{id, name,
@@ -1325,23 +1337,26 @@ async def fm_socket(websocket: WebSocket, station_id: str):
 
 
 class StudioAction(Input):
-    action: Literal["skip", "remove", "move", "play"]
+    action: Literal["skip", "remove", "move", "play", "over"]
     item: str | None = Field(None, max_length=64)
     start: int | None = None
     by: int = Field(0, ge=-50, le=50)
     what: Literal["ad", "jingle", "song", "say"] | None = None
     ref: str | None = Field(None, max_length=64)
     text: str = Field("", max_length=2000)
-    when: Literal["next", "now", "over"] = "next"
+    when: Literal["next"] = "next"
+    duck: int = Field(30, ge=0, le=100)  # the station's level under what plays over it, %
 
 
 @router.post("/v1/admin/fm/{station_id}/studio")
 async def fm_studio(request: Request, body: StudioAction, station_id: str = FM_ID):
-    """Run the station by hand, live. `skip` ends the item on air now; `remove` takes an
-    upcoming entry (`item`, `start`) off; `move` moves it `by` places; `play` puts an
-    `ad` (`ref` its id), a `jingle`, a `song` (`ref` its Jellyfin id) or words for the hosts
-    to `say` (`text`) on air `next` or `now`. Everyone tuned in follows within a couple
-    of seconds. Returns the new rundown."""
+    """Run the station by hand, live. What plays within the next minute can't be changed.
+    `skip` ends the item on air a minute from now; `remove` takes an upcoming entry (`item`,
+    `start`) off; `move` moves it `by` places; `play` puts an `ad` (`ref` its id), a
+    `jingle`, a `song` (`ref` its Jellyfin id) or words for the hosts to `say` (`text`) at
+    the first place past the minute; `over` plays an `ad`, a `jingle` or words to `say` over
+    what is on air a few seconds from now, the station at `duck` percent of its level
+    underneath. Everyone tuned in follows. Returns the new rundown."""
     return await request.app.state.fm.studio(
         await who(request, admin=True), station_id, **body.model_dump())
 
