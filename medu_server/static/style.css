@@ -757,6 +757,8 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .voice-steps { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
 .voice-take { display: grid; gap: 12px; margin-top: 16px; padding: 16px; border-radius: 14px; background: var(--raised); }
 .voice-take p { margin: 0; }
+.voice-history-head { margin: 18px 0 8px; }
+#voice-takes li.chosen { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
 .voice-take audio { width: 100%; }
 .voice-say { display: flex; gap: 10px; }
 .voice-say input { flex: 1; min-width: 0; }

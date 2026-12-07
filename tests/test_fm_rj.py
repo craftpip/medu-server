@@ -986,3 +986,35 @@ async def test_a_station_mixes_one_thing_into_the_next_as_it_is_set_to(tmp_path)
         plain = await make(client, source="playlist", playlist_id="p1", name="Plain")
         heard = (await client.get(f"/backend/v1/fm/{plain['id']}")).json()
         assert all("fade" not in e for e in [heard["now"], *heard["next"]])
+
+
+async def test_takes_of_a_voice_are_kept_to_choose_between(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        made = []
+        for n in range(3):
+            take = await client.post("/backend/v1/admin/fm/voices/take", headers=ADMIN, json={
+                "description": f"A warm radio voice, take number {n}", "engine": "qwen",
+                "language": "English"})
+            assert take.status_code == 201, take.text
+            made.append(take.json()["id"])
+        listed = (await client.get("/backend/v1/admin/fm/voices/takes", headers=ADMIN)).json()
+        assert listed["kept"] == 30 and {t["id"] for t in listed["takes"]} == set(made)
+        # An earlier one is chosen and saved; the others are still there to go back to.
+        kept = await client.post("/backend/v1/admin/fm/voices/keep", headers=ADMIN,
+                                 json={"take": made[0], "name": "Dev"})
+        assert kept.status_code == 200
+        left = (await client.get("/backend/v1/admin/fm/voices/takes", headers=ADMIN)).json()
+        assert {t["id"] for t in left["takes"]} == set(made[1:])
+        assert (await client.get(f"/backend/v1/admin/fm/voices/{made[1]}/audio",
+                                 headers=ADMIN)).status_code == 200
+        # Saved over an existing voice, the take itself stays among the takes.
+        over = await client.post("/backend/v1/admin/fm/voices/keep", headers=ADMIN,
+                                 json={"take": made[1], "name": "Dev", "into": made[0]})
+        assert over.status_code == 200 and over.json()["id"] == made[0]
+        left = (await client.get("/backend/v1/admin/fm/voices/takes", headers=ADMIN)).json()
+        assert {t["id"] for t in left["takes"]} == set(made[1:])
+        gone = await client.delete(f"/backend/v1/admin/fm/voices/takes/{made[2]}", headers=ADMIN)
+        assert gone.status_code == 204
+        assert (await client.delete(f"/backend/v1/admin/fm/voices/takes/{made[0]}",
+                                    headers=ADMIN)).status_code == 404  # a voice, not a take

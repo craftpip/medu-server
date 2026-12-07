@@ -210,7 +210,11 @@
             <p class="small"><b id="voice-take-title">Your take</b> <span class="faint">not saved yet</span></p>
             <audio id="voice-audio" controls></audio>
             <div class="voice-say"><input id="voice-line" maxlength="400" placeholder="Type a line to hear them say it" aria-label="A line to hear"><button type="button" id="voice-say">Say it</button></div>
-            <div class="voice-steps"><button type="button" id="voice-save" class="primary">Save voice</button><span class="faint small">Not happy? Change the description and generate again.</span></div>
+            <div class="voice-steps"><button type="button" id="voice-save" class="primary">Save voice</button><span class="faint small">Not happy? Change the description and generate again. Every take is kept below to choose from.</span></div>
+          </div>
+          <div id="voice-history" hidden>
+            <p class="small voice-history-head"><b>Your takes</b> <span class="faint" id="voice-history-note"></span></p>
+            <ul id="voice-takes" class="fm-voices"></ul>
           </div>
           <div id="voice-rename" class="voice-steps" hidden><button type="button" id="voice-save-name">Save the name only</button></div>
         </section>

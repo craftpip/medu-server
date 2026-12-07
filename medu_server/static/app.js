@@ -1817,7 +1817,7 @@ async function voiceClone() {
   const response = await fetch(`/backend/v1/admin/fm/voices/clone?${query}`, { method: "POST", body: file, headers: { Authorization: authorization(), "Content-Type": "application/octet-stream" } });
   if (!response.ok) { setText("voice-state", "That didn't work."); throw new Error((await response.json().catch(() => ({}))).detail || "The recording couldn't be used."); }
   voiceTake = await response.json();
-  $("voice-take").hidden = false; setText("voice-take-title", "Your recording, as the voice");
+  $("voice-take").hidden = false; setText("voice-take-title", "Your recording, as the voice"); voiceTakes();
   setText("voice-state", "Now type a line below and press Say it to hear the clone speak. Save when it sounds right.");
   await voicePlay(`/backend/v1/admin/fm/voices/${voiceTake.id}/audio?t=${Date.now()}`);
   $("voice-line").focus();
@@ -1832,11 +1832,38 @@ function voiceShop(voice) {
   $("voice-take").hidden = true; $("voice-rename").hidden = !voice;
   $("voice-save").textContent = voice ? `Save as ${voice.name}'s new voice` : "Save voice";
   $("voice-state").textContent = voice ? "Generate to hear the change. The voice on air stays as it is until you save." : "Takes from a few seconds to two minutes.";
-  voiceMode("design"); $("voice-file").value = ""; $("voice-said").value = "";
+  voiceMode("design"); voiceTakes(); $("voice-file").value = ""; $("voice-said").value = "";
   if (voice) setText("voice-state", "Generate to hear the change. The voice on air stays as it is until you save.");
   if (voice?.engine) { $("voice-engine").value = voice.engine; setText("voice-engine-about", fmAI?.engines?.[voice.engine]?.about || ""); }
   $("voice-shop").scrollIntoView({ behavior: "smooth", block: "start" });
   (voice ? $("voice-description") : $("voice-name")).focus();
+}
+// Every take generated is kept (the last 30), to hear again and choose between.
+async function voiceTakes() {
+  let data;
+  try { data = await api("/backend/v1/admin/fm/voices/takes"); } catch { return; }
+  setHidden("voice-history", !data.takes.length);
+  setText("voice-history-note", `${data.takes.length} kept, newest first. The last ${data.kept} are kept; the oldest go after that.`);
+  $("voice-takes").replaceChildren(...data.takes.map(take => {
+    const li = el("li", take.id === voiceTake?.id ? "chosen" : "");
+    const info = el("div"), when = new Date(take.created);
+    const made = `${when.toLocaleDateString([], { day: "numeric", month: "short" })}, ${when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    info.append(el("b", "", `${take.cloned ? "Cloned" : "Designed"} · ${made}`),
+      el("span", "faint small", ` ${fmAI?.engines?.[take.engine]?.label || take.engine} · ${take.language}`),
+      el("p", "faint small", take.cloned ? (take.text ? `Recording: "${take.text}"` : "From a recording") : take.description || ""));
+    const actions = el("div", "row-actions");
+    actions.append(button(take.id === voiceTake?.id ? "Chosen" : "Listen & choose", async () => {
+      voiceTake = take; $("voice-take").hidden = false; setText("voice-take-title", `Take from ${made}`);
+      voiceTakes();
+      await voicePlay(`/backend/v1/admin/fm/voices/${take.id}/audio?t=${Date.now()}`);
+    }), button("Delete", async () => {
+      await api(`/backend/v1/admin/fm/voices/takes/${take.id}`, { method: "DELETE" });
+      if (voiceTake?.id === take.id) { voiceTake = null; $("voice-take").hidden = true; }
+      voiceTakes();
+    }));
+    li.append(info, actions);
+    return li;
+  }));
 }
 function voiceShopClose() { $("voice-shop").hidden = true; voiceEdit = voiceTake = null; $("voice-audio").removeAttribute("src"); }
 async function voicePlay(path, options) {
@@ -1857,7 +1884,7 @@ $("voice-generate").addEventListener("click", event => action(event.currentTarge
   const tick = setInterval(() => { $("voice-state").textContent = `Designing the voice… ${Math.round((Date.now() - started) / 1000)} s`; }, 500);
   try {
     voiceTake = await api("/backend/v1/admin/fm/voices/take", { method: "POST", body: JSON.stringify({ description, engine: $("voice-engine").value, language: $("voice-language").value, ...(text ? { text } : {}) }) });
-    $("voice-take").hidden = false; $("voice-generate").textContent = "Generate again";
+    $("voice-take").hidden = false; $("voice-generate").textContent = "Generate again"; voiceTakes();
     $("voice-state").textContent = "Listen below. Change the description and generate again until you like it.";
     await voicePlay(`/backend/v1/admin/fm/voices/${voiceTake.id}/audio?t=${Date.now()}`);
   } catch (error) { $("voice-state").textContent = "That didn't work."; throw error; }

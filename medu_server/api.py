@@ -799,16 +799,44 @@ class VoiceLine(Input):
     text: str = Field(min_length=2, max_length=400)
 
 
-def drop_takes(ai, keep=None):
-    for voice in ai.settings()["voices"]:
-        if voice.get("draft") and voice["id"] != keep:
-            ai.delete_voice(voice["id"])
+TAKES_KEPT = 30
+
+
+def drop_takes(ai, room=1):
+    """Takes are kept, the newest `TAKES_KEPT` of them, to choose between: the oldest go
+    to leave `room` for new ones."""
+    takes = sorted((v for v in ai.settings()["voices"] if v.get("draft")),
+                   key=lambda v: v.get("created") or 0)
+    for voice in takes[:max(0, len(takes) + room - TAKES_KEPT)]:
+        ai.delete_voice(voice["id"])
+
+
+@router.get("/v1/admin/fm/voices/takes")
+async def fm_voice_takes(request: Request):
+    """The takes generated and not saved, newest first (the last 30 are kept): each can be
+    heard at `/v1/admin/fm/voices/{id}/audio` and kept with `/voices/keep`."""
+    await who(request, admin=True)
+    ai = request.app.state.ai
+    takes = [v for v in ai.settings()["voices"] if v.get("draft") and v.get("ready")]
+    takes.sort(key=lambda v: v.get("created") or 0, reverse=True)
+    return {"takes": [{**ai._voice_out(v), "language": v.get("language") or "English"}
+                      for v in takes], "kept": TAKES_KEPT}
+
+
+@router.delete("/v1/admin/fm/voices/takes/{voice_id}", status_code=204)
+async def fm_voice_take_delete(request: Request, voice_id: str = VOICE_ID):
+    await who(request, admin=True)
+    ai = request.app.state.ai
+    take = ai.voice(voice_id)
+    if not take or not take.get("draft"):
+        raise HTTPException(404, "No such take")
+    ai.delete_voice(voice_id)
 
 
 @router.post("/v1/admin/fm/voices/take", status_code=201)
 async def fm_voice_take(request: Request, body: VoiceTake):
     """Design a take of a voice to listen to; nothing is kept until it is saved with
-    `/voices/keep`. Each new take replaces the last. Its sample is at
+    `/voices/keep`. Earlier takes stay (see `/voices/takes`). Its sample is at
     `/v1/admin/fm/voices/{id}/audio`."""
     await who(request, admin=True)
     ai = request.app.state.ai
@@ -851,12 +879,12 @@ async def fm_voice_keep(request: Request, body: VoiceKeep):
         old = ai.voice(body.into)
         if not old or old.get("draft"):
             raise HTTPException(404, "No such voice")
+        # A copy: the take stays among the takes, to go back to.
         folder = ai.audio_dir / "voices"
-        (folder / f"{take['id']}.mp3").replace(folder / f"{old['id']}.mp3")
+        shutil.copyfile(folder / f"{take['id']}.mp3", folder / f"{old['id']}.mp3")
         kept = {**take, "id": old["id"], "created": old.get("created"),
                 "cast": old.get("cast", ""), "name": body.name, "draft": False}
         ai._put_voice(kept)
-        drop_takes(ai)
     else:
         kept = {**take, "name": body.name, "draft": False}
         ai._put_voice(kept)
