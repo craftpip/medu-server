@@ -577,6 +577,14 @@ class Source(Input):
         return {"type": self.type, "ids": list(dict.fromkeys(self.ids))}
 
 
+BED_CHOICE = r"^([a-z0-9_-]{0,40}|track:[a-z0-9_-]{1,40}/[^/\\\x00]{1,150})$"
+
+
+class LinkMix(Input):
+    over: int = Field(default=0, ge=0, le=15)
+    under: int = Field(default=35, ge=5, le=100)
+
+
 class CoHost(Input):
     """Another host on air with the RJ: links become a conversation between them."""
     name: str = Field(min_length=1, max_length=60)
@@ -605,7 +613,10 @@ class Jockey(Input):
     music: bool = True
     music_style: str = Field(default="", max_length=500)
     ident_voice_id: str = Field(default="", pattern=r"^[0-9a-f]{0,32}$")
-    bed_mood: str = Field(default="", pattern=r"^[a-z0-9_-]{0,40}$")
+    bed_mood: str = Field(default="", pattern=BED_CHOICE)
+    # Per kind of link: seconds its last words go over the start of the next song, and the
+    # song's level under them (percent). A kind left out is as the station has it.
+    mix: dict[Literal[tuple(LINK_KINDS)], LinkMix] = Field(default_factory=dict)
 
 
 class StationAds(Input):
@@ -1245,6 +1256,9 @@ class Ad(Input):
     voice_id: str = Field(default="", pattern=r"^[0-9a-f]{0,32}$")
     language: Literal[tuple(LANGUAGES)] = "English"
     seconds: int = Field(default=20, ge=10, le=60)
+    # The music under it: "" as the station's hosts have it, "none", a mood of the bed
+    # library, or "track:<mood>/<file>" for one track.
+    music: str = Field(default="", pattern=BED_CHOICE)
     refresh_days: int = Field(default=7, ge=0, le=365)
     every_hours: int | None = Field(default=None, ge=0, le=24 * 90)
     keywords: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
@@ -1588,6 +1602,36 @@ async def fm_jingle_take(request: Request, body: TakeChoice, station_id: str = F
     await who(request, admin=True)
     station_data(request, station_id)
     return request.app.state.breaks.jingle_take(station_id, body.action, body.name)
+
+
+class JingleBody(Input):
+    """A jingle to make: `text` in `voice_id`'s voice (else the station's jingle voice) over
+    the opening of a talk-over track (`music`: "" for the station's mood, a mood,
+    "track:<mood>/<file>", or "none" for the voice alone)."""
+    text: str = Field(min_length=2, max_length=300)
+    voice_id: str = Field(default="", pattern=r"^[0-9a-f]{0,32}$")
+    music: str = Field(default="", pattern=BED_CHOICE)
+
+
+@router.post("/v1/admin/fm/{station_id}/music/jingle", status_code=201)
+async def fm_jingle_make(request: Request, body: JingleBody, station_id: str = FM_ID):
+    """Make one more jingle for the station; its others stay. Returns its music."""
+    await who(request, admin=True)
+    return await request.app.state.breaks.make_jingle(
+        station_id, station_data(request, station_id), body.text.strip(), body.voice_id,
+        body.music)
+
+
+@router.post("/v1/admin/fm/{station_id}/music/jingle/upload", status_code=201)
+async def fm_jingle_upload(request: Request, station_id: str = FM_ID,
+                           text: str = Query(default="", max_length=300)):
+    """A finished jingle: the audio file as the request body. `text`: what to call it."""
+    await who(request, admin=True)
+    station_data(request, station_id)
+    data = await request.body()
+    if not data or len(data) > 50 * 1024 * 1024:
+        raise HTTPException(422, "Send an audio file of up to 50 MB.")
+    return await request.app.state.breaks.upload_jingle(station_id, data, text.strip())
 
 
 @router.get("/v1/admin/fm/{station_id}/music")

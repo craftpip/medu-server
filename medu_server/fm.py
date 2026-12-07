@@ -675,13 +675,15 @@ class FM:
                         kinds[ad_id] = "ad"
                         add((log[-1][0] + log[-1][2], ad_id, length))
                 if talk and len(since("link")) >= rj["every"]:
-                    link_id, length = breaks.plan_link(
+                    link_id, length, kind = breaks.plan_link(
                         db, station_id, log[-1][0] + log[-1][2], rj, since("link"), song[0],
                         breaks.last_kind(db, station_id))
                     kinds[link_id] = "link"
-                    # The hosts' last words go over the start of the song: it starts sooner.
+                    # The hosts' last words go over the start of the song: it starts sooner,
+                    # by as much as this kind of link is let (else as the station has it).
+                    over = (rj.get("mix") or {}).get(kind, {}).get("over", talk_over)
                     add((log[-1][0] + log[-1][2], link_id,
-                         length - talk_over if talk_over and length >= talk_over + 4 else length))
+                         length - over if over and length >= over + 4 else length))
                 add((log[-1][0] + log[-1][2], song[0], slot_of(song[1], fade)))
             db.executemany("INSERT OR REPLACE INTO fm_log VALUES (?, ?, ?, ?)",
                            [(station_id, *e) for e in added])
@@ -726,22 +728,27 @@ class FM:
         # song's end fades out: under another song fading in, or under the hosts, an ad or a
         # jingle starting at full level (`cut_in`). The hosts' end stays at full level over
         # the start of the song, which plays at `under` of its level until they finish.
-        fade, talk_over = data.get("crossfade") or 0, data.get("talk_over") or 0
-        if fade or talk_over:
+        fade = data.get("crossfade") or 0
+        mix = (data.get("rj") or {}).get("mix") or {}
+        if fade or data.get("talk_over") or any(m.get("over") for m in mix.values()):
             lengths = {key(s[0]): s[1] for s in json.loads(row["songs"])}
             spoken = breaks.link_lengths(station_id) if breaks else {}
+            link_kind = breaks.link_mix(station_id) if breaks else {}
             starts = {int(e[0] * 1000): n for n, e in enumerate(entries)}
             for item in heard[1:]:
                 n = starts[item["start"]]
                 before = entries[n - 1]
                 talk = key(before[1]) in spoken
                 whole = spoken.get(key(before[1])) if talk else lengths.get(key(before[1]))
-                tail = talk_over if talk else fade
-                if not whole or not tail or abs(whole - tail - before[2]) > 0.05:
+                # The hosts' tail is whatever their slot was cut by when it was planned.
+                tail = round(whole - before[2], 3) if talk and whole else fade
+                if not whole or not 0.5 <= tail <= 15.05 or abs(whole - tail - before[2]) > 0.05:
                     continue
                 item["fade"] = float(tail)
                 if talk:
-                    item["under"] = (data.get("talk_under") or 35) / 100
+                    under = mix.get(link_kind.get(key(before[1])), {}).get(
+                        "under", data.get("talk_under") or 35)
+                    item["under"] = under / 100
                 elif breaks and breaks.is_break(entries[n][1]):
                     item["cut_in"] = True
         if not any(key(e[1]) in visible for e in entries if e[1] in songs):

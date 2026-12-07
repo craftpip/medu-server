@@ -516,6 +516,19 @@ def banter_example(names):
             f"{a}: Excuse me?! Okay... coming up next, a big one!")
 
 
+LABEL = r"\**[A-Z][\w'’.-]{0,20}(?: [A-Z][\w'’.-]{0,20})?\**:\s+"
+
+
+def solo(text):
+    """A script written for several hosts ("Zara: … Max: …"), for one voice to read: the
+    speaker names taken off, so they aren't read out. Text that doesn't start as a script
+    is left as it is."""
+    if not re.match(LABEL, text.lstrip()):
+        return text
+    return re.sub(rf"(?m)(^\s*|(?<=[.!?…\"”])\s+){LABEL}", lambda m: " " if m[1].strip() == ""
+                  and m.start() else "", text).strip()
+
+
 def script_lines(text, names):
     """A script for several hosts ("Name: line" a line) as [(name, line)]; a line without a
     known name is the lead host's (the first name)."""
@@ -1329,7 +1342,10 @@ class AI:
                 "announcer or an assistant: react, have fun, talk to the listener.\n"
                 "Example of the form only (never reuse its words): Oh my gosh, that was SO "
                 "good! Did you hear that chorus? Okay, okay... coming up next, a big one!")
-        lines = [f"This break: {LINK_KINDS[kind][1]}",
+        alone = ([f"On air now: {hosts[0]['name'] if hosts else rj.get('name') or 'the host'}, "
+                  "alone. Any other host the brief names is not in today: write for this one "
+                  "voice only, as plain speech with no speaker names."] if len(hosts) < 2 else [])
+        lines = [*alone, f"This break: {LINK_KINDS[kind][1]}",
                  f"The time when this is heard: {time_words(moment or time.localtime())} "
                  "(say the time only if this break is a time check; a greeting for the "
                  "time of day is fine).",
@@ -1351,7 +1367,7 @@ class AI:
         if len(hosts) > 1:  # tidy each line, keeping who says it
             lines = script_lines(text, [h["name"] for h in hosts])
             return "\n".join([f"{who}: {await self.tidy(line, names)}" for who, line in lines])
-        return await self.tidy(text, names)
+        return await self.tidy(solo(text), names)
 
     async def tidy(self, text, names=()):
         """Text the speech engine can read well: one that is shouting, Title Cased or
@@ -1484,7 +1500,7 @@ class AI:
             lines = script_lines(text, list(voices))
             pcm = await self.dialogue(voices, lines, language)
         else:
-            audio = await self.speak(voice, text, language, style)
+            audio = await self.speak(voice, solo(text), language, style)
             pcm = await asyncio.to_thread(decode, self.ffmpeg, audio)
         return await asyncio.to_thread(trimmed, self.ffmpeg, pcm)
 

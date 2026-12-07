@@ -1617,7 +1617,6 @@ async function stationFill(station) {
   // The ads and news it plays, and its talk-over music.
   adStation = null; bedsStation = null; $("fm-spots").hidden = true;
   loadStationAds().catch(error => notice(error.message, true));
-  openStationBeds($("st-beds"), station).catch(error => notice(error.message, true));
 }
 function stationLive() {
   if (!desk || desk.station.id !== stPage.id) deskBuild(stPage.station); else desk.station = stPage.station;
@@ -2131,7 +2130,25 @@ function fmBreaksForm(station) {
   });
   $("rj-music").checked = rj.music !== false; $("rj-music-style").value = rj.music_style || "";
   fillSelect($("rj-ident-voice"), voiceOptions("The RJ's voice"), rj.ident_voice_id || "");
-  fillSelect($("rj-bed-mood"), [["", "Talk-over music: the mood for the style"], ...Object.entries(fmBeds).map(([mood, tracks]) => [mood, `Talk-over music: ${mood} (${tracks.length} tracks)`]), ["generated", "Generated for this station (ACE-Step)"]], rj.bed_mood || "");
+  fillSelect($("rj-bed-mood"), [...bedOptions("The mood for the style", false), ["generated", "Generated for this station (ACE-Step)"]], rj.bed_mood || "");
+  if ($("rj-bed-mood").selectedIndex < 0) $("rj-bed-mood").value = "";
+  bedStyleRow();
+  fillSelect($("jingle-music"), bedOptions("The station's music"), "");
+  // Lines to start a jingle from: the station's name and where it is on the dial.
+  const said = [station?.frequency ? `${station.frequency}! ${station.name}!` : "", station?.name ? `You're listening to ${station.name}!` : "", station?.name ? `${station.name}! More music, less talk!` : ""].filter(Boolean);
+  $("jingle-ideas").replaceChildren(el("span", "faint small", "Start from:"), ...said.map(line => { const chip = el("button", "chip", line); chip.type = "button"; chip.addEventListener("click", () => { $("jingle-text").value = line; $("jingle-text").focus(); }); return chip; }));
+  $("jingle-ideas").hidden = !said.length;
+  // Talking into the next song, kind by kind.
+  const mix = rj.mix || {};
+  $("rj-mix").replaceChildren(...Object.entries(ai.link_kinds).map(([k, label]) => {
+    const row = el("div", "rj-mix-row"); row.dataset.kind = k;
+    const over = el("input"), under = el("input");
+    over.type = "number"; over.min = 0; over.max = 15; over.placeholder = "station"; over.className = "mix-over"; over.value = mix[k]?.over ?? "";
+    under.type = "number"; under.min = 5; under.max = 100; under.placeholder = "station"; under.className = "mix-under"; under.value = mix[k] ? mix[k].under : "";
+    over.setAttribute("aria-label", `${label}: seconds over the song`); under.setAttribute("aria-label", `${label}: the song's level, percent`);
+    row.append(el("b", "", label), over, el("span", "faint small", "seconds over the song, which plays at"), under, el("span", "faint small", "%"));
+    return row;
+  }));
   stationMusic(station);
   const kinds = new Set(rj.kinds || ["link", "that_was", "coming_up", "station_id", "time_check"]);
   $("rj-kinds").replaceChildren(...Object.entries(ai.link_kinds).map(([k, label]) => {
@@ -2144,6 +2161,42 @@ function fmBreaksForm(station) {
   $("brk-style").value = ads.style || ""; fmAdIds = ads.ids || [];
   breakFields();
 }
+// The talk-over music to choose from: the station's own choice, none, a mood (a different
+// track each time) or one track.
+function bedOptions(first, none = true) {
+  const moods = Object.entries(fmBeds);
+  return [["", first], ...(none ? [["none", "No music"]] : []),
+    ...moods.map(([mood, tracks]) => [mood, `Any ${mood} track (${tracks.length})`]),
+    ...moods.flatMap(([mood, tracks]) => tracks.map(t => [`track:${mood}/${t.name}`, `${mood}: ${t.name.replace(/\.[a-z0-9]+$/i, "")}`]))];
+}
+function bedStyleRow() { $("rj-music-style-row").hidden = $("rj-bed-mood").value !== "generated"; }
+$("rj-bed-mood").addEventListener("change", bedStyleRow);
+const jinglePath = () => `/backend/v1/admin/fm/${fmEditing.id}/music`;
+$("jingle-make").addEventListener("click", event => action(event.currentTarget, async () => {
+  if (!fmEditing?.id) throw new Error("Save the station first.");
+  const text = $("jingle-text").value.trim();
+  if (text.length < 2) { $("jingle-text").focus(); throw new Error("Type what the jingle says."); }
+  const station = fmEditing;
+  $("music-state").textContent = "Making the jingle…";
+  try {
+    const music = await api(`${jinglePath()}/jingle`, { method: "POST", body: JSON.stringify({ text, voice_id: $("rj-ident-voice").value, music: $("jingle-music").value }) });
+    $("jingle-text").value = ""; musicSig = ""; musicShow(station, music); notice("The jingle is made and on air. Play it below.");
+  } catch (error) { musicSig = ""; stationMusic(station).catch(() => {}); throw error; }
+}));
+$("jingle-three").addEventListener("click", event => action(event.currentTarget, async () => {
+  if (!fmEditing?.id) throw new Error("Save the station first.");
+  await api(jinglePath(), { method: "POST" }); notice("Making three jingles…"); musicSig = ""; stationMusic(fmEditing);
+}));
+$("jingle-file").addEventListener("change", async () => {
+  const file = $("jingle-file").files[0]; $("jingle-file").value = "";
+  if (!file || !fmEditing?.id) return;
+  const station = fmEditing;
+  try {
+    notice("Uploading the jingle…");
+    const music = await api(`${jinglePath()}/jingle/upload?text=${encodeURIComponent($("jingle-text").value.trim() || file.name.replace(/\.[a-z0-9]+$/i, ""))}`, { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
+    musicSig = ""; musicShow(station, music); notice("The jingle is on air. Play it below.");
+  } catch (error) { notice(error.message, true); }
+});
 // A station's own music: beds under the hosts, and jingles.
 let musicTimer;
 async function stationMusic(station) {
@@ -2164,9 +2217,6 @@ function musicShow(station, music) {
     : music.status === "failed" ? `Couldn't make them: ${music.error}` : "No jingles yet.";
   const items = [];
   (music.beds || []).forEach((bed, i) => items.push(button(`Bed ${i + 1}`, () => hear(file(bed), station.name, `Music bed ${i + 1}`))));
-  if (!music.making) items.push(button(music.status === "ready" ? "Make new jingles" : "Make the jingles", async () => {
-    await api(`/backend/v1/admin/fm/${station.id}/music`, { method: "POST" }); notice("Making the station's jingles…"); musicSig = ""; stationMusic(station);
-  }));
   $("music-actions").replaceChildren(...items);
   // Its jingles one by one: on air, and the ones kept from before (the last 30).
   let takes = $("music-takes");
@@ -2176,6 +2226,7 @@ function musicShow(station, music) {
     const li = el("li", ""), about = el("div", "take-about"), title = el("b", "");
     title.append(el("span", `take-tag${old ? "" : " fresh"}`, old ? "Kept" : "On air"), `"${j.text}"`);
     about.append(title);
+    if (j.voice || j.music) about.append(el("p", "faint small", [j.voice, j.music].filter(Boolean).join(" · ")));
     if (old && j.made) about.append(el("p", "faint small", `Made ${new Date(j.made * 1000).toLocaleDateString([], { day: "numeric", month: "short" })}`));
     const actions = el("div", "row-actions");
     actions.append(button("Play", () => hear(file(j.path), station.name, j.text)));
@@ -2197,7 +2248,9 @@ function fmBreaksBody() {
       voice_id: $("rj-voice").value, language: $("rj-language").value || "English", every: Number($("rj-every").value),
       seconds: Number($("rj-seconds").value), persona: $("rj-persona").value.trim(), prompt: $("rj-prompt").value.trim(), kinds: kinds.length ? kinds : ["link"],
       cohosts: [1, 2].map(n => ({ name: $(`co${n}-name`).value.trim(), voice_id: $(`co${n}-voice`).value, persona: $(`co${n}-persona`).value.trim() })).filter(h => h.name && h.voice_id),
-      music: $("rj-music").checked, music_style: $("rj-music-style").value.trim(), ident_voice_id: $("rj-ident-voice").value, bed_mood: $("rj-bed-mood").value },
+      music: $("rj-music").checked, music_style: $("rj-music-style").value.trim(), ident_voice_id: $("rj-ident-voice").value, bed_mood: $("rj-bed-mood").value,
+      mix: Object.fromEntries([...$("rj-mix").querySelectorAll(".rj-mix-row")].filter(r => r.querySelector(".mix-over").value !== "" || r.querySelector(".mix-under").value !== "")
+        .map(r => [r.dataset.kind, { over: Math.max(0, Math.min(15, Math.round(Number(r.querySelector(".mix-over").value) || 0))), under: Math.max(5, Math.min(100, Math.round(Number(r.querySelector(".mix-under").value) || 35))) }])) },
     ads: { enabled: $("brk-on").checked, every: Number($("brk-every").value), per_break: Number($("brk-per").value),
       ids: fmAdIds, voice_id: $("brk-voice").value, style: $("brk-style").value.trim() } };
 }
@@ -2228,6 +2281,7 @@ function adForm(ad = null) {
   $("spot-query").value = ad?.query || ""; $("spot-brief").value = ad?.brief || ""; $("spot-text").value = ad?.text || "";
   $("spot-rewrite").checked = Boolean(ad?.rewrite); $("spot-voice").value = ad?.voice_id || "";
   $("spot-language").value = ad?.language || ""; $("spot-seconds").value = String(ad?.seconds || 20);
+  fillSelect($("spot-music"), bedOptions("Automatic"), ad?.music || ""); if ($("spot-music").selectedIndex < 0) $("spot-music").value = "";
   $("spot-file").value = "";
   adKindFields(); adFormPlace();
 }
@@ -2251,7 +2305,7 @@ $("fm-spot-form").addEventListener("submit", event => {
       every_hours: Number($("spot-every").value), keep: Number($("spot-keep").value),
       brief: $("spot-brief").value.trim(), text: $("spot-text").value.trim(), rewrite: $("spot-rewrite").checked,
       voice_id: $("spot-voice").value, language: $("spot-language").value || "English",
-      seconds: Number($("spot-seconds").value), enabled: adEditing ? adEditing.enabled : true };
+      seconds: Number($("spot-seconds").value), music: $("spot-music").value, enabled: adEditing ? adEditing.enabled : true };
     const file = $("spot-file").files[0];
     if (body.kind === "audio" && !file && !adEditing) throw new Error("Choose the ad's audio file.");
     let saved = await api(adEditing ? adPath(adEditing) : AD_BASE,

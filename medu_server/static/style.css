@@ -865,3 +865,14 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .voice-name-row { display: flex; gap: 10px; align-items: flex-end; }
 .voice-name-row > label { flex: 1; min-width: 0; }
 .voice-name-row #voice-rename { margin-bottom: 2px; }
+.jingle-make { display: grid; gap: 10px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--raised); margin-bottom: 14px; }
+.jingle-make p { margin: 0; }
+.jingle-upload { cursor: pointer; }
+.rj-mix summary { cursor: pointer; font-weight: 600; }
+.rj-mix-rows { display: grid; gap: 6px; margin: 10px 0 6px; }
+.rj-mix-row { display: grid; grid-template-columns: minmax(150px, 220px) 100px auto 100px auto; gap: 8px; align-items: center; justify-content: start; }
+.rj-mix-row input { width: 100px; }
+.rj-bed p { margin: 0 0 6px; }
+#rj-music-style-row[hidden] { display: none; }
+.rj-bed .fm-grid { grid-template-columns: minmax(220px, 1fr) minmax(260px, 2fr); }
+.rj-bed .fm-grid .wide { grid-column: 1 / -1; }

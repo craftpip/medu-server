@@ -1131,3 +1131,44 @@ async def test_the_song_on_air_can_be_ended_in_a_few_seconds(tmp_path):
         assert 4000 < plan["entries"][1]["start"] - plan["server_time"] < 5500
         assert (await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN,
                                   json={"action": "skip", "after": 2})).status_code == 422
+
+
+async def test_a_jingle_is_made_from_words_a_voice_and_music_of_your_choice(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        lead = await set_up(client)
+        sid = (await make(client, source="playlist", playlist_id="p1", name="Hit Squad"))["id"]
+        path = f"/backend/v1/admin/fm/{sid}/music"
+        made = await client.post(f"{path}/jingle", headers=ADMIN, json={
+            "text": "Hit Squad! All day!", "voice_id": lead["id"], "music": "none"})
+        assert made.status_code == 201, made.text
+        jingles = made.json()["jingles"]
+        assert [j["text"] for j in jingles] == ["Hit Squad! All day!"]
+        assert jingles[0]["music"] == "No music" and jingles[0]["voice"] == lead["name"]
+        name = jingles[0]["path"].split("/")[-1]
+        assert (await client.get(f"{path}/{name}", headers=ADMIN)).status_code == 200
+        # One more joins it; nothing is replaced.
+        again = await client.post(f"{path}/jingle", headers=ADMIN, json={
+            "text": "More music!", "music": "none"})
+        assert len(again.json()["jingles"]) == 2
+        # Music that isn't in the library is said, not swallowed.
+        missing = await client.post(f"{path}/jingle", headers=ADMIN, json={
+            "text": "More music!", "music": "track:upbeat/nothing.mp3"})
+        assert missing.status_code == 409
+
+
+async def test_each_kind_of_link_talks_into_the_song_as_it_is_set(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        lead = await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1", rj={
+            "enabled": True, "name": "Zara", "voice_id": lead["id"], "every": 1,
+            "seconds": 20, "kinds": ["time_check"], "music": False,
+            "mix": {"time_check": {"over": 6, "under": 50}}})
+        assert station["rj"]["mix"] == {"time_check": {"over": 6, "under": 50}}
+        plan = (await client.get(f"/backend/v1/admin/fm/{station['id']}/rundown",
+                                 headers=ADMIN)).json()
+        links = [e for e in plan["entries"] if e["type"] == "link"]
+        assert links and all(e["seconds"] == 14 for e in links)  # 20 s, 6 of them over the song
+        bad = await client.put(f"/backend/v1/admin/fm/{station['id']}", headers=ADMIN, json={
+            **{k: station[k] for k in ("name", "frequency")}, "source": station["source"],
+            "rj": {**station["rj"], "mix": {"time_check": {"over": 40}}}})
+        assert bad.status_code == 422

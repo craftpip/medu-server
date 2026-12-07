@@ -359,7 +359,7 @@ def create_app(settings: Settings | None = None, *, transport=None):
             # Audio sent to MĒDU FM (an ad, a voice's clip, a bed track) is a whole file.
             path = request.url.path
             most = 100 * 1024 * 1024 if path.startswith("/backend/v1/admin/fm/") and (
-                path.endswith(("/audio", "/voices/clone")) or "/fm/beds/" in path) else 65536
+                path.endswith(("/audio", "/voices/clone", "/jingle/upload")) or "/fm/beds/" in path) else 65536
             async for chunk in request.stream():
                 size += len(chunk)
                 if size > most:
