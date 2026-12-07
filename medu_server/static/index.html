@@ -345,8 +345,9 @@
         </section>
         <section id="fm-spots" class="panel" hidden>
           <div class="panel-head"><span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span><div><h2 id="fm-spots-title">Ads &amp; news</h2><p class="dim small">Give one keywords and it searches the web for the latest on them every few hours, and makes a fresh spot from what it finds, funny or serious, as its prompt says.</p></div><button type="button" id="fm-spots-close" class="ghost small-btn">Close</button></div>
-          <ul id="fm-spot-list" class="fm-voices"></ul>
-          <form id="fm-spot-form" class="fm-spot-form">
+          <div class="tile-actions"><button type="button" id="spot-new" class="primary">New ad or news</button></div>
+          <form id="fm-spot-form" class="fm-spot-form" hidden>
+
             <h3 class="sub" id="spot-form-title">New ad</h3>
             <div class="fm-grid">
               <label>Name<input id="spot-name" maxlength="80" placeholder="Spice Garden" required></label>
@@ -368,6 +369,7 @@
             </div>
             <div class="tile-actions"><button type="submit" id="spot-save" class="primary">Make the ad</button><button type="button" id="spot-cancel" class="ghost" hidden>Cancel</button></div>
           </form>
+          <ul id="fm-spot-list" class="fm-voices"></ul>
         </section>
         <form id="fm-form" class="panel fm-form" hidden>
           <div class="panel-head"><span class="tile-icon"><svg><use href="#i-sliders-horizontal"/></svg></span><div><h2 id="fm-form-title">New station</h2><p class="dim small">Changing its songs or order lets the song on air finish first.</p></div></div>

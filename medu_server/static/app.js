@@ -1751,7 +1751,7 @@ async function openStationAds(li, station) {
   const panel = $("fm-spots");
   adStation = station; li.append(panel); panel.hidden = false;
   $("fm-spots-title").textContent = "Your ads & news"; $("fm-spots-close").hidden = true;
-  adForm(); await loadStationAds();
+  adClose(); await loadStationAds();
 }
 async function loadStationAds() {
   fmAdList = (await api(AD_BASE)).ads;
@@ -2203,10 +2203,11 @@ function adKindFields() {
   for (const node of document.querySelectorAll(".spot-voice")) node.hidden = kind === "audio";
 }
 $("spot-kind").addEventListener("change", adKindFields); $("spot-web").addEventListener("change", adKindFields); adKindFields();
+function adClose() { adEditing = null; $("fm-spot-form").hidden = true; }
 function adForm(ad = null) {
-  adEditing = ad;
+  adEditing = ad; $("fm-spot-form").hidden = false;
   $("spot-form-title").textContent = ad ? `Change ${ad.name}` : "New ad or news spot";
-  $("spot-save").textContent = ad ? "Save" : "Make it"; $("spot-cancel").hidden = !ad;
+  $("spot-save").textContent = ad ? "Save" : "Make it"; $("spot-cancel").hidden = false;
   $("spot-type").value = ad?.spot || "ad"; $("spot-keywords").value = (ad?.keywords || []).join(", ");
   $("spot-every").value = String(ad?.every_hours ?? 24); if ($("spot-every").selectedIndex < 0) $("spot-every").value = "24";
   $("spot-keep").value = String(ad?.keep || 1); if ($("spot-keep").selectedIndex < 0) $("spot-keep").value = "1";
@@ -2216,9 +2217,18 @@ function adForm(ad = null) {
   $("spot-rewrite").checked = Boolean(ad?.rewrite); $("spot-voice").value = ad?.voice_id || "";
   $("spot-language").value = ad?.language || ""; $("spot-seconds").value = String(ad?.seconds || 20);
   $("spot-file").value = "";
-  adKindFields();
+  adKindFields(); adFormPlace();
 }
-$("spot-cancel").addEventListener("click", () => adForm());
+// The form sits inside the ad being changed; for a new one, above the list.
+function adFormPlace() {
+  const form = $("fm-spot-form"), list = $("fm-spot-list"), at = document.activeElement;
+  const host = adEditing && [...list.children].find(li => li.dataset.key === adEditing.id);
+  if (host) host.append(form); else list.before(form);
+  form.classList.add("inline");
+  if (at && form.contains(at) && document.activeElement !== at) at.focus();
+}
+$("spot-cancel").addEventListener("click", adClose);
+$("spot-new").addEventListener("click", () => { if (!$("fm-spot-form").hidden && !adEditing) adClose(); else { adForm(); $("spot-name").focus(); } });
 $("fm-spot-form").addEventListener("submit", event => {
   event.preventDefault();
   action($("spot-save"), async () => {
@@ -2236,7 +2246,7 @@ $("fm-spot-form").addEventListener("submit", event => {
       { method: adEditing ? "PUT" : "POST", body: JSON.stringify(body) });
     if (file) saved = await api(adPath(saved, "/audio"), { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
     notice(body.kind === "audio" ? `${saved.name} is ready.` : `Making ${saved.name}: ${body.web || body.kind === "search" ? "searching the web, writing and speaking it" : body.kind === "ai" ? "writing and speaking it" : "speaking it"}…`);
-    adForm(); await loadStationAds();
+    adClose(); await loadStationAds();
   });
 });
 // What a job on the server is doing right now, with a clock that runs: "Speaking it · 0:14".
@@ -2292,8 +2302,11 @@ function adTakes(ad) {
   return box;
 }
 function renderAds() {
+  const typing = document.activeElement;
+  $("fm-spot-list").before($("fm-spot-form"));  // out of the rows about to go
+  if (adEditing && !fmAdList.some(ad => ad.id === adEditing.id)) adClose();
   $("fm-spot-list").replaceChildren(...fmAdList.map(ad => {
-    const li = el("li", "fm-voice fm-spot");
+    const li = el("li", "fm-voice fm-spot"); li.dataset.key = ad.id;
     const info = el("div");
     const kind = (ad.spot === "news" ? "News · " : "Ad · ") + { ai: ad.web ? `AI from the web${ad.keywords?.length ? `: ${ad.keywords.join(", ")}` : ""}` : "AI, from a prompt", search: `From a web search: "${ad.query}"`, script: "Written", audio: "Uploaded" }[ad.kind];
     const status = ad.making ? (ad.status === "ready" ? "a new one is being made" : "being made") : ad.status === "ready" ? `${Math.round(ad.length)}s` : ad.status === "failed" ? "failed" : "not made yet";
@@ -2317,7 +2330,7 @@ function renderAds() {
       const { id, station_id, status, script, sources, length, error, made, next_refresh, making, upload, takes, history, progress, ...settings } = ad;
       await api(adPath(ad), { method: "PUT", body: JSON.stringify({ ...settings, enabled: !ad.enabled }) }); await loadStationAds();
     }));
-    actions.append(button("Change", async () => { adForm(ad); $("fm-spot-form").scrollIntoView({ block: "nearest", behavior: "smooth" }); }));
+    actions.append(button("Change", async () => { if (adEditing?.id === ad.id) adClose(); else adForm(ad); if (adEditing) $("fm-spot-form").scrollIntoView({ block: "nearest", behavior: "smooth" }); }));
     actions.append(button("Delete", async () => {
       if (!confirm(`Delete the ad ${ad.name}? Breaks already planned with it still play it.`)) return;
       await api(adPath(ad), { method: "DELETE" }); await loadStationAds();
@@ -2326,7 +2339,8 @@ function renderAds() {
     const takeList = adTakes(ad); if (takeList) li.append(takeList);
     return li;
   }));
-  if (!fmAdList.length) $("fm-spot-list").append(el("li", "faint small", "No ads or news yet. Make the first one below."));
+  if (!fmAdList.length) $("fm-spot-list").append(el("li", "faint small", "No ads or news yet. Press New ad or news."));
+  adFormPlace(); if (typing && $("fm-spot-form").contains(typing)) typing.focus();
 }
 
 // The desk is built once when a station's page opens and never redrawn: only what changed

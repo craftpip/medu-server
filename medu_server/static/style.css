@@ -546,6 +546,9 @@ button.busy:disabled { opacity: 1; }
 .fm-voice { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: center; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; }
 .fm-voice p { margin: 2px 0 0; }
 /* An edit form inside the row it edits, or at the top of its list. */
+.fm-spot-form[hidden] { display: none; }
+:not(li) > .fm-spot-form.inline { margin: 12px 0; }
+.fm-spot-form.inline { grid-column: 1 / -1; width: 100%; margin: 10px 0 0; padding: 16px; border-radius: 12px; background: var(--raised); border: 1px solid var(--border); cursor: default; }
 .panel.inline { grid-column: 1 / -1; margin: 6px 0 0; padding: 18px; border-radius: 12px; background: var(--raised); border: 1px solid var(--border); box-shadow: none; cursor: default; }
 .fm-voices + .panel.inline, .panel.inline + .fm-voices { margin-top: 12px; }
 :not(li) > .panel.inline { margin: 0 0 12px; }
