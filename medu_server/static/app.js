@@ -2085,10 +2085,16 @@ $("rjw-save").addEventListener("click", event => action(event.currentTarget, asy
 // In a station's form: picking an RJ fills in the fields under it (which can still be changed).
 function rjPickers() {
   const rjs = fmAI?.rjs || [];
-  const options = [["", rjs.length ? "Choose an RJ…" : "No RJs made yet"], ...rjs.map(r => [r.id, r.name])];
+  // Your RJs, then every voice: a voice is a host too, by its own name.
+  const voices = (fmAI?.voices || []).filter(v => v.ready && !rjs.some(r => r.name === v.name));
+  const options = [["", rjs.length || voices.length ? "Choose…" : "No voices made yet"], ...rjs.map(r => [r.id, r.name]), ...voices.map(v => [`voice:${v.id}`, rjs.length ? `${v.name} (voice)` : v.name])];
   for (const id of ["rj-pick", "co1-pick", "co2-pick"]) fillSelect($(id), options, "");
 }
-function rjPicked(id) { return (fmAI?.rjs || []).find(r => r.id === id); }
+function rjPicked(id) {
+  if (!id.startsWith("voice:")) return (fmAI?.rjs || []).find(r => r.id === id);
+  const voice = (fmAI?.voices || []).find(v => v.id === id.slice(6));
+  return voice && { name: voice.name, voice_id: voice.id, persona: "", style: $("rj-style").value, language: voice.language || $("rj-language").value };
+}
 $("rj-pick").addEventListener("change", () => {
   const rj = rjPicked($("rj-pick").value); if (!rj) return;
   $("rj-name").value = rj.name; $("rj-persona").value = rj.persona || "";
