@@ -383,6 +383,18 @@ def lead_of(ffmpeg, sting=None):
     return max(length_of(probe.stdout) - 0.6, 0.3) if probe.returncode == 0 else LEAD_IN
 
 
+def banter_example(names):
+    """A few lines showing a small language model the form of a lively script: who speaks,
+    and punctuation a speech engine can perform."""
+    a, b = names[0], names[1]
+    c = names[2] if len(names) > 2 else names[0]
+    return ("Example of the form only (never reuse its words):\n"
+            f"{a}: Oh my gosh, that was SO good! Did you hear that chorus?\n"
+            f"{b}: Ha! {a}, you were singing louder than the record!\n"
+            f"{c}: {'True. Badly.' if c != a else 'Okay, okay... I was!'}\n"
+            f"{a}: Excuse me?! Okay... coming up next, a big one!")
+
+
 def script_lines(text, names):
     """A script for several hosts ("Name: line" a line) as [(name, line)]; a line without a
     known name is the lead host's (the first name)."""
@@ -951,10 +963,12 @@ class AI:
         hosts = [h for h in rj.get("hosts") or [] if h.get("name")]
         brief = (f"The producer's brief for the show (follow it closely):\n{rj['prompt']}"
                  if rj.get("prompt") else "")
-        rules = ("A speech engine reads it aloud, so write normal sentences with capital "
-                 "letters and full punctuation, finish every sentence, and write numbers and "
-                 "times as words a person says. No stage directions, sound effects, emojis, "
-                 "hashtags, lists or quotation marks. Never invent song titles or facts.")
+        rules = ("A speech engine performs it from the punctuation, so punctuate like a "
+                 "script for actors: commas for breaths, exclamation marks for excitement, "
+                 "question marks, '...' for a pause; capital letters, every sentence "
+                 "finished, numbers and times as words a person says. No stage directions, "
+                 "sound effects, emojis, hashtags or lists. Never invent song titles or "
+                 "facts.")
         if len(hosts) > 1:
             cast = "; ".join(f"{h['name']}: {h.get('persona') or 'a host'}" for h in hosts)
             names = ", ".join(h["name"] for h in hosts)
@@ -968,7 +982,8 @@ class AI:
                 "like 'Ha!', 'No way!' or 'Oh come on', teasing, a laugh, each host in "
                 "character; the lead host carries the music. One line each per turn, every "
                 "line starting with the speaker's name and a colon, like 'Name: words'. "
-                f"{rules} Sound like real radio hosts having fun, not an assistant.")
+                f"{rules} Sound like real radio hosts having fun, not an assistant.\n"
+                + banter_example([h["name"] for h in hosts]))
         else:
             about = " ".join(filter(None, [
                 f"You are {rj.get('name') or 'the RJ'}, the radio jockey on {where}, a music "
@@ -979,7 +994,9 @@ class AI:
                 f"Write exactly what you say on air, in {rj.get('language') or 'English'}: "
                 f"spoken words only, about {words} words ({seconds} seconds). {rules} "
                 "Sound like a real, excited FM host with energy and personality, not an "
-                "announcer or an assistant: react, have fun, talk to the listener.")
+                "announcer or an assistant: react, have fun, talk to the listener.\n"
+                "Example of the form only (never reuse its words): Oh my gosh, that was SO "
+                "good! Did you hear that chorus? Okay, okay... coming up next, a big one!")
         lines = [f"This break: {LINK_KINDS[kind][1]}",
                  f"Time now: {time_words(moment or time.localtime())} (say the time only "
                  "if this break is a time check; a greeting for the time of day is fine).",
