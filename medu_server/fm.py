@@ -809,6 +809,39 @@ class FM:
 
     # ------------------------------------------------------------------ the studio
 
+    def spoken_by(self, station_id, speaker=""):
+        """The station's settings with `speaker` as its only host: "rj:<id>" (one of the
+        RJs made in the dashboard) or "voice:<id>" (a voice); "" for the station's own
+        hosts. (settings, the speaker's name)."""
+        station = settings_of(json.loads(self._row(station_id)["data"]))
+        kind, _, ref = (speaker or "").partition(":")
+        if not kind:
+            return station, rj_of(station)["name"] or "The hosts"
+        ai = self.breaks.ai
+        if kind == "rj":
+            rj = next((r for r in ai.settings().get("rjs", []) if r["id"] == ref), None)
+            if not rj:
+                raise HTTPException(404, "That RJ is gone.")
+            as_host = {k: rj.get(k) for k in ("name", "voice_id", "persona", "style", "language")
+                       if rj.get(k)}
+        else:
+            voice = ai.voice(ref)
+            if not voice or voice.get("draft"):
+                raise HTTPException(404, "That voice is gone.")
+            as_host = {"name": voice["name"], "voice_id": ref,
+                       "language": voice.get("language") or "English"}
+        return ({**station, "rj": {**(station.get("rj") or {}), **as_host, "enabled": True,
+                                   "cohosts": []}}, as_host["name"])
+
+    async def talk(self, station_id, text, speaker=""):
+        """Have someone say `text`, and keep it among the station's talks to put on air."""
+        if not self.breaks:
+            raise HTTPException(503, "The studio isn't available on this server")
+        if not text.strip():
+            raise HTTPException(422, "Write what to say.")
+        station, name = self.spoken_by(station_id, speaker)
+        return await self.breaks.make_talk(station_id, station, text.strip(), speaker, name)
+
     async def _play_over(self, identity, station_id, what, ref, text, duck):
         """Play something over what is on air, which carries on underneath at `duck`
         percent of its level: an "ad" (`ref` its id), a "jingle" (`ref` which one, or any)
@@ -821,7 +854,7 @@ class FM:
                 raise HTTPException(422, "Write what the hosts should say.")
             station = settings_of(json.loads(self._row(station_id)["data"]))
             spoken = await breaks.speak_plain(station, text.strip())
-        elif what not in ("ad", "jingle"):
+        elif what not in ("ad", "jingle", "talk"):
             raise HTTPException(422, "An ad, a jingle or words can be played over the station.")
         async with self.locks.setdefault(station_id, asyncio.Lock()):
             now = self.clock()
@@ -831,6 +864,9 @@ class FM:
                                         "wait for it to finish.")
                 if what == "say":
                     new_id, _ = breaks.air_words(db, station_id, spoken)
+                    name = "Announcement"
+                elif what == "talk":
+                    new_id, _ = breaks.air_talk(db, station_id, ref)
                     name = "Announcement"
                 elif what == "ad":
                     new_id, _ = breaks.air_ad(db, station_id, ref or "")
@@ -926,6 +962,8 @@ class FM:
                             db, station_id, int(ref) if str(ref or "").isdigit() else None)
                     elif what == "say":
                         new_id, length = breaks.air_words(db, station_id, spoken)
+                    elif what == "talk":
+                        new_id, length = breaks.air_talk(db, station_id, ref)
                     elif what == "song":
                         new_id, length = ref, song_length
                     else:

@@ -17,6 +17,7 @@ import json
 import logging
 import random
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -236,6 +237,11 @@ class Breaks:
             db.executescript("""
                 -- kind: link or ad. data: what a link is about, or which ad. status:
                 -- planned, making, ready, failed. path: its MP3 once ready.
+                -- What the studio had someone say, kept to hear and air again.
+                CREATE TABLE IF NOT EXISTS fm_talks (
+                    id TEXT PRIMARY KEY, station_id TEXT NOT NULL, made REAL NOT NULL,
+                    text TEXT NOT NULL, speaker TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, seconds REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS fm_breaks (
                     id TEXT PRIMARY KEY, station_id TEXT NOT NULL, kind TEXT NOT NULL,
                     start REAL NOT NULL, seconds REAL NOT NULL, data TEXT NOT NULL,
@@ -457,6 +463,62 @@ class Breaks:
         if seconds < 0.5:
             raise HTTPException(502, "That couldn't be spoken: try again.")
         return {"id": break_id, "seconds": seconds, "text": text, "path": path}
+
+    # ------------------------------------------------------------------ talks
+    # Words the studio has someone say: spoken once, kept (the last 30 for a station), and
+    # put on air from there as often as wanted, over the station or on its schedule.
+
+    def talks(self, station_id):
+        with self.catalogue.db() as db:
+            rows = db.execute("SELECT id, made, text, speaker, name, seconds FROM fm_talks "
+                              "WHERE station_id=? ORDER BY made DESC", (station_id,)).fetchall()
+        return [{"id": r[0], "made": int(r[1] * 1000), "text": r[2], "speaker": r[3],
+                 "name": r[4], "seconds": r[5]} for r in rows]
+
+    async def make_talk(self, station_id, station, text, speaker="", name=""):
+        """`text` spoken by the station's hosts (`station` as `fm.spoken_by` gives it for
+        another speaker), kept among the station's talks."""
+        spoken = await self.speak_plain(station, text)
+        folder = self.audio_dir / "talks"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = f"talks/{spoken['id']}.mp3"
+        (self.audio_dir / spoken["path"]).replace(self.audio_dir / path)
+        with self.catalogue.db() as db:
+            db.execute("INSERT INTO fm_talks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (spoken["id"], station_id, time.time(), text, speaker, name, path,
+                        spoken["seconds"]))
+            old = db.execute("SELECT id, path FROM fm_talks WHERE station_id=? ORDER BY made "
+                             "DESC LIMIT -1 OFFSET ?", (station_id, HISTORY_KEPT)).fetchall()
+            for talk_id, gone in old:
+                db.execute("DELETE FROM fm_talks WHERE id=?", (talk_id,))
+                (self.audio_dir / gone).unlink(missing_ok=True)
+        return next(t for t in self.talks(station_id) if t["id"] == spoken["id"])
+
+    def _talk(self, db, station_id, talk_id):
+        row = db.execute("SELECT path, seconds, text FROM fm_talks WHERE station_id=? AND id=?",
+                         (station_id, talk_id or "")).fetchone()
+        if not row or not (self.audio_dir / row[0]).is_file():
+            raise HTTPException(404, "That isn't among the station's talks any more.")
+        return row
+
+    def talk_file(self, station_id, talk_id):
+        with self.catalogue.db() as db:
+            return self.audio_dir / self._talk(db, station_id, talk_id)[0]
+
+    def delete_talk(self, station_id, talk_id):
+        with self.catalogue.db() as db:
+            path = self._talk(db, station_id, talk_id)[0]
+            db.execute("DELETE FROM fm_talks WHERE id=?", (talk_id,))
+        (self.audio_dir / path).unlink(missing_ok=True)
+
+    def air_talk(self, db, station_id, talk_id):
+        """One of the station's talks, as a break to put on air (a copy: the talk stays)."""
+        path, seconds, text = self._talk(db, station_id, talk_id)
+        break_id = uuid.uuid4().hex
+        (self.audio_dir / "links").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.audio_dir / path, self.audio_dir / f"links/{break_id}.mp3")
+        return self.air_words(db, station_id, {"id": break_id, "seconds": seconds, "text": text,
+                                               "path": f"links/{break_id}.mp3"})
 
     def air_over(self, db, station_id, break_id, start, duck, name):
         """A break made ready to air (`air_ad`, `air_jingle`, `air_words`) is played over

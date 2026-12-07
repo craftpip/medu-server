@@ -1088,3 +1088,33 @@ async def test_takes_of_an_ad_that_leave_the_air_are_kept_to_put_back(tmp_path):
         only = await client.post(f"{path}/{ad['id']}/takes", headers=ADMIN, json={
             "action": "retire", "made": oldest["made"]})
         assert only.status_code == 409  # the last one on air stays
+
+
+async def test_what_the_studio_has_said_is_kept_to_hear_and_air_again(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        lead = await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1", name="Hit Squad")
+        sid = station["id"]  # no RJ of its own: a voice is picked to speak
+        path = f"/backend/v1/admin/fm/{sid}/talks"
+        made = await client.post(path, headers=ADMIN, json={
+            "text": "Big news, Hit Squad!", "speaker": f"voice:{lead['id']}"})
+        assert made.status_code == 201, made.text
+        talk = made.json()
+        assert talk["text"] == "Big news, Hit Squad!" and talk["seconds"] > 0.5
+        assert talk["name"] == lead["name"]
+        assert [t["id"] for t in (await client.get(path, headers=ADMIN)).json()["talks"]] \
+            == [talk["id"]]
+        assert (await client.get(f"{path}/{talk['id']}/audio", headers=ADMIN)).status_code == 200
+        # Over the station, then on its schedule: the talk itself stays to use again.
+        over = await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN, json={
+            "action": "over", "what": "talk", "ref": talk["id"], "duck": 40})
+        assert over.status_code == 200, over.text
+        assert over.json()["over"][0]["duck"] == 0.4
+        nxt = await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN, json={
+            "action": "play", "what": "talk", "ref": talk["id"]})
+        assert nxt.status_code == 200, nxt.text
+        said = [e for e in nxt.json()["entries"] if e["type"] == "link"]
+        assert said and said[0]["text"] == "Big news, Hit Squad!"
+        assert len((await client.get(path, headers=ADMIN)).json()["talks"]) == 1
+        assert (await client.delete(f"{path}/{talk['id']}", headers=ADMIN)).status_code == 204
+        assert (await client.get(path, headers=ADMIN)).json()["talks"] == []

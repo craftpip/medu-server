@@ -1415,7 +1415,7 @@ class StudioAction(Input):
     item: str | None = Field(None, max_length=64)
     start: int | None = None
     by: int = Field(0, ge=-50, le=50)
-    what: Literal["ad", "jingle", "song", "say"] | None = None
+    what: Literal["ad", "jingle", "song", "say", "talk"] | None = None
     ref: str | None = Field(None, max_length=64)
     text: str = Field("", max_length=2000)
     when: Literal["next"] = "next"
@@ -1512,6 +1512,46 @@ async def fm_station_ad_audio(request: Request, station_id: str = FM_ID, ad_id: 
 
 
 # ---------------------------------------------------------------------- a station's music
+
+class Talk(Input):
+    """Words for someone to say on a station: `speaker` "" (its own hosts), "rj:<id>" (an
+    RJ made in the dashboard) or "voice:<id>" (a voice)."""
+    text: str = Field(min_length=1, max_length=2000)
+    speaker: str = Field(default="", pattern=r"^((rj|voice):[0-9a-f]{32})?$")
+
+
+TALK_ID = PathParam(pattern=r"^[0-9a-f]{32}$")
+
+
+@router.get("/v1/admin/fm/{station_id}/talks")
+async def fm_talks(request: Request, station_id: str = FM_ID):
+    """What the studio has had said on this station, newest first (the last 30 are kept):
+    each can be heard (`…/talks/{id}/audio`) and put on air again with the studio's `over`
+    or `play` and `what` "talk", `ref` its id."""
+    await who(request, admin=True)
+    station_data(request, station_id)
+    return {"talks": request.app.state.breaks.talks(station_id)}
+
+
+@router.post("/v1/admin/fm/{station_id}/talks", status_code=201)
+async def fm_talk_make(request: Request, body: Talk, station_id: str = FM_ID):
+    """Have someone say something: spoken now, and kept among the station's talks."""
+    await who(request, admin=True)
+    return await request.app.state.fm.talk(station_id, body.text, body.speaker)
+
+
+@router.get("/v1/admin/fm/{station_id}/talks/{talk_id}/audio")
+async def fm_talk_audio(request: Request, station_id: str = FM_ID, talk_id: str = TALK_ID):
+    await who(request, admin=True)
+    return FileResponse(request.app.state.breaks.talk_file(station_id, talk_id),
+                        media_type="audio/mpeg")
+
+
+@router.delete("/v1/admin/fm/{station_id}/talks/{talk_id}", status_code=204)
+async def fm_talk_delete(request: Request, station_id: str = FM_ID, talk_id: str = TALK_ID):
+    await who(request, admin=True)
+    request.app.state.breaks.delete_talk(station_id, talk_id)
+
 
 class TakeChoice(Input):
     action: Literal["use", "retire", "delete"]
