@@ -533,3 +533,32 @@ def test_frequencies_are_said_like_a_host_says_them():
     assert spoken_frequency("104.0") == "One oh four point oh"
     assert spoken_frequency("88") == "Eighty-eight"
     assert spoken_frequency("Radio") == "Radio"
+
+
+async def test_a_link_not_ready_plays_the_stations_music_and_is_made_again(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1", name="Hit Squad",
+                             frequency="95.5", rj={"enabled": True, "seconds": 20})
+        breaks = app.state.breaks
+        await client.post(f"/backend/v1/admin/fm/{station['id']}/music", headers=ADMIN)
+        await breaks.settle()
+        with app.state.catalogue.db() as db:
+            db.execute("INSERT INTO fm_breaks (id, station_id, kind, start, seconds, data, "
+                       "status) VALUES ('f' || hex(randomblob(15)), ?, 'link', ?, 20, '{}', "
+                       "'failed')", (station["id"], breaks.clock()))
+            failed = db.execute("SELECT id FROM fm_breaks WHERE status='failed'").fetchone()[0]
+        path = await breaks.audio(failed)
+        # Not silence: the station's jingle and bed, exactly as long as the slot.
+        assert path.parent.name == "filler"
+        from medu_server.rj import decode, length_of
+        pcm = decode("ffmpeg", path.read_bytes())
+        assert abs(length_of(pcm) - 20) < 0.3 and max(pcm[44100 * 4:44100 * 8]) > 0
+        # A link being made when the server stopped is made again after it starts.
+        with app.state.catalogue.db() as db:
+            db.execute("UPDATE fm_breaks SET status='making' WHERE id=?", (failed,))
+        from medu_server.breaks import Breaks
+        Breaks(app.state.catalogue, breaks.jellyfin, app.state.ai)
+        with app.state.catalogue.db() as db:
+            assert db.execute("SELECT status FROM fm_breaks WHERE id=?",
+                              (failed,)).fetchone()[0] == "planned"

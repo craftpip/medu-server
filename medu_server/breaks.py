@@ -33,6 +33,7 @@ from .rj import (
     TAIL,
     decode,
     encode,
+    produce,
     trimmed,
     words_for,
 )
@@ -41,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 # How long to wait for a link still being made when an app asks for it.
 WAIT_SECONDS = 25
+RETRY_LEAD = 90  # a failed link is tried again only if it airs this many seconds from now
 # Tries at a link that comes out too long or too short for its slot.
 TRIES = 3
 AD_SECONDS = (10, 60)
@@ -214,10 +216,14 @@ class Breaks:
             """)
             db.execute("CREATE TABLE IF NOT EXISTS fm_music (station_id TEXT PRIMARY KEY, "
                        "state TEXT NOT NULL)")
+            if "tries" not in {c["name"] for c in db.execute("PRAGMA table_info(fm_breaks)")}:
+                db.execute("ALTER TABLE fm_breaks ADD COLUMN tries INTEGER NOT NULL DEFAULT 0")
             if "station_id" not in {c["name"] for c in db.execute("PRAGMA table_info(fm_ads)")}:
                 # Ads belong to a station ('': the shared library of older versions).
                 db.execute("ALTER TABLE fm_ads ADD COLUMN station_id TEXT NOT NULL DEFAULT ''")
             self.known = {key(r[0]) for r in db.execute("SELECT id FROM fm_breaks")}
+            # Links being made when the server last stopped: made again.
+            db.execute("UPDATE fm_breaks SET status='planned' WHERE status='making'")
 
     @property
     def audio_dir(self):
@@ -325,9 +331,14 @@ class Breaks:
     def make_links(self, identity, station_id, station):
         """Start making the station's planned links, in the background."""
         with self.catalogue.db() as db:
+            # Planned links, and failed ones (ComfyUI was down, say) while there is still
+            # time to make them, a few tries each.
+            now = self.clock()
             rows = db.execute("SELECT id FROM fm_breaks WHERE station_id=? AND kind='link' "
-                              "AND status='planned' AND start<?",
-                              (station_id, self.clock() + MAKE_AHEAD)).fetchall()
+                              "AND start<? AND (status='planned' OR (status='failed' AND "
+                              "start>? AND tries<?))",
+                              (station_id, now + MAKE_AHEAD, now + RETRY_LEAD,
+                               TRIES)).fetchall()
         for row in rows:
             if row[0] not in self.tasks:
                 self.tasks[row[0]] = asyncio.create_task(
@@ -345,6 +356,8 @@ class Breaks:
             if not row:
                 return
             self._set(break_id, status="making")
+            with self.catalogue.db() as db:
+                db.execute("UPDATE fm_breaks SET tries=tries+1 WHERE id=?", (break_id,))
             text, path = await self.link(identity, station, json.loads(row["data"]),
                                          row["seconds"], f"links/{break_id}.mp3",
                                          row["station_id"])
@@ -562,6 +575,23 @@ class Breaks:
                 return None
         if row["status"] == "ready" and row["path"] and (self.audio_dir / row["path"]).is_file():
             return self.audio_dir / row["path"]
+        # Not ready: the station's own music for the slot (a jingle, then its bed), never
+        # dead air; silence only for a station without music.
+        state = self.music(row["station_id"])
+        if state.get("beds"):
+            jingles = state.get("jingles") or []
+            sting = self.audio_dir / jingles[0]["path"] if jingles else None
+            path = (self.audio_dir / "filler"
+                    / f"{row['station_id']}-{state.get('made')}-{round(row['seconds'] * 1000)}.mp3")
+            if path.is_file():
+                return path
+            try:
+                await asyncio.to_thread(produce, self.ai.ffmpeg, b"\0\0" * 4410, path,
+                                        row["seconds"], 1.0, self.audio_dir / state["beds"][0],
+                                        sting)
+                return path
+            except HTTPException as error:
+                logger.warning("FM filler music couldn't be made: %s", error.detail)
         path = self.audio_dir / "silence" / f"{round(row['seconds'] * 1000)}.mp3"
         if not path.is_file():
             from .rj import silence
