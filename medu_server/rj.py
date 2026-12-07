@@ -1104,11 +1104,14 @@ class AI:
             if not code:
                 raise HTTPException(422, f"{language} needs Indic Parler-TTS.")
             lively = {"morning": 0.75, "late_night": 0.4, "minimal": 0.35}.get(style, 0.55)
+            # An ad is said to be understood: steadier, and a lower weight, which slows the
+            # pace (at 0.75 and 0.45 a deep voice ran at 225 words a minute and slurred).
+            weight = 0.3 if style == "ad" else 0.45
             return await self._run({"1": load, "2": {"class_type": "ChatterboxMTLTTS", "inputs": {
                 "model_pack_name": "resembleai_default_voice",
                 "model_version": "t3_mtl23ls_v3.safetensors", "language": code,
                 "text": text, "exaggeration": lively, "temperature": 0.8,
-                "cfg_weight": 0.45, "repetition_penalty": 1.2, "min_p": 0.05, "top_p": 1.0,
+                "cfg_weight": weight, "repetition_penalty": 1.2, "min_p": 0.05, "top_p": 1.0,
                 "seed": seed, "use_watermark": False, "device": "auto", "dtype": "auto",
                 "attention_mode": "sdpa", "crash_protection_template": "hmm ,, {seg} hmm ,,",
                 "audio_prompt": ["1", 0]}}, "3": self._save("2")})

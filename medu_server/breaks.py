@@ -1315,7 +1315,7 @@ class Breaks:
                     text = longer
             name = f"ads/{ad_id}-{uuid.uuid4().hex[:10]}.mp3"
             language = data.get("language") or rj["language"] or "English"
-            style = "morning" if data.get("spot") != "news" else rj["style"]
+            style = "ad" if data.get("spot") != "news" else rj["style"]
             bed, bed_at = self.ad_bed(ad["station_id"], station, data.get("music") or "")
             under = (data.get("music_level") or 0) / 100 or None
             said, _ = await self.ai.render(voice, text, self.audio_dir / name, None,
