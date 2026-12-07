@@ -124,6 +124,9 @@ def takes_of(state):
     return []
 
 
+HISTORY_KEPT = 30  # takes of an ad, and jingles of a station, kept after they leave the air
+
+
 def every_hours(data):
     """How often an ad gets a new take, in hours (0: never)."""
     if data.get("every_hours") is not None:
@@ -821,11 +824,15 @@ class Breaks:
                 await asyncio.to_thread(jingle, self.ai.ffmpeg, pcm,
                                         self.audio_dir / sting, self.audio_dir / path)
                 jingles.append({"path": path, "text": line})
+            # The jingles they replace are kept (the last 30), to hear again and put back.
+            kept = (old.get("old_jingles") or []) + [
+                {**j, "made": old.get("made")} for j in old.get("jingles", [])]
             self._music_state(station_id, {"status": "ready", "tags": tags, "beds": beds,
                                            "stings": stings, "jingles": jingles,
+                                           "old_jingles": kept[-HISTORY_KEPT:],
                                            "made": self.clock(), "error": ""})
             for gone in old.get("beds", []) + old.get("stings", []) + [
-                    j["path"] for j in old.get("jingles", [])]:
+                    j["path"] for j in kept[:-HISTORY_KEPT]]:
                 self._drop_unused(gone)
         except asyncio.CancelledError:
             raise
@@ -900,13 +907,13 @@ class Breaks:
         with self.catalogue.db() as db:
             db.execute("DELETE FROM fm_music WHERE station_id=?", (station_id,))
         for gone in state.get("beds", []) + state.get("stings", []) + [
-                j["path"] for j in state.get("jingles", [])]:
+                j["path"] for j in state.get("jingles", []) + state.get("old_jingles", [])]:
             self._drop_unused(gone)
 
     def music_file(self, station_id, name):
         state = self.music(station_id)
         files = state.get("beds", []) + state.get("stings", []) + [
-            j["path"] for j in state.get("jingles", [])]
+            j["path"] for j in state.get("jingles", []) + state.get("old_jingles", [])]
         match = next((f for f in files if f.rsplit("/", 1)[-1] == name), None)
         if not match or not (self.audio_dir / match).is_file():
             raise HTTPException(404, "No such music")
@@ -1046,6 +1053,10 @@ class Breaks:
                 "takes": [{"made": int(t["made"] * 1000), "seconds": t["seconds"],
                            "text": t.get("text", ""), "sources": t.get("sources", []),
                            "keyword": t.get("keyword", "")} for t in reversed(takes)],
+                # Takes no longer on air, kept to hear again and put back: newest first.
+                "history": [{"made": int(t["made"] * 1000), "seconds": t["seconds"],
+                             "text": t.get("text", ""), "keyword": t.get("keyword", "")}
+                            for t in reversed(state.get("history") or [])],
                 "next_refresh": due, "making": ad["id"] in self.tasks,
                 "progress": self.progress(ad["id"])}
 
@@ -1202,12 +1213,81 @@ class Breaks:
         takes = old + [take]
         dropped += takes[:-keep]
         takes = takes[-keep:]
+        # Takes that leave the rotation are kept (the last 30), to hear again and put back.
+        history = (state.get("history") or []) + sorted(dropped, key=lambda t: t["made"])
+        gone, history = history[:-HISTORY_KEPT], history[-HISTORY_KEPT:]
         state.pop("path", None)
         state.pop("seconds", None)
-        state.update(status="ready", takes=takes, version=version, error="")
+        state.update(status="ready", takes=takes, history=history, version=version, error="")
         self._ad_state(ad_id, state)
-        for gone in dropped:
+        for old_take in gone:
+            self._drop_unused(old_take["path"])
+
+    def ad_take(self, ad_id, station_id, action, made, old):
+        """Choose between an ad's takes. `made` (ms) says which; `old`: it is one of the
+        kept ones, not on air. "use": a kept take goes back on air as the ad's newest (the
+        oldest on air makes room for it). "retire": a take on air is kept instead (not the
+        last one). "delete": a kept take is deleted for good."""
+        ad = self._ad(ad_id, station_id)
+        state = ad["state"]
+        takes, history = takes_of(state), list(state.get("history") or [])
+        pool = history if old else takes
+        take = next((t for t in pool if int(t["made"] * 1000) == made), None)
+        if not take:
+            raise HTTPException(404, "That take is gone.")
+        if action == "use" and old:
+            keep = max(1, int(ad["data"].get("keep") or 1))
+            history.remove(take)
+            takes.append(take)
+            history += takes[:-keep]
+            takes = takes[-keep:]
+        elif action == "retire" and not old:
+            if len(takes) < 2:
+                raise HTTPException(409, "It is the ad's only take on air.")
+            takes.remove(take)
+            history.append(take)
+        elif action == "delete" and old:
+            history.remove(take)
+            self._drop_unused(take["path"])
+        else:
+            raise HTTPException(422, "That can't be done with this take.")
+        history.sort(key=lambda t: t["made"])
+        for gone in history[:-HISTORY_KEPT]:
             self._drop_unused(gone["path"])
+        state.pop("path", None)
+        state.pop("seconds", None)
+        state.update(takes=takes, history=history[-HISTORY_KEPT:])
+        self._ad_state(ad_id, state)
+        return self.ad_out(self._ad(ad_id, station_id))
+
+    def jingle_take(self, station_id, action, name):
+        """Choose between a station's jingles, as `ad_take`: "use" puts a kept jingle
+        (`name`: its file) back on air, "retire" keeps one that is on air instead,
+        "delete" deletes a kept one."""
+        state = self.music(station_id)
+        state.pop("making", None)
+        state.pop("progress", None)
+        jingles, kept = list(state.get("jingles") or []), list(state.get("old_jingles") or [])
+        pool = kept if action in ("use", "delete") else jingles
+        pick = next((j for j in pool if j["path"].rsplit("/", 1)[-1] == name), None)
+        if not pick:
+            raise HTTPException(404, "That jingle is gone.")
+        if action == "use":
+            kept.remove(pick)
+            jingles.append(pick)
+        elif action == "retire":
+            jingles.remove(pick)
+            kept.append(pick)
+        elif action == "delete":
+            kept.remove(pick)
+            self._drop_unused(pick["path"])
+        else:
+            raise HTTPException(422, "Unknown action")
+        for gone in kept[:-HISTORY_KEPT]:
+            self._drop_unused(gone["path"])
+        self._music_state(station_id, {**state, "jingles": jingles,
+                                       "old_jingles": kept[-HISTORY_KEPT:]})
+        return self.music(station_id)
 
     def _drop_unused(self, path):
         with self.catalogue.db() as db:
@@ -1236,8 +1316,9 @@ class Breaks:
                       version_of(ad["data"]), fresh=True)
         return self.ad_out(self._ad(ad_id))
 
-    def ad_audio(self, ad_id, station_id=None, take=0):
-        takes = takes_of(self._ad(ad_id, station_id)["state"])
+    def ad_audio(self, ad_id, station_id=None, take=0, old=False):
+        state = self._ad(ad_id, station_id)["state"]
+        takes = (state.get("history") or []) if old else takes_of(state)
         if not takes or not 0 <= take < len(takes):
             raise HTTPException(404, "That ad has no audio yet")
         path = self.audio_dir / list(reversed(takes))[take]["path"]

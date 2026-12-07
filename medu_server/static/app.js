@@ -2128,11 +2128,26 @@ function musicShow(station, music) {
     : music.status === "failed" ? `Couldn't make them: ${music.error}` : "No jingles yet.";
   const items = [];
   (music.beds || []).forEach((bed, i) => items.push(button(`Bed ${i + 1}`, () => hear(file(bed), station.name, `Music bed ${i + 1}`))));
-  (music.jingles || []).forEach((j, i) => items.push(button(`Jingle ${i + 1}`, () => hear(file(j.path), station.name, j.text))));
   if (!music.making) items.push(button(music.status === "ready" ? "Make new jingles" : "Make the jingles", async () => {
     await api(`/backend/v1/admin/fm/${station.id}/music`, { method: "POST" }); notice("Making the station's jingles…"); musicSig = ""; stationMusic(station);
   }));
   $("music-actions").replaceChildren(...items);
+  // Its jingles one by one: on air, and the ones kept from before (the last 30).
+  let takes = $("music-takes");
+  if (!takes) { takes = el("ul", "takes"); takes.id = "music-takes"; $("music-actions").after(takes); }
+  const choose = (action, j) => async () => { musicSig = ""; musicShow(station, await api(`/backend/v1/admin/fm/${station.id}/music/jingles`, { method: "POST", body: JSON.stringify({ action, name: j.path.split("/").pop() }) })); };
+  const jingle = (j, old) => {
+    const li = el("li", ""), about = el("div", "take-about"), title = el("b", "");
+    title.append(el("span", `take-tag${old ? "" : " fresh"}`, old ? "Kept" : "On air"), `"${j.text}"`);
+    about.append(title);
+    if (old && j.made) about.append(el("p", "faint small", `Made ${new Date(j.made * 1000).toLocaleDateString([], { day: "numeric", month: "short" })}`));
+    const actions = el("div", "row-actions");
+    actions.append(button("Play", () => hear(file(j.path), station.name, j.text)));
+    if (old) actions.append(button("Put on air", choose("use", j)), button("Delete", choose("delete", j)));
+    else actions.append(button("Take off air", choose("retire", j)));
+    li.append(about, actions); return li;
+  };
+  takes.replaceChildren(...(music.jingles || []).map(j => jingle(j, false)), ...[...(music.old_jingles || [])].reverse().map(j => jingle(j, true)));
   $("music-state").parentElement.querySelector(".progress-line")?.remove();
   if (music.making) $("music-state").after(progressLine(music.progress, "Making the jingles"));
 }
@@ -2227,6 +2242,32 @@ function adsRefresh() {
   if (sig === adsSig && $("fm-spot-list").children.length) return;
   adsSig = sig; renderAds();
 }
+// An ad's takes: the ones on air, and the ones kept from before (the last 30), each to
+// hear, put back on air, take off or delete.
+const adTakesOpen = new Set();
+function adTakes(ad) {
+  const kept = ad.history || [], live = ad.takes || [];
+  if (live.length + kept.length < 2) return null;
+  const box = el("details", "spot-takes"); box.open = adTakesOpen.has(ad.id);
+  box.addEventListener("toggle", () => { if (box.open) adTakesOpen.add(ad.id); else adTakesOpen.delete(ad.id); });
+  box.append(el("summary", "small", `Takes: ${live.length} on air${kept.length ? `, ${kept.length} kept from before` : ""}`));
+  const list = el("ul", "takes");
+  const choose = body => async () => { await api(adPath(ad, "/takes"), { method: "POST", body: JSON.stringify(body) }); await loadStationAds(); };
+  const row = (take, n, old) => {
+    const li = el("li", ""), about = el("div", "take-about"), title = el("b", ""), when = new Date(take.made);
+    title.append(el("span", `take-tag${old ? "" : " fresh"}`, old ? "Kept" : "On air"),
+      `${when.toLocaleDateString([], { day: "numeric", month: "short" })}, ${when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · ${Math.round(take.seconds)}s${take.keyword ? ` · ${take.keyword}` : ""}`);
+    about.append(title); if (take.text) about.append(el("p", "faint small", `"${take.text}"`));
+    const actions = el("div", "row-actions");
+    actions.append(button("Play", () => hear(adPath(ad, `/audio?take=${n}${old ? "&old=true" : ""}`), ad.name, old ? "A kept take" : "On air")));
+    if (old) actions.append(button("Put on air", choose({ action: "use", made: take.made, old: true })), button("Delete", choose({ action: "delete", made: take.made, old: true })));
+    else if (live.length > 1) actions.append(button("Take off air", choose({ action: "retire", made: take.made })));
+    li.append(about, actions); return li;
+  };
+  list.append(...live.map((t, n) => row(t, n, false)), ...kept.map((t, n) => row(t, n, true)));
+  box.append(list);
+  return box;
+}
 function renderAds() {
   $("fm-spot-list").replaceChildren(...fmAdList.map(ad => {
     const li = el("li", "fm-voice fm-spot");
@@ -2250,7 +2291,7 @@ function renderAds() {
       await api(adPath(ad, "/make"), { method: "POST" }); notice(`Making a new ${ad.name}…`); await loadStationAds();
     }));
     actions.append(button(ad.enabled ? "Turn off" : "Turn on", async () => {
-      const { id, station_id, status, script, sources, length, error, made, next_refresh, making, upload, takes, ...settings } = ad;
+      const { id, station_id, status, script, sources, length, error, made, next_refresh, making, upload, takes, history, progress, ...settings } = ad;
       await api(adPath(ad), { method: "PUT", body: JSON.stringify({ ...settings, enabled: !ad.enabled }) }); await loadStationAds();
     }));
     actions.append(button("Change", async () => { adForm(ad); $("fm-spot-form").scrollIntoView({ block: "nearest", behavior: "smooth" }); }));
@@ -2258,7 +2299,9 @@ function renderAds() {
       if (!confirm(`Delete the ad ${ad.name}? Breaks already planned with it still play it.`)) return;
       await api(adPath(ad), { method: "DELETE" }); await loadStationAds();
     }));
-    li.append(info, actions); return li;
+    li.append(info, actions);
+    const takeList = adTakes(ad); if (takeList) li.append(takeList);
+    return li;
   }));
   if (!fmAdList.length) $("fm-spot-list").append(el("li", "faint small", "No ads or news yet. Make the first one below."));
 }

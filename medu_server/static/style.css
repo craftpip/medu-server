@@ -544,6 +544,9 @@ button.busy:disabled { opacity: 1; }
 .panel.inline { grid-column: 1 / -1; margin: 6px 0 0; padding: 18px; border-radius: 12px; background: var(--raised); border: 1px solid var(--border); box-shadow: none; cursor: default; }
 .fm-voices + .panel.inline, .panel.inline + .fm-voices { margin-top: 12px; }
 :not(li) > .panel.inline { margin: 0 0 12px; }
+/* The takes are part of the form, not a box in it. */
+.voice-take { background: none; padding: 16px 0 0; border-radius: 0; border-top: 1px solid var(--border2, var(--border)); }
+.takes li { border-color: var(--border2, var(--border)); }
 .fm-spot-form { display: grid; gap: 12px; border-top: 1px solid var(--border); padding-top: 12px; }
 .spot-script-text, .rd-text { font-style: italic; color: var(--dim); }
 .ai-check { display: grid; gap: 4px; }
@@ -761,6 +764,9 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .voice-steps { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
 .voice-take { display: grid; gap: 12px; margin-top: 16px; padding: 16px; border-radius: 14px; background: var(--raised); }
 .voice-take p { margin: 0; }
+.spot-takes { grid-column: 1 / -1; }
+.spot-takes summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+.spot-takes .takes, #music-takes { margin-top: 8px; }
 .takes-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; }
 .takes { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .takes li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 16px; align-items: center; padding: 14px 16px; border-radius: 12px; background: var(--panel); border: 1px solid var(--border); }

@@ -1502,15 +1502,41 @@ async def fm_station_ad_upload(request: Request, station_id: str = FM_ID, ad_id:
 
 @router.get("/v1/admin/fm/{station_id}/ads/{ad_id}/audio")
 async def fm_station_ad_audio(request: Request, station_id: str = FM_ID, ad_id: str = AD_ID,
-                              take: int = Query(default=0, ge=0, le=9)):
-    """A take of the ad (0: the newest)."""
+                              take: int = Query(default=0, ge=0, le=40), old: bool = False):
+    """A take of the ad (0: the newest); with `old`, one of its kept takes (0: the newest
+    of those)."""
     await who(request, admin=True)
-    return FileResponse(request.app.state.breaks.ad_audio(ad_id, station_id, take),
+    return FileResponse(request.app.state.breaks.ad_audio(ad_id, station_id, take, old),
                         media_type="audio/mpeg")
 
 
 
 # ---------------------------------------------------------------------- a station's music
+
+class TakeChoice(Input):
+    action: Literal["use", "retire", "delete"]
+    made: int = 0          # an ad's take: when it was made (ms)
+    old: bool = False      # ... and whether it is one of the kept ones
+    name: str = Field(default="", pattern=r"^[A-Za-z0-9._-]{0,80}$")  # a jingle's file
+
+
+@router.post("/v1/admin/fm/{station_id}/ads/{ad_id}/takes")
+async def fm_station_ad_take(request: Request, body: TakeChoice, station_id: str = FM_ID,
+                             ad_id: str = AD_ID):
+    """Choose between an ad's takes: `use` puts a kept take back on air, `retire` keeps
+    one that is on air instead, `delete` deletes a kept one. Returns the ad."""
+    await who(request, admin=True)
+    station_data(request, station_id)
+    return request.app.state.breaks.ad_take(ad_id, station_id, body.action, body.made, body.old)
+
+
+@router.post("/v1/admin/fm/{station_id}/music/jingles")
+async def fm_jingle_take(request: Request, body: TakeChoice, station_id: str = FM_ID):
+    """Choose between the station's jingles, as with an ad's takes (`name`: the file)."""
+    await who(request, admin=True)
+    station_data(request, station_id)
+    return request.app.state.breaks.jingle_take(station_id, body.action, body.name)
+
 
 @router.get("/v1/admin/fm/{station_id}/music")
 async def fm_music(request: Request, station_id: str = FM_ID):

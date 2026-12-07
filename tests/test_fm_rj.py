@@ -1055,3 +1055,36 @@ async def test_the_default_voice_model_is_set_and_voices_are_moved_to_it(tmp_pat
         assert kept.status_code == 200
         cast = (await client.get("/backend/v1/admin/fm/voices/cast", headers=ADMIN)).json()["cast"]
         assert cast[0]["voice_id"] == take["id"]
+
+
+async def test_takes_of_an_ad_that_leave_the_air_are_kept_to_put_back(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1", name="Hit Squad")
+        sid = station["id"]
+        ad = (await client.post(f"/backend/v1/admin/fm/{sid}/ads", headers=ADMIN, json={
+            "name": "Spice Garden", "kind": "script", "seconds": 10,
+            "text": "Spice Garden, the best biryani in town. Open late."})).json()
+        await app.state.breaks.settle()
+        for _ in range(2):  # made again twice: one take on air, two kept from before
+            await client.post(f"/backend/v1/admin/fm/{sid}/ads/{ad['id']}/make", headers=ADMIN)
+            await app.state.breaks.settle()
+        path = f"/backend/v1/admin/fm/{sid}/ads"
+        ad = (await client.get(path, headers=ADMIN)).json()["ads"][0]
+        assert len(ad["takes"]) == 1 and len(ad["history"]) == 2
+        heard = await client.get(f"{path}/{ad['id']}/audio?take=1&old=true", headers=ADMIN)
+        assert heard.status_code == 200
+        # A kept take goes back on air, and the one it replaces is kept instead.
+        oldest, on_air = ad["history"][-1], ad["takes"][0]
+        back = await client.post(f"{path}/{ad['id']}/takes", headers=ADMIN, json={
+            "action": "use", "made": oldest["made"], "old": True})
+        assert back.status_code == 200, back.text
+        ad = back.json()
+        assert [t["made"] for t in ad["takes"]] == [oldest["made"]]
+        assert on_air["made"] in [t["made"] for t in ad["history"]] and len(ad["history"]) == 2
+        gone = await client.post(f"{path}/{ad['id']}/takes", headers=ADMIN, json={
+            "action": "delete", "made": on_air["made"], "old": True})
+        assert len(gone.json()["history"]) == 1
+        only = await client.post(f"{path}/{ad['id']}/takes", headers=ADMIN, json={
+            "action": "retire", "made": oldest["made"]})
+        assert only.status_code == 409  # the last one on air stays
