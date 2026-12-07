@@ -716,3 +716,33 @@ async def test_music_is_brought_into_the_bed_library_from_jellyfin(tmp_path):
         assert (await client.get("/backend/v1/admin/fm/beds/lounge/..%2Fx.mp3",
                                  headers=ADMIN)).status_code in (404, 422)
         assert (await client.get("/backend/v1/admin/fm/beds")).status_code == 403
+
+
+async def test_a_spot_being_made_says_what_it_is_doing(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1", name="Hits")
+        gate, handle = asyncio.Event(), world.handle
+
+        async def slow(request):
+            if request.url.host == "comfy.test" and request.url.path == "/prompt":
+                await gate.wait()
+            return await handle(request)
+        app.state.ai.http._transport = httpx.MockTransport(slow)
+        made = await client.post(f"/backend/v1/admin/fm/{station['id']}/ads", headers=ADMIN,
+                                 json={"name": "News", "kind": "ai", "spot": "news",
+                                       "prompt": "Today's news", "seconds": 10})
+        assert made.status_code == 201, made.text
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            ad = (await client.get(f"/backend/v1/admin/fm/{station['id']}/ads",
+                                   headers=ADMIN)).json()["ads"][0]
+            if ad["progress"] and ad["progress"]["stage"] == "Speaking it":
+                break
+        assert ad["making"] and ad["spot"] == "news"
+        assert ad["progress"]["now"] >= ad["progress"]["started"]
+        gate.set()
+        await app.state.breaks.settle()
+        ad = (await client.get(f"/backend/v1/admin/fm/{station['id']}/ads",
+                               headers=ADMIN)).json()["ads"][0]
+        assert ad["status"] == "ready" and ad["progress"] is None

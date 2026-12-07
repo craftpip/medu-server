@@ -537,8 +537,8 @@ button.busy:disabled { opacity: 1; }
 .fm-voices { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .fm-voice { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: center; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; }
 .fm-voice p { margin: 2px 0 0; }
-.fm-ad-form { display: grid; gap: 12px; border-top: 1px solid var(--border); padding-top: 12px; }
-.ad-script-text, .rd-text { font-style: italic; color: var(--dim); }
+.fm-spot-form { display: grid; gap: 12px; border-top: 1px solid var(--border); padding-top: 12px; }
+.spot-script-text, .rd-text { font-style: italic; color: var(--dim); }
 .ai-check { display: grid; gap: 4px; }
 .ai-check p { margin: 0; }
 .ai-check .ok { color: var(--accent-ink); }
@@ -554,15 +554,15 @@ textarea { width: 100%; font: inherit; color: inherit; background: var(--panel2,
 .rd-link { border-color: var(--accent) !important; }
 .rd-link.failed { border-color: var(--danger) !important; }
 .rd-link p { margin: 4px 0 0 66px; }
-.rd-ads { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.rd-brk { background: color-mix(in srgb, var(--accent) 7%, transparent); }
 .page-head.row > div.row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .fm-grid label.check { grid-column: 1 / -1; display: flex !important; }
 .fm-grid label > textarea { grid-column: 1 / -1; }
 /* A station's Ads & news panel opens under its card, across its full width. */
-.fm-station > #fm-ads { grid-column: 1 / -1; margin: 4px 0 0; min-width: 0; }
-.fm-ad { grid-template-columns: minmax(0, 1fr); align-items: start; }
-.fm-ad .row-actions { justify-content: flex-start; flex-wrap: wrap; }
-.fm-ad a { word-break: break-all; }
+.fm-station > #fm-spots { grid-column: 1 / -1; margin: 4px 0 0; min-width: 0; }
+.fm-spot { grid-template-columns: minmax(0, 1fr); align-items: start; }
+.fm-spot .row-actions { justify-content: flex-start; flex-wrap: wrap; }
+.fm-spot a { word-break: break-all; }
 .cohost, .station-music .fm-grid { margin-top: 6px; }
 .music-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 8px; }
 .music-row .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -647,8 +647,8 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .st-tab[hidden] { display: none; }
 .st-tab > .panel, .st-tab .panel { margin-bottom: 0; }
 .st-tab [data-part] { display: grid; gap: 12px; }
-.st-tab #st-ads, .st-tab #st-beds { display: grid; }
-.st-page #fm-ads-close, .st-page #beds-close { display: none; }
+.st-tab #st-spots, .st-tab #st-beds { display: grid; }
+.st-page #fm-spots-close, .st-page #beds-close { display: none; }
 .st-danger { color: var(--danger); margin-left: auto; }
 /* On air: the desk on the left, the schedule beside it. */
 .st-page .fm-rundown { border-top: 0; padding-top: 0; grid-template-columns: minmax(340px, 460px) minmax(0, 1fr); grid-template-rows: auto 1fr; gap: 10px 18px; align-items: start; }
@@ -656,7 +656,7 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .st-page .fm-rundown > p { margin: 0; }
 .st-page .fm-rundown > .rundown { max-height: none; }
 .st-page .rundown > li { background: var(--panel); }
-.st-page .rundown > li.rd-ads { background: color-mix(in srgb, var(--accent) 9%, var(--panel)); }
+.st-page .rundown > li.rd-brk { background: color-mix(in srgb, var(--accent) 9%, var(--panel)); }
 .st-page .studio-air { display: grid; gap: 6px; }
 .st-page .studio-air b { font-size: 21px; line-height: 1.25; }
 .st-page .studio-live { width: fit-content; }
@@ -677,3 +677,17 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
   .st-head .row-actions { grid-column: 1 / -1; justify-content: flex-start; }
 }
 .st-tab .station-music > p { display: none; }
+
+/* A job in progress: what it is doing, a running clock, a moving bar. */
+.progress-line { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 8px; align-items: center; margin: 6px 0 2px; padding: 8px 12px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 10%, transparent); font-size: 13px; }
+.progress-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); animation: progress-pulse 1s ease-in-out infinite; }
+.progress-stage { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.progress-time { font-variant-numeric: tabular-nums; color: var(--dim); }
+.progress-bar { grid-column: 1 / -1; height: 3px; border-radius: 3px; background: var(--track); overflow: hidden; position: relative; }
+.progress-bar::after { content: ""; position: absolute; inset: 0 auto 0 0; width: 35%; border-radius: 3px; background: var(--accent); animation: progress-slide 1.4s ease-in-out infinite; }
+@keyframes progress-pulse { 50% { opacity: .3; } }
+@keyframes progress-slide { from { left: -35%; } to { left: 100%; } }
+.rd-link .progress-line { margin-left: 66px; }
+/* The schedule's row buttons sit at the right edge: their tips open leftwards, inside the page. */
+.rd-ctl .act[data-tip]:hover::after { left: auto; right: 0; translate: none; }
+.st-page .fm-rundown > .rundown { overflow: visible; }

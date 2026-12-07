@@ -697,7 +697,7 @@ class FM:
             info = made.get(key(item_id))
             if info:
                 row.update(type=info["kind"], status=info["status"], text=info["text"],
-                           error=info["error"])
+                           error=info["error"], progress=info["progress"])
                 if info["kind"] == "link":
                     row.update(kind=info["link"], label="Your words" if info["link"] == "say"
                                else LINK_KINDS.get(info["link"], ("",))[0])

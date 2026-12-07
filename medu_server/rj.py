@@ -12,6 +12,7 @@ Ads written from a web search use SearXNG (self-hosted) or the Brave Search API.
 FFmpeg measures what was spoken and makes the MP3s the apps play.
 """
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
@@ -23,6 +24,16 @@ from pathlib import Path
 
 import httpx
 from fastapi import HTTPException
+
+# What a job (an ad, a link, a station's music being made) is doing right now, for the
+# dashboard: whoever runs the job sets a function here, and each step tells it.
+STAGE = contextvars.ContextVar("fm_stage", default=None)
+
+
+def stage(text):
+    tell = STAGE.get()
+    if tell:
+        tell(text)
 
 logger = logging.getLogger(__name__)
 
@@ -626,6 +637,7 @@ class AI:
     async def chat(self, system, user, max_tokens=2000):
         """What the language model says. A reasoning model thinks first, out of the same
         budget: an answer cut off for want of tokens is asked for again with more."""
+        stage("Writing the script")
         base, model, headers = self._llm()
         for budget in (max_tokens, max_tokens * 3):
             body = {"model": model, "temperature": 0.9, "max_tokens": budget,
@@ -659,6 +671,7 @@ class AI:
 
     async def search(self, query, count=6):
         """[{title, url, content}] from the web."""
+        stage(f"Searching the web: {query}"[:120])
         found = self.settings()["search"]
         try:
             if found["provider"] == "searxng":
@@ -828,6 +841,7 @@ class AI:
 
     async def speak(self, voice, text, language="English", style="classic"):
         """`text` in `voice`: the audio ComfyUI made."""
+        stage("Speaking it")
         engine = voice.get("engine", "qwen")
         qwen, code, indic = LANGUAGES.get(language) or LANGUAGES["English"]
         seed = int(hashlib.sha256(text.encode()).hexdigest()[:8], 16)
@@ -867,6 +881,7 @@ class AI:
         slow to load): `beds` instrumental beds of BED_SECONDS and `stings` jingle stings of
         STING_SECONDS, as audio bytes ([beds…, stings…]). Kept small and decoded in tiles:
         five pieces in one job once took ComfyUI past 20 GB of memory."""
+        stage("Making the music: loading the music model takes a few minutes")
         seed = seed if seed is not None else int(time.time()) % 2**31
         graph = {
             "unet": {"class_type": "UNETLoader", "inputs": {
@@ -917,6 +932,7 @@ class AI:
     async def dialogue(self, voices, lines, language="English"):
         """Several hosts talking: `lines` [(name, text)], `voices` {name: voice} (Qwen3-TTS
         voices with a reference). One take, quick turns between them."""
+        stage("Speaking it: the hosts' conversation")
         qwen = (LANGUAGES.get(language) or LANGUAGES["English"])[0]
         if len(voices) == 1 or not qwen or any(
                 v.get("engine", "qwen") != "qwen" or not v.get("reference")
@@ -1206,6 +1222,7 @@ class AI:
             pcm = await asyncio.to_thread(decode, self.ffmpeg, audio)
         pcm = await asyncio.to_thread(trimmed, self.ffmpeg, pcm)
         said = length_of(pcm)
+        stage("Mixing it with the music" if bed else "Finishing the audio")
         if seconds is None:
             await asyncio.to_thread(produce, self.ffmpeg, pcm, path, None, 1.0, bed, sting,
                                     bed_at)

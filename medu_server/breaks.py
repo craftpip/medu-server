@@ -30,6 +30,7 @@ from .rj import (
     LINK_KINDS,
     MUSIC,
     SAMPLE_RATE,
+    STAGE,
     STING_SECONDS,
     TAIL,
     artists_of,
@@ -222,6 +223,7 @@ class Breaks:
     def __init__(self, catalogue, jellyfin, ai):
         self.catalogue, self.jellyfin, self.ai = catalogue, jellyfin, ai
         self.tasks = {}  # break or ad id -> the task making it
+        self.stages = {}  # what each of those is doing now: {id: {stage, since, started}}
         self.lengths = {}  # bed library files' lengths in seconds
         self.rng = random.Random()
         self.clock = time.time  # tests move it (FM shares its clock)
@@ -366,6 +368,21 @@ class Breaks:
                 (self.audio_dir / row[2]).unlink(missing_ok=True)
         db.execute(f"DELETE FROM fm_breaks WHERE {where}", args)
 
+    def follow(self, job_id):
+        """From here on in this task, each step of the work is noted for the dashboard."""
+        started = time.time()
+
+        def tell(text):
+            self.stages[job_id] = {"stage": text, "since": int(time.time() * 1000),
+                                   "started": int(started * 1000)}
+        STAGE.set(tell)
+        tell("Starting")
+
+    def progress(self, job_id):
+        if job_id not in self.tasks or job_id not in self.stages:
+            return None
+        return {**self.stages[job_id], "now": int(time.time() * 1000)}
+
     # ------------------------------------------------------------------ the studio
     # Breaks put on air by hand, and the upkeep of links when the schedule is changed.
 
@@ -486,6 +503,7 @@ class Breaks:
             db.execute(f"UPDATE fm_breaks SET {names} WHERE id=?", (*values.values(), break_id))
 
     async def _make_link(self, identity, break_id, station):
+        self.follow(break_id)
         try:
             with self.catalogue.db() as db:
                 row = db.execute("SELECT * FROM fm_breaks WHERE id=?", (break_id,)).fetchone()
@@ -596,6 +614,7 @@ class Breaks:
                              (station_id,)).fetchone()
         state = json.loads(row[0]) if row else {"status": "none"}
         state["making"] = f"music:{station_id}" in self.tasks
+        state["progress"] = self.progress(f"music:{station_id}")
         return state
 
     def _music_state(self, station_id, state):
@@ -612,6 +631,7 @@ class Breaks:
 
     async def _make_music(self, station_id, station):
         task = f"music:{station_id}"
+        self.follow(task)
         old = self.music(station_id)
         try:
             rj = rj_of(station)
@@ -826,7 +846,8 @@ class Breaks:
                               "ORDER BY start", (station_id, now)).fetchall()
         return [{"id": r["id"], "kind": r["kind"], "start": int(r["start"] * 1000),
                  "seconds": r["seconds"], "status": r["status"], "text": r["text"],
-                 "error": r["error"], "link": json.loads(r["data"]).get("kind", "")}
+                 "error": r["error"], "link": json.loads(r["data"]).get("kind", ""),
+                 "progress": self.progress(r["id"])}
                 for r in rows]
 
     # ------------------------------------------------------------------ ads
@@ -870,7 +891,8 @@ class Breaks:
                 "takes": [{"made": int(t["made"] * 1000), "seconds": t["seconds"],
                            "text": t.get("text", ""), "sources": t.get("sources", []),
                            "keyword": t.get("keyword", "")} for t in reversed(takes)],
-                "next_refresh": due, "making": ad["id"] in self.tasks}
+                "next_refresh": due, "making": ad["id"] in self.tasks,
+                "progress": self.progress(ad["id"])}
 
     def ads(self, station_id=""):
         self.refresh_ads()
@@ -938,6 +960,7 @@ class Breaks:
         self.tasks[ad_id] = asyncio.create_task(self._make_ad(ad_id, station, fresh))
 
     async def _make_ad(self, ad_id, station, fresh):
+        self.follow(ad_id)
         try:
             ad = self._ad(ad_id)
             data, state = ad["data"], ad["state"]
