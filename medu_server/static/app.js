@@ -1381,7 +1381,8 @@ async function loadStations() {
       await api(`/backend/v1/admin/fm/${station.id}`, { method: "DELETE" }); await loadStations();
     }));
     li.append(el("span", "fm-dial", station.frequency || "FM"), info, actions);
-    if (fmOpenRundowns.has(station.id)) fmToggleRundown(li, station, true);
+    // An open studio stays as it is (what is typed or picked in it), under the new card.
+    if (fmOpenRundowns.has(station.id)) { const open = fmStudioBoxes.get(station.id); if (open) li.append(open); else fmToggleRundown(li, station, true); }
     if (adStation?.id === station.id && !$("fm-ads").hidden) { adStation = station; li.append($("fm-ads")); }
     return li;
   }));
@@ -1689,17 +1690,18 @@ function renderAds() {
 // A station's studio: what airs when, an hour or more ahead, and running it by hand. Skip
 // the item on air, put an ad, a jingle, a song or your own words on air, move or remove what
 // is coming. Everyone tuned in follows.
-const fmStudioTimers = new Map();
+const fmStudioTimers = new Map(), fmStudioBoxes = new Map();
 async function fmToggleRundown(li, station, keep = false) {
   let box = li.querySelector(".fm-rundown");
-  if (box && !keep) { box.remove(); fmOpenRundowns.delete(station.id); clearInterval(fmStudioTimers.get(station.id)); fmStudioTimers.delete(station.id); return; }
+  if (box && !keep) { box.remove(); fmOpenRundowns.delete(station.id); fmStudioBoxes.delete(station.id); clearInterval(fmStudioTimers.get(station.id)); fmStudioTimers.delete(station.id); return; }
   fmOpenRundowns.add(station.id);
   if (!box) { box = el("div", "fm-rundown"); li.append(box); }
+  fmStudioBoxes.set(station.id, box);
   fmRenderStudio(box, station, await api(`/backend/v1/admin/fm/${station.id}/rundown`));
   clearInterval(fmStudioTimers.get(station.id));
   // Kept current while open, unless something is being typed or picked in it.
   fmStudioTimers.set(station.id, setInterval(async () => {
-    if (!box.isConnected) { clearInterval(fmStudioTimers.get(station.id)); return; }
+    if (!box.isConnected) { if (!fmOpenRundowns.has(station.id)) clearInterval(fmStudioTimers.get(station.id)); return; }
     if (document.hidden || box.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
     try { fmRenderStudio(box, station, await request(`/backend/v1/admin/fm/${station.id}/rundown`, {})); } catch { /* next time */ }
   }, 15000));
