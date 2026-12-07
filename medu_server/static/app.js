@@ -1111,7 +1111,7 @@ function renderDevices(list) {
     const someoneElse = list.some(d => d !== device && d.now_playing && !d.now_playing.paused);
     const parked = device.now_playing?.paused && someoneElse;
     const now = parked ? null : device.now_playing;
-    const resume = parked ? { track: device.now_playing.track, position_seconds: device.now_playing.position_seconds } : device.resume;
+    const resume = parked ? { track: device.now_playing.track, position_seconds: device.now_playing.position_seconds, fm: device.now_playing.fm } : device.resume;
     const live = now && !now.paused;
     const shown = now || resume;
     const still = { ...device, now_playing: device.now_playing && { ...device.now_playing, position_seconds: null },
@@ -1144,9 +1144,14 @@ function deviceCard(device, now, resume, live, playingSomewhere) {
   if (shown) {
     const t = shown.track || {};
     const box = el("div", "dev-track");
-    const text = el("div"); text.append(el("b", "", t.name || "Untitled"), el("span", "", [t.artists?.join(", "), now ? "" : "last played"].filter(Boolean).join(" · ")));
+    // A station is shown as the station: its name, and only the name of what is on air.
+    const station = shown.fm;
+    const text = el("div");
+    if (station) text.append(el("b", "", [station.frequency, station.name].filter(Boolean).join(" ") || "FM station"),
+      el("span", "", ["FM station", now ? `on air: ${t.name || "…"}` : "last played"].join(" · ")));
+    else text.append(el("b", "", t.name || "Untitled"), el("span", "", [t.artists?.join(", "), now ? "" : "last played"].filter(Boolean).join(" · ")));
     box.append(cover(t.image_id || t.album_id || null, 104), text);
-    if (Number.isFinite(shown.position_seconds)) {
+    if (!station && Number.isFinite(shown.position_seconds)) {
       const prog = el("div", "dev-progress"); const bar = el("i"); const fill = el("b");
       bar.append(fill);
       const at = el("span", "", ""); card._at = at; card._fill = fill;
@@ -1158,7 +1163,7 @@ function deviceCard(device, now, resume, live, playingSomewhere) {
   const actions = el("div", "dev-actions");
   if (device.controllable && now) {
     actions.append(button(now.paused ? "Play" : "Pause", deviceCommand(device, { action: "play_pause" })));
-    actions.append(button("Next", deviceCommand(device, { action: "next" })));
+    if (!now.fm) actions.append(button("Next", deviceCommand(device, { action: "next" })));
   }
   if (device.controllable && !now && playingSomewhere) {
     const move = button("Move music here", async () => {
