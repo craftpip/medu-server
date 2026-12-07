@@ -217,7 +217,8 @@ TAIL = 1.8  # the bed alone after they finish, fading out
 def default_settings():
     return {
         "llm": {"url": "", "model": "", "key": ""},
-        "comfyui": {"url": "", "keep_loaded": True},
+        # `engine`: the voice model new voices are made with ("": Qwen3-TTS).
+        "comfyui": {"url": "", "keep_loaded": True, "engine": ""},
         "search": {"provider": "", "url": "", "key": ""},
         "voices": [],
         # Radio jockeys made on their own (dashboard → Voices), for stations to pick:
@@ -697,6 +698,25 @@ class AI:
     def _voice_out(voice):
         return {k: voice.get(k) for k in ("id", "name", "engine", "description", "text",
                                           "ready", "created", "error", "cloned")}
+
+    def default_engine(self):
+        """The voice model new voices are made with, as set in the dashboard."""
+        engine = self.settings()["comfyui"].get("engine") or "qwen"
+        return engine if engine in ENGINES else "qwen"
+
+    def switch_voices(self, engine):
+        """Every voice that can speaks with `engine` from now on: those with a reference
+        clip (designed or cloned), which Qwen3-TTS and Chatterbox both speak from. How
+        many were changed."""
+        if engine not in ("qwen", "chatterbox"):
+            raise HTTPException(422, "Voices can be switched between Qwen3-TTS and Chatterbox.")
+        data, changed = self.settings(), 0
+        for voice in data["voices"]:
+            if voice.get("reference") and voice.get("engine", "qwen") != engine:
+                voice["engine"] = engine
+                changed += 1
+        self._store(data)
+        return changed
 
     def save(self, changes):
         """Change the connections (llm, comfyui, search). A key left empty keeps the one

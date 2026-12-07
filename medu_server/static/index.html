@@ -241,6 +241,8 @@
             <div class="conn-about"><h3>ComfyUI</h3><p class="dim small">Speaks the words in your hosts' voices.</p></div>
             <div class="conn-fields">
               <label class="field wide"><span class="field-name">Address</span><input id="ai-comfy-url" placeholder="http://localhost:8188"></label>
+              <label class="field wide"><span class="field-name">Default voice model</span><select id="ai-comfy-engine"></select><span class="field-hint" id="ai-comfy-engine-about">New voices, clones and ready-made RJs are made with it. Each voice can still use another.</span></label>
+              <div class="wide"><button type="button" id="ai-comfy-engine-all">Use it for every voice I have</button></div>
               <label class="switch-row wide"><input type="checkbox" id="ai-comfy-keep"><span><b>Keep the voice model loaded between clips</b><span class="field-hint">Faster, but it holds on to GPU memory.</span></span></label>
               <p class="field-hint wide" id="ai-comfy-found"></p>
             </div>

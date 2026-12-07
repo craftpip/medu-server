@@ -1000,6 +1000,15 @@ async def test_takes_of_a_voice_are_kept_to_choose_between(tmp_path):
             made.append(take.json()["id"])
         listed = (await client.get("/backend/v1/admin/fm/voices/takes", headers=ADMIN)).json()
         assert listed["kept"] == 30 and {t["id"] for t in listed["takes"]} == set(made)
+        # Each voice has its own takes: one made while changing another voice isn't here.
+        other = (await client.post("/backend/v1/admin/fm/voices/take", headers=ADMIN, json={
+            "description": "A deep late night voice, slow and close", "engine": "qwen",
+            "language": "English", "of": "ab" * 16})).json()
+        listed = (await client.get("/backend/v1/admin/fm/voices/takes", headers=ADMIN)).json()
+        assert other["id"] not in {t["id"] for t in listed["takes"]}
+        theirs = (await client.get(f"/backend/v1/admin/fm/voices/takes?of={'ab' * 16}",
+                                   headers=ADMIN)).json()
+        assert [t["id"] for t in theirs["takes"]] == [other["id"]]
         # An earlier one is chosen and saved; the others are still there to go back to.
         kept = await client.post("/backend/v1/admin/fm/voices/keep", headers=ADMIN,
                                  json={"take": made[0], "name": "Dev"})
@@ -1018,3 +1027,31 @@ async def test_takes_of_a_voice_are_kept_to_choose_between(tmp_path):
         assert gone.status_code == 204
         assert (await client.delete(f"/backend/v1/admin/fm/voices/takes/{made[0]}",
                                     headers=ADMIN)).status_code == 404  # a voice, not a take
+
+
+async def test_the_default_voice_model_is_set_and_voices_are_moved_to_it(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        lead = await set_up(client)
+        ai = (await client.get("/backend/v1/admin/fm/ai", headers=ADMIN)).json()
+        saved = await client.put("/backend/v1/admin/fm/ai", headers=ADMIN, json={
+            "comfyui": {**{k: ai["comfyui"][k] for k in ("url", "keep_loaded")},
+                        "engine": "chatterbox"}})
+        assert saved.status_code == 200 and saved.json()["comfyui"]["engine"] == "chatterbox"
+        assert app.state.ai.default_engine() == "chatterbox"
+        moved = await client.post("/backend/v1/admin/fm/voices/engine", headers=ADMIN,
+                                  json={"engine": "chatterbox"})
+        assert moved.json()["changed"] >= 1
+        voices = (await client.get("/backend/v1/admin/fm/ai", headers=ADMIN)).json()["voices"]
+        assert next(v for v in voices if v["id"] == lead["id"])["engine"] == "chatterbox"
+        # A ready-made RJ is a take first, and is that RJ once it is saved.
+        take = (await client.post("/backend/v1/admin/fm/voices/take", headers=ADMIN, json={
+            "description": "A bright morning show host, quick and warm", "engine": "chatterbox",
+            "language": "English"})).json()
+        cast = (await client.get("/backend/v1/admin/fm/voices/cast", headers=ADMIN)).json()["cast"]
+        first = cast[0]
+        assert first["text"] and first["voice_id"] is None
+        kept = await client.post("/backend/v1/admin/fm/voices/keep", headers=ADMIN, json={
+            "take": take["id"], "name": first["name"], "cast": first["key"]})
+        assert kept.status_code == 200
+        cast = (await client.get("/backend/v1/admin/fm/voices/cast", headers=ADMIN)).json()["cast"]
+        assert cast[0]["voice_id"] == take["id"]

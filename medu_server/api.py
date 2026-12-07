@@ -683,6 +683,7 @@ class Connection(Input):
 class ComfyConnection(Input):
     url: str = Field(default="", max_length=500, pattern=r"^(https?://\S+)?$")
     keep_loaded: bool = True
+    engine: Literal["", *ENGINES] = ""  # the voice model new voices are made with
 
 
 class SearchConnection(Input):
@@ -785,6 +786,9 @@ class VoiceTake(Input):
     engine: Literal[tuple(ENGINES)] = "qwen"
     language: Literal[tuple(LANGUAGES)] = "English"
     text: str | None = Field(default=None, min_length=8, max_length=400)
+    # Whose take it is: the id of the voice being changed, the ready-made RJ being added,
+    # or "" for a new voice. Each has its own takes.
+    of: str = Field(default="", pattern=r"^([0-9a-f]{32}|[a-z]{0,20})$")
 
 
 class VoiceKeep(Input):
@@ -793,6 +797,7 @@ class VoiceKeep(Input):
     take: str = Field(pattern=r"^[0-9a-f]{32}$")
     name: str = Field(min_length=1, max_length=60)
     into: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    cast: str = Field(default="", pattern=r"^[a-z]{0,20}$")  # the ready-made RJ it is
 
 
 class VoiceLine(Input):
@@ -802,22 +807,26 @@ class VoiceLine(Input):
 TAKES_KEPT = 30
 
 
-def drop_takes(ai, room=1):
-    """Takes are kept, the newest `TAKES_KEPT` of them, to choose between: the oldest go
-    to leave `room` for new ones."""
-    takes = sorted((v for v in ai.settings()["voices"] if v.get("draft")),
+def drop_takes(ai, of="", room=1):
+    """Takes are kept, the newest `TAKES_KEPT` for each voice, to choose between: the
+    oldest go to leave `room` for new ones."""
+    takes = sorted((v for v in ai.settings()["voices"]
+                    if v.get("draft") and v.get("of", "") == of),
                    key=lambda v: v.get("created") or 0)
     for voice in takes[:max(0, len(takes) + room - TAKES_KEPT)]:
         ai.delete_voice(voice["id"])
 
 
 @router.get("/v1/admin/fm/voices/takes")
-async def fm_voice_takes(request: Request):
-    """The takes generated and not saved, newest first (the last 30 are kept): each can be
-    heard at `/v1/admin/fm/voices/{id}/audio` and kept with `/voices/keep`."""
+async def fm_voice_takes(
+        request: Request, of: str = Query("", pattern=r"^([0-9a-f]{32}|[a-z]{0,20})$")):
+    """The takes generated for a voice (`of`: its id, a ready-made RJ's key, or "" for a
+    new voice) and not saved, newest first (the last 30 are kept): each can be heard at
+    `/v1/admin/fm/voices/{id}/audio` and kept with `/voices/keep`."""
     await who(request, admin=True)
     ai = request.app.state.ai
-    takes = [v for v in ai.settings()["voices"] if v.get("draft") and v.get("ready")]
+    takes = [v for v in ai.settings()["voices"]
+             if v.get("draft") and v.get("ready") and v.get("of", "") == of]
     takes.sort(key=lambda v: v.get("created") or 0, reverse=True)
     return {"takes": [{**ai._voice_out(v), "language": v.get("language") or "English"}
                       for v in takes], "kept": TAKES_KEPT}
@@ -840,11 +849,11 @@ async def fm_voice_take(request: Request, body: VoiceTake):
     `/v1/admin/fm/voices/{id}/audio`."""
     await who(request, admin=True)
     ai = request.app.state.ai
-    drop_takes(ai)
+    drop_takes(ai, body.of)
     made = await ai.make_voice("Take", body.description, body.engine, body.language,
                                text=body.text)
     voice = ai.voice(made["id"])
-    voice["draft"] = True
+    voice["draft"], voice["of"] = True, body.of
     ai._put_voice(voice)
     return made
 
@@ -852,7 +861,8 @@ async def fm_voice_take(request: Request, body: VoiceTake):
 @router.post("/v1/admin/fm/voices/clone")
 async def fm_voice_clone(request: Request, said: str = Query("", max_length=600),
                          engine: Literal["qwen", "chatterbox"] = "qwen",
-                         language: Literal[tuple(LANGUAGES)] = "English"):
+                         language: Literal[tuple(LANGUAGES)] = "English",
+                         of: str = Query("", pattern=r"^([0-9a-f]{32}|[a-z]{0,20})$")):
     """A take cloned from a recording of someone speaking: the file as the request body.
     `said`: the words in it, when known. Kept with `/voices/keep`, like a designed take."""
     await who(request, admin=True)
@@ -860,10 +870,10 @@ async def fm_voice_clone(request: Request, said: str = Query("", max_length=600)
     if not data or len(data) > 50 * 1024 * 1024:
         raise HTTPException(422, "Send an audio file of up to 50 MB.")
     ai = request.app.state.ai
-    drop_takes(ai)
+    drop_takes(ai, of)
     made = await ai.clone_voice("Take", data, said, engine, language)
     voice = ai.voice(made["id"])
-    voice["draft"] = True
+    voice["draft"], voice["of"] = True, of
     ai._put_voice(voice)
     return made
 
@@ -887,8 +897,22 @@ async def fm_voice_keep(request: Request, body: VoiceKeep):
         ai._put_voice(kept)
     else:
         kept = {**take, "name": body.name, "draft": False}
+        if body.cast in CAST:
+            kept["cast"] = body.cast
         ai._put_voice(kept)
     return ai._voice_out(kept)
+
+
+class VoiceEngine(Input):
+    engine: Literal["qwen", "chatterbox"]
+
+
+@router.post("/v1/admin/fm/voices/engine")
+async def fm_voices_engine(request: Request, body: VoiceEngine):
+    """Every voice made so far speaks with this voice model from now on (its own sound
+    stays: both models speak from the voice's reference clip). `{"changed": n}`."""
+    await who(request, admin=True)
+    return {"changed": request.app.state.ai.switch_voices(body.engine)}
 
 
 class VoiceName(Input):
@@ -1124,7 +1148,7 @@ async def fm_voice_cast(request: Request):
     made = {v.get("cast"): v["id"] for v in request.app.state.ai.settings()["voices"]
             if v.get("cast")}
     return {"cast": [{"key": key, "name": c[0], "role": c[1], "description": c[2],
-                      "persona": c[4], "voice_id": made.get(key)}
+                      "text": c[3], "persona": c[4], "voice_id": made.get(key)}
                      for key, c in CAST.items()]}
 
 
@@ -1137,8 +1161,9 @@ async def fm_voice_cast_make(request: Request, key: str = PathParam(pattern=r"^[
     ai = request.app.state.ai
     existing = next((v for v in ai.settings()["voices"] if v.get("cast") == key), None)
     name, _, description, text, _ = CAST[key]
-    return await ai.make_voice(name, description, voice_id=existing and existing["id"],
-                               text=text, cast=key)
+    engine = existing["engine"] if existing else ai.default_engine()
+    return await ai.make_voice(name, description, engine if engine != "indic_parler" else "qwen",
+                               voice_id=existing and existing["id"], text=text, cast=key)
 
 
 @router.put("/v1/admin/fm/voices/{voice_id}")
