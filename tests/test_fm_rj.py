@@ -838,3 +838,29 @@ async def test_the_hosts_talk_over_the_song_on_air_and_it_carries_on(tmp_path):
         again = await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN, json={
             "action": "play", "what": "say", "when": "over", "text": "Again!"})
         assert again.status_code == 409, again.text
+
+
+async def test_every_request_to_the_ai_services_is_kept_in_a_history(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1",
+                             rj={"enabled": True, "every": 1, "seconds": 10})
+        await client.get(f"/backend/v1/fm/{station['id']}")
+        await app.state.fm.settle()
+        history = (await client.get("/backend/v1/admin/fm/ai/requests", headers=ADMIN)).json()
+        rows = history["requests"]
+        comfy = [r for r in rows if r["service"] == "ComfyUI"]
+        assert {"Start a job", "Job finished", "Fetch the audio"} <= {r["action"] for r in comfy}
+        # Asking whether a job is done, every second, is not a row of its own.
+        assert not any("history" in r["target"] and r["action"].startswith("GET") for r in rows)
+        assert all(r["ms"] >= 0 and r["at"] > 0 for r in rows)
+        assert rows == sorted(rows, key=lambda r: -r["id"])
+        counted = {s["service"]: s["requests"] for s in history["services"]}
+        assert counted["ComfyUI"] == len(comfy)
+        only = (await client.get("/backend/v1/admin/fm/ai/requests?service=ComfyUI&limit=2",
+                                 headers=ADMIN)).json()["requests"]
+        assert len(only) == 2 and all(r["service"] == "ComfyUI" for r in only)
+        cleared = await client.delete("/backend/v1/admin/fm/ai/requests", headers=ADMIN)
+        assert cleared.status_code == 204
+        after = (await client.get("/backend/v1/admin/fm/ai/requests", headers=ADMIN)).json()
+        assert after["requests"] == []

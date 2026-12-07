@@ -28,7 +28,7 @@ from .devices import Devices, Listener, positions
 
 logger = logging.getLogger(__name__)
 
-ADMIN_TOPICS = {"status", "activity", "failures", "stations", "beds"}
+ADMIN_TOPICS = {"status", "activity", "failures", "stations", "beds", "requests"}
 TOPICS = ADMIN_TOPICS | {"devices"}
 
 
@@ -212,6 +212,8 @@ class Dashboard:
                               {m: [f.name for f in fs] for m, fs in library.items()}])
             if topic == "stations":
                 return self.stations_signature()
+            if topic == "requests":
+                return state.ai.noted
             raise KeyError(topic)
         return await self.shared(f"sig:{topic}", self.tick * 0.9, read)
 
@@ -236,6 +238,8 @@ class Dashboard:
             return {"failures": state.acoustic.failures()}
         if topic == "beds":
             return await state.beds.listing()
+        if topic == "requests":
+            return state.ai.requests()
         if topic == "stations":
             return {"settings": state.fm.admin_list(identity),
                     "live": await state.fm.listing(identity)}

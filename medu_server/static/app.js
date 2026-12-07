@@ -2225,6 +2225,7 @@ function dashTopics() {
   const view = dashView();
   if (view === "status") topics.push("activity", "failures");
   if (view === "fm" && !stPage) topics.push("stations");
+  if (view === "settings") topics.push("requests");
   if (view === "fm" && stPage && bedsStation && !$("fm-beds").hidden) topics.push("beds");
   return topics;
 }
@@ -2269,6 +2270,7 @@ function dashPoll() {
   if (!user?.administrator) return;
   poll();
   if (dashView() === "fm" && !stPage) loadStations();
+  if (dashView() === "settings") loadRequests();
   if (bedsStation && !$("fm-beds").hidden) loadBeds().catch(() => {});
 }
 function dashReceive(message) {
@@ -2282,8 +2284,65 @@ function dashReceive(message) {
   else if (type === "activity") { activityData = data; activityAt = Date.now(); activityShown(); }
   else if (type === "failures") { lastFailures = data.failures || []; failuresAt = Date.now(); renderFailures(); renderActivity(); }
   else if (type === "stations" && !stPage) stationsShow(data.settings, data.live);
+  else if (type === "requests") requestsShow(data);
   else if (type === "beds" && bedsStation) loadBeds(data).catch(() => {});
 }
+
+// ------------------------------------------------------------ Request history (Settings)
+// Every request made to ComfyUI, the language model and the web search. Sent over the
+// dashboard socket when there is a new one; a row is only made once, new ones go on top.
+let requestsData = null, requestsService = "";
+const requestRows = new Map();
+async function loadRequests() {
+  try { requestsShow(await api("/backend/v1/admin/fm/ai/requests")); } catch { /* shown again on the next change */ }
+}
+function requestRow(r) {
+  const failed = r.error || (r.status || 0) >= 400;
+  const tr = el("tr", failed ? "req-bad" : "");
+  const at = new Date(r.at * 1000);
+  const time = el("td", "req-when", at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
+  time.title = at.toLocaleString();
+  const what = el("td", "", r.action); what.title = r.target;
+  const detail = el("td", "req-detail", r.detail || ""); detail.title = r.detail || "";
+  const result = el("td", "req-result", r.error ? r.error : r.status ? (r.status < 400 ? "OK" : `Refused (${r.status})`) : "");
+  result.title = r.error || (r.status ? `HTTP ${r.status}` : "");
+  const took = r.ms >= 60000 ? `${Math.floor(r.ms / 60000)} min ${Math.round(r.ms % 60000 / 1000)} s` : r.ms >= 1000 ? `${(r.ms / 1000).toFixed(1)} s` : `${r.ms} ms`;
+  tr.append(time, el("td", "req-service", r.service), what, detail, result, el("td", "num", took));
+  return tr;
+}
+function requestsShow(data) {
+  requestsData = data;
+  const total = data.services.reduce((n, s) => n + s.requests, 0);
+  const tabs = [{ service: "", requests: total, failed: data.services.reduce((n, s) => n + s.failed, 0) }, ...data.services];
+  if (requestsService && !data.services.some(s => s.service === requestsService)) requestsService = "";
+  place($("req-services"), tabs.map(s => {
+    const id = `req-tab-${s.service}`;
+    let b = [...$("req-services").children].find(c => c.dataset.key === id);
+    if (!b) {
+      b = el("button", "tab"); b.type = "button"; b.dataset.key = id;
+      b.addEventListener("click", () => { requestsService = s.service; requestsShow(requestsData); });
+    }
+    setText(b, `${s.service || "All"} · ${s.requests}${s.failed ? ` (${s.failed} failed)` : ""}`);
+    b.setAttribute("aria-selected", String(requestsService === s.service));
+    return b;
+  }));
+  const shown = data.requests.filter(r => !requestsService || r.service === requestsService);
+  for (const id of [...requestRows.keys()]) if (!data.requests.some(r => r.id === id)) requestRows.delete(id);
+  place($("req-rows"), shown.map(r => {
+    if (!requestRows.has(r.id)) requestRows.set(r.id, requestRow(r));
+    return requestRows.get(r.id);
+  }));
+  setHidden($("req-table"), !shown.length);
+  setHidden($("req-empty"), shown.length > 0);
+  setHidden($("req-clear"), !total);
+  setHidden($("req-more"), total <= data.requests.length);
+  setText("req-more", `Showing the latest ${data.requests.length} of ${total}. The newest ${data.kept} are kept.`);
+}
+$("req-clear").addEventListener("click", async () => {
+  if (!confirm("Clear the whole request history?")) return;
+  await api("/backend/v1/admin/fm/ai/requests", { method: "DELETE" });
+  requestRows.clear(); loadRequests();
+});
 
 // ------------------------------------------------------------ Talk-over music (bed library)
 // The music hosts and ads talk over, by mood: brought in from Jellyfin, or uploaded.

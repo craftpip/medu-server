@@ -190,6 +190,13 @@
           <div class="tile-actions"><button type="button" id="ai-save" class="primary">Save</button><button type="button" id="ai-check" class="ghost">Check connections</button></div>
           <div id="ai-check-result" class="ai-check" hidden></div>
         </section>
+        <section class="panel">
+          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-history"/></svg></span><div><h2>Request history</h2><p class="dim small">Every request MĒDU has made to ComfyUI, the language model and the web search, newest first. It updates by itself.</p></div></div>
+          <div class="req-bar"><div class="tabs" id="req-services"></div><button type="button" id="req-clear" class="ghost small-btn">Clear history</button></div>
+          <p id="req-empty" class="dim small" hidden>No requests yet. They appear here as the stations write, speak and search.</p>
+          <div class="table-wrap"><table class="req-table" id="req-table" hidden><thead><tr><th>When</th><th>To</th><th>What</th><th>Details</th><th>Result</th><th class="num">Took</th></tr></thead><tbody id="req-rows"></tbody></table></div>
+          <p id="req-more" class="faint small" hidden></p>
+        </section>
       </section>
 
       <!-- FM stations (admins) -->

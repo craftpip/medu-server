@@ -757,3 +757,15 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .fm-blocks { margin-top: 6px; }
 .row-actions, .fm-station .row-actions, .music-row .row-actions, #failures .row-actions { gap: 10px; }
 .tile-actions { gap: 12px; }
+
+/* Settings: request history */
+.req-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 4px 0 12px; }
+.req-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.req-table th { text-align: left; font-weight: 600; color: var(--dim); font-size: 12px; padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.req-table td { padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.req-table .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.req-when, .req-service { white-space: nowrap; }
+.req-when { font-variant-numeric: tabular-nums; color: var(--dim); }
+.req-detail { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); }
+.req-result { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.req-bad .req-result { color: var(--danger, #c0392b); font-weight: 600; }

@@ -46,6 +46,7 @@ DIALOGUE_WPS = 1.6
 TEMPO = (0.9, 1.12)
 # How long ComfyUI may take over one clip (a cold model load is slow).
 COMFY_TIMEOUT = 600
+REQUESTS_KEPT = 2000   # the newest requests kept for the dashboard's history
 MUSIC_TIMEOUT = 1800  # the music model can take many minutes to load from a slow disk
 LLM_TIMEOUT = 120
 # How Qwen3-TTS samples a cloned voice: the same for every line a host says.
@@ -546,9 +547,116 @@ class AI:
         self.audio_dir = Path(audio_dir or "data/fm_audio")
         self.comfy_lock = asyncio.Lock()  # one clip at a time: ComfyUI has one GPU
         self.poll = 1.0  # seconds between asking ComfyUI whether a clip is done
+        # Every request to ComfyUI, the language model and the web search is written down
+        # (dashboard → Settings → Request history).
+        self.noted = 0
+        self._send = self.http.request
+        self.http.request = self._logged
+        with self.catalogue.db() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS fm_requests (id INTEGER PRIMARY KEY, "
+                       "at REAL NOT NULL, service TEXT NOT NULL, action TEXT NOT NULL, "
+                       "target TEXT NOT NULL, detail TEXT NOT NULL, status INTEGER, "
+                       "ms INTEGER NOT NULL, error TEXT NOT NULL)")
 
     async def close(self):
         await self.http.aclose()
+
+    # ------------------------------------------------------------------ request history
+
+    async def _logged(self, method, url, **arguments):
+        started, status, error = time.monotonic(), None, ""
+        try:
+            response = await self._send(method, url, **arguments)
+            status = response.status_code
+            return response
+        except httpx.HTTPError as failure:
+            error = str(failure) or type(failure).__name__
+            raise
+        except asyncio.CancelledError:
+            error = "cancelled"
+            raise
+        finally:
+            try:
+                self._note(method, str(url), arguments, status, error,
+                           int((time.monotonic() - started) * 1000))
+            except Exception:  # the history must never break the request it describes
+                logger.exception("request history")
+
+    def _note(self, method, url, arguments, status, error, ms):
+        target = url.split("?")[0]
+        path = target.split("://")[-1].partition("/")[2]
+        # ComfyUI is asked every second whether a job is done: only the job is written down.
+        if path.startswith("history/") and not error and (status or 0) < 400:
+            return
+        body = arguments.get("json") if isinstance(arguments.get("json"), dict) else {}
+        params = arguments.get("params") if isinstance(arguments.get("params"), dict) else {}
+        settings = self.settings()
+        search = settings["search"]
+
+        def at(base):
+            return bool(base) and target.startswith(str(base).rstrip("/"))
+
+        if at(settings["comfyui"].get("url")):
+            service = "ComfyUI"
+            if path.endswith("prompt"):
+                nodes = sorted({n.get("class_type", "") for n in (body.get("prompt") or {}).values()
+                                if isinstance(n, dict)} - {""})
+                action, detail = "Start a job", ", ".join(nodes)
+            elif path.endswith("view"):
+                action, detail = "Fetch the audio", str(params.get("filename") or "")
+            elif "upload" in path:
+                action, detail = "Send a clip", ""
+            elif path.endswith("object_info"):
+                action, detail = "List its models", ""
+            elif path.endswith("free"):
+                action, detail = "Free its memory", ""
+            else:
+                action, detail = f"{method} /{path}", ""
+        elif at(settings["llm"].get("url")):
+            service = "Language model"
+            if path.endswith("chat/completions"):
+                asked = next((m.get("content", "") for m in reversed(body.get("messages") or [])
+                              if m.get("role") == "user"), "")
+                action = "Write"
+                detail = (f"{body.get('model', '')} · up to {body.get('max_tokens', '?')} tokens"
+                          f" · {asked}")
+            else:
+                action, detail = "List its models", ""
+        else:
+            service = {"navigator": "Navigator", "searxng": "SearXNG",
+                       "brave": "Brave Search"}.get(search.get("provider"), "Web search")
+            queries = ((body.get("params") or {}).get("arguments") or {}).get("queries")
+            action = "Search the web"
+            detail = ", ".join(queries) if queries else str(params.get("q") or "")
+        self.record(service, action, target, " ".join(detail.split())[:400], status, ms, error)
+
+    def record(self, service, action, target, detail, status, ms, error=""):
+        with self.catalogue.db() as db:
+            db.execute("INSERT INTO fm_requests (at, service, action, target, detail, status, "
+                       "ms, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (time.time(), service, action, target, detail, status, ms, error[:300]))
+            db.execute("DELETE FROM fm_requests WHERE id <= (SELECT MAX(id) FROM fm_requests) - ?",
+                       (REQUESTS_KEPT,))
+        self.noted += 1
+
+    def requests(self, service="", limit=200):
+        """The latest requests, newest first, and how many each service has had."""
+        with self.catalogue.db() as db:
+            rows = db.execute(
+                "SELECT id, at, service, action, target, detail, status, ms, error "
+                "FROM fm_requests WHERE (?='' OR service=?) ORDER BY id DESC LIMIT ?",
+                (service, service, max(1, min(int(limit), 1000)))).fetchall()
+            counts = db.execute("SELECT service, COUNT(*), SUM(error<>'' OR status>=400) "
+                                "FROM fm_requests GROUP BY service ORDER BY service").fetchall()
+        names = ("id", "at", "service", "action", "target", "detail", "status", "ms", "error")
+        return {"requests": [dict(zip(names, row)) for row in rows],
+                "services": [{"service": c[0], "requests": c[1], "failed": c[2] or 0}
+                             for c in counts], "kept": REQUESTS_KEPT}
+
+    def forget_requests(self):
+        with self.catalogue.db() as db:
+            db.execute("DELETE FROM fm_requests")
+        self.noted += 1
 
     # ------------------------------------------------------------------ settings
 
@@ -824,6 +932,7 @@ class AI:
                 raise HTTPException(502, "ComfyUI refused the job: " + response.text[:300])
             prompt_id = response.json()["prompt_id"]
             started = time.monotonic()
+            took = lambda: int((time.monotonic() - started) * 1000)  # noqa: E731
             while True:
                 await asyncio.sleep(self.poll)
                 try:
@@ -835,12 +944,17 @@ class AI:
                 if entry:
                     break
                 if time.monotonic() - started > timeout:
+                    self.record("ComfyUI", "Job gave up", f"{base}/history/{prompt_id}",
+                                "", None, took(), "took too long")
                     raise HTTPException(504, "ComfyUI took too long")
         status = entry.get("status") or {}
         if status.get("status_str") == "error":
             message = next((m[1].get("exception_message") for m in status.get("messages", [])
                             if m[0] == "execution_error"), "")
+            self.record("ComfyUI", "Job failed", f"{base}/history/{prompt_id}", "", None,
+                        took(), message or "unknown error")
             raise HTTPException(502, f"ComfyUI failed: {message or 'unknown error'}"[:300])
+        self.record("ComfyUI", "Job finished", f"{base}/history/{prompt_id}", "", 200, took())
         outputs = entry.get("outputs") or {}
         files = [a for node in sorted(outputs) for a in outputs[node].get("audio", [])
                  if a.get("type", "output") == "output"]

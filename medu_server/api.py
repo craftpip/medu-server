@@ -706,6 +706,19 @@ async def fm_ai_save(request: Request, body: AISettings):
     return request.app.state.ai.save(body.model_dump(exclude_none=True))
 
 
+@router.get("/v1/admin/fm/ai/requests")
+async def fm_ai_requests(request: Request, service: str = "", limit: int = 200):
+    """Every request made to ComfyUI, the language model and the web search, newest first."""
+    await who(request, admin=True)
+    return request.app.state.ai.requests(service, limit)
+
+
+@router.delete("/v1/admin/fm/ai/requests", status_code=204)
+async def fm_ai_requests_clear(request: Request):
+    await who(request, admin=True)
+    request.app.state.ai.forget_requests()
+
+
 @router.post("/v1/admin/fm/ai/check")
 async def fm_ai_check(request: Request):
     """Try each connection: the speech models ComfyUI has (and which MĒDU recommends), a
