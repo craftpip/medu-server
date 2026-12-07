@@ -403,12 +403,14 @@ class Breaks:
     async def speak(self, identity, station_id, station, text):
         """Words for the hosts to say, spoken now exactly as given ("Zara: …" lines for
         several hosts), over the station's music: what `air_words` puts on air."""
-        hosts = len(rj_of(station)["hosts"])
-        seconds = float(min(90, max(8, round(
-            len(text.split()) / (2.6 if hosts < 2 else 1.6) + 6))))
         break_id = uuid.uuid4().hex
-        _, path = await self.link(identity, station, {"kind": "say", "say": text},
-                                  seconds, f"links/{break_id}.mp3", station_id)
+        # At its own length: the words, with the music a moment before and after.
+        _, path = await self.link(identity, station, {"kind": "say", "say": text}, None,
+                                  f"links/{break_id}.mp3", station_id)
+        seconds = round(await asyncio.to_thread(
+            duration_of, self.ai.ffmpeg, self.audio_dir / path), 3)
+        if seconds < 1:
+            raise HTTPException(502, "That couldn't be spoken: try again.")
         return {"id": break_id, "seconds": seconds, "text": text, "path": path}
 
     def air_words(self, db, station_id, spoken):
@@ -449,8 +451,10 @@ class Breaks:
             row = db.execute("SELECT data, status FROM fm_breaks WHERE id=?",
                              (item_id,)).fetchone()
             data = json.loads(row[0])
+            if data.get("kind") == "say":  # the studio's own words: about no song
+                continue
             after = next((e[1] for e in entries[n + 1:] if key(e[1]) not in kinds), None)
-            if data.get("kind") != "say" and n > 0 and (
+            if n > 0 and run and (
                     data.get("after") != after or data.get("before", [])[-1:] != run[-1:]):
                 data.update(before=run[-4:] or data.get("before", []), after=after)
                 if start > now + 45 and row[1] != "making":

@@ -699,7 +699,8 @@ class FM:
                 row.update(type=info["kind"], status=info["status"], text=info["text"],
                            error=info["error"])
                 if info["kind"] == "link":
-                    row.update(kind=info["link"], label=LINK_KINDS.get(info["link"], ("",))[0])
+                    row.update(kind=info["link"], label="Your words" if info["link"] == "say"
+                               else LINK_KINDS.get(info["link"], ("",))[0])
                 else:
                     item = breaks.item(item_id, {})
                     row.update(title=item["Name"])
