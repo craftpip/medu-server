@@ -728,7 +728,7 @@ body:has(#playerbar:not([hidden])) main { padding-bottom: 130px; }
 .desk-talk { display: grid; gap: 10px; }
 .desk-talk[hidden] { display: none; }
 .desk-talk textarea { width: 100%; }
-.desk-talk-go { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.desk-talk-go { display: flex; gap: 8px; }
 .desk-said { margin: 8px 0 0; font-weight: 600; }
 .desk-talk .takes li { grid-template-columns: 1fr; padding: 10px 12px; }
 .desk-talk .takes .row-actions { justify-content: flex-start; }

@@ -847,12 +847,17 @@ class FM:
             if not voice.get("draft") and voice.get("ready"):
                 library.setdefault(voice["name"].casefold(), {
                     "name": voice["name"], "voice_id": voice["id"], "persona": ""})
-        extra = []
+        extra, named = [], []
         for line in text.splitlines():
             who = line.partition(":")[0].strip().casefold() if ":" in line else ""
             if who and who not in known and who in library and library[who]["voice_id"]:
                 known.add(who)
                 extra.append(library[who])
+            if who in known and who not in named:
+                named.append(who)
+        if named:  # who is heard, by their names as they are written
+            spelled = {h["name"].casefold(): h["name"] for h in [*rj["hosts"], *extra]}
+            name = ", ".join(spelled[who] for who in named)
         if extra:
             cohosts = [*(station.get("rj") or {}).get("cohosts", []), *extra]
             station = {**station, "rj": {**(station.get("rj") or {}), "enabled": True,
