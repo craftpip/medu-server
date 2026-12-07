@@ -48,6 +48,9 @@ TEMPO = (0.9, 1.12)
 COMFY_TIMEOUT = 600
 MUSIC_TIMEOUT = 1800  # the music model can take many minutes to load from a slow disk
 LLM_TIMEOUT = 120
+# How Qwen3-TTS samples a cloned voice: the same for every line a host says.
+CLONE_SAMPLING = {"temperature": 0.7, "top_p": 0.9, "top_k": 50, "repetition_penalty": 1.05}
+LINE_GAP = 0.22  # seconds between two hosts' lines
 
 # The speech models MĒDU knows how to drive, by the ComfyUI node that provides each.
 ENGINES = {
@@ -889,12 +892,30 @@ class AI:
                 "attention": "sdpa", "unload_model_after_generate": self._unload()}},
             "2": self._save("1")})
 
+    @staticmethod
+    def voice_seed(voice):
+        """The seed a voice always speaks with, from its id: the same voice sampled the same
+        way on every line and every link (a seed per text made each take a different
+        person)."""
+        key = str(voice.get("id") or voice.get("reference") or voice.get("name") or "")
+        return int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % 2**31
+
+    def _clone(self, load, voice, text, language):
+        """A Qwen3-TTS VoiceClone node saying `text` from `voice`'s reference (loaded by the
+        node `load`), with its own seed and the same sampling every time."""
+        return {"class_type": "FB_Qwen3TTSVoiceClone", "inputs": {
+            "target_text": text, "model_choice": "1.7B", "device": "auto",
+            "precision": "bf16", "language": language, "ref_audio": [load, 0],
+            "ref_text": voice.get("text") or "", "x_vector_only": not voice.get("text"),
+            "seed": self.voice_seed(voice), **CLONE_SAMPLING, "attention": "sdpa",
+            "unload_model_after_generate": self._unload()}}
+
     async def speak(self, voice, text, language="English", style="classic"):
         """`text` in `voice`: the audio ComfyUI made."""
         stage("Speaking it")
         engine = voice.get("engine", "qwen")
         qwen, code, indic = LANGUAGES.get(language) or LANGUAGES["English"]
-        seed = int(hashlib.sha256(text.encode()).hexdigest()[:8], 16)
+        seed = self.voice_seed(voice)
         if engine == "indic_parler" or (engine == "qwen" and not qwen and indic):
             delivery = STYLES.get(style, STYLES["classic"])[2]
             return await self._run({
@@ -919,12 +940,8 @@ class AI:
                 "seed": seed, "use_watermark": False, "device": "auto", "dtype": "auto",
                 "attention_mode": "sdpa", "crash_protection_template": "hmm ,, {seg} hmm ,,",
                 "audio_prompt": ["1", 0]}}, "3": self._save("2")})
-        return await self._run({"1": load, "2": {"class_type": "FB_Qwen3TTSVoiceClone", "inputs": {
-            "target_text": text, "model_choice": "1.7B", "device": "auto",
-            "precision": "bf16", "language": qwen, "ref_audio": ["1", 0],
-            "ref_text": voice.get("text") or "", "x_vector_only": not voice.get("text"),
-            "seed": seed % 2**31, "attention": "sdpa",
-            "unload_model_after_generate": self._unload()}}, "3": self._save("2")})
+        return await self._run({"1": load, "2": self._clone("1", voice, text, qwen),
+                                "3": self._save("2")})
 
     async def music(self, tags, beds=1, stings=2, seed=None):
         """A station's music, made in one ComfyUI job so the music model loads once (it is
@@ -981,17 +998,44 @@ class AI:
 
     async def dialogue(self, voices, lines, language="English"):
         """Several hosts talking: `lines` [(name, text)], `voices` {name: voice} (Qwen3-TTS
-        voices with a reference). One take, quick turns between them."""
+        voices with a reference). Every line is cloned from its host's own reference, with
+        that host's seed and the same sampling as anything else the host says, so a host
+        sounds like the same person on every line; the lines are joined with short pauses.
+        All the lines are one ComfyUI job."""
         stage("Speaking it: the hosts' conversation")
         qwen = (LANGUAGES.get(language) or LANGUAGES["English"])[0]
         if len(voices) == 1 or not qwen or any(
                 v.get("engine", "qwen") != "qwen" or not v.get("reference")
                 for v in voices.values()):
-            # One host, or a voice the dialogue model can't speak: each line on its own.
-            parts = [await asyncio.to_thread(decode, self.ffmpeg, await self.speak(
-                voices[name], text, language)) for name, text in lines]
-            gap = b"\0\0" * int(SAMPLE_RATE * 0.18)
-            return gap.join([await asyncio.to_thread(trimmed, self.ffmpeg, p) for p in parts])
+            # One host, or a voice Qwen3-TTS can't clone: each line on its own.
+            clips = [await self.speak(voices[name], text, language) for name, text in lines]
+        else:
+            graph, loads = {}, {}
+            for name, voice in voices.items():
+                loads[name] = f"l{len(loads)}"
+                graph[loads[name]] = {"class_type": "LoadAudio",
+                                      "inputs": {"audio": voice["reference"]}}
+            for n, (name, text) in enumerate(lines):
+                graph[f"c{n:03d}"] = self._clone(loads[name], voices[name], text, qwen)
+                graph[f"s{n:03d}"] = self._save(f"c{n:03d}")  # saves sort in line order
+            try:
+                clips = await self._run(graph, every=True)
+                if len(clips) != len(lines):
+                    raise HTTPException(502, "ComfyUI saved the wrong number of lines")
+            except HTTPException as error:
+                if error.status_code != 502 or "reached" in str(error.detail):
+                    raise  # not set up, unreachable or too slow: the dialogue model won't help
+                logger.warning("FM: the hosts' lines couldn't be cloned (%s): "
+                               "the dialogue model speaks them instead", error.detail)
+                return await self._dialogue_take(voices, lines, qwen)
+        parts = [await asyncio.to_thread(trimmed, self.ffmpeg, await asyncio.to_thread(
+            decode, self.ffmpeg, clip)) for clip in clips]
+        return (b"\0\0" * int(SAMPLE_RATE * LINE_GAP)).join(parts)
+
+    async def _dialogue_take(self, voices, lines, qwen):
+        """The fallback: the whole script in one Qwen3-TTS dialogue take. It cuts the lines
+        at every comma and samples the pieces in batches, so a host can drift between
+        pieces; used only when cloning line by line fails."""
         graph, bank = {}, {}
         roles = {name: f"Host{n}" for n, name in enumerate(voices, 1)}
         for n, (name, voice) in enumerate(voices.items(), 1):
@@ -1010,8 +1054,8 @@ class AI:
                 "device": "auto", "precision": "bf16", "language": qwen,
                 "pause_linebreak": 0.15, "period_pause": 0.25, "comma_pause": 0.1,
                 "question_pause": 0.3, "hyphen_pause": 0.1, "merge_outputs": True,
-                "batch_size": 4, "temperature": 0.9, "attention": "sdpa",
-                "seed": int(hashlib.sha256(script.encode()).hexdigest()[:8], 16),
+                "batch_size": 4, **CLONE_SAMPLING, "attention": "sdpa",
+                "seed": self.voice_seed(next(iter(voices.values()))),
                 "unload_model_after_generate": self._unload()}},
             "save": self._save("talk")}
         audio = await self._run(graph)

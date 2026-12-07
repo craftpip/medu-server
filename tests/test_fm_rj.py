@@ -44,6 +44,7 @@ class Studio(OnAir):
         self.say = None  # what the language model says, if not the default
         self.llm_down = False
         self.frees = 0
+        self.refuse = None  # a graph ComfyUI refuses, if any
 
     async def handle(self, request):
         host, path = request.url.host, request.url.path
@@ -54,16 +55,20 @@ class Studio(OnAir):
                 graph = json.loads(await request.aread())["prompt"]
                 self.prompts.append(graph)
                 job = f"job{len(self.prompts)}"
-                text = next((n["inputs"].get("target_text") or n["inputs"].get("text")
-                             or n["inputs"].get("script")
-                             for n in graph.values() if {"target_text", "text", "script"}
-                             & set(n["inputs"])), "")
-                text = " ".join(w for w in text.split() if not w.endswith(":"))
                 saves = sorted(k for k, n in graph.items() if n["class_type"] == "SaveAudio")
+                if self.refuse and self.refuse(graph):
+                    return httpx.Response(400, json={"error": "refused"})
                 music = {k: n["inputs"]["seconds"] for k, n in graph.items()
                          if n["class_type"] == "EmptyAceStep1.5LatentAudio"}
+
+                def said(save):  # what the node a save saves says
+                    node = graph[graph[save]["inputs"]["audio"][0]]["inputs"]
+                    text = (node.get("target_text") or node.get("text")
+                            or node.get("script") or "")
+                    text = " ".join(w for w in text.split() if not w.endswith(":"))
+                    return max(1.0, len(text.split()) / WORDS_PER_SECOND)
                 self.jobs[job] = ([music[k] for k in sorted(music)] if music
-                                  else [max(1.0, len(text.split()) / WORDS_PER_SECOND)])
+                                  else [said(save) for save in saves])
                 self.jobs[job + "saves"] = saves
                 return httpx.Response(200, json={"prompt_id": job})
             if path.startswith("/history/"):
@@ -505,18 +510,35 @@ async def test_hosts_banter_over_the_stations_music_with_jingles(tmp_path):
         played = await client.get(f"/backend/v1/admin/fm/{station['id']}/music/{bed}",
                                   headers=ADMIN)
         assert played.status_code == 200
-        # A link: the hosts talk to each other, in one dialogue take, over the bed.
+        # A link: the hosts talk to each other, over the bed. Each line is cloned from its
+        # host's own reference with that host's own seed, all in one ComfyUI job, so a host
+        # sounds like the same person on every line.
         world.say = ("Zara: You're locked in to the Hit Squad, oh my gosh!\n"
                      "Max: Ha! She says that every time.\nZara: Because it's true!")
         heard = (await client.get(f"/backend/v1/fm/{station['id']}")).json()
         await app.state.breaks.settle()
         system = world.chats[-1]["messages"][0]["content"]
         assert "Max: the cheeky hype man" in system and "'Name: words'" in system
-        talk = next(g for g in reversed(world.prompts) if any(
-            n["class_type"] == "FB_Qwen3TTSDialogueInference" for n in g.values()))
-        script = next(n for n in talk.values()
-                      if n["class_type"] == "FB_Qwen3TTSDialogueInference")["inputs"]["script"]
-        assert script.count("\n") >= 2 and script.splitlines()[1].startswith("Host2: Ha!"), script
+        talk = next(g for g in reversed(world.prompts) if sum(
+            n["class_type"] == "FB_Qwen3TTSVoiceClone" for n in g.values()) > 1)
+        clones = [talk[k]["inputs"] for k in sorted(talk)
+                  if talk[k]["class_type"] == "FB_Qwen3TTSVoiceClone"]
+        assert [c["target_text"][:4] for c in clones] == ["You'", "Ha! ", "Beca"]
+        assert not any(n["class_type"] == "FB_Qwen3TTSDialogueInference"
+                       for n in talk.values())
+        loads = [c["ref_audio"][0] for c in clones]  # the host's own reference clip
+        assert loads[0] == loads[2] != loads[1]
+        zara, max_line, zara_again = clones
+        assert zara["seed"] == zara_again["seed"] != max_line["seed"]
+        assert zara["ref_text"] == zara_again["ref_text"] and zara["ref_text"]
+        sampling = ("temperature", "top_p", "top_k", "repetition_penalty")
+        assert all(c[k] == zara[k] for c in clones for k in sampling)
+        assert sum(n["class_type"] == "SaveAudio" for n in talk.values()) == 3
+        # Zara on her own (a jingle) speaks with that same seed.
+        alone = [g["2"]["inputs"] for g in world.prompts
+                 if g.get("2", {}).get("class_type") == "FB_Qwen3TTSVoiceClone"]
+        assert alone and all(a["seed"] == zara["seed"] for a in alone
+                             if a["ref_text"] == zara["ref_text"])
         link = next(e["item"] for e in [heard["now"], *heard["next"]]
                     if e["item"].get("MeduFm", {}).get("break") == "link")
         audio = await client.get(f"/Audio/{link['Id']}/universal")
@@ -525,6 +547,28 @@ async def test_hosts_banter_over_the_stations_music_with_jingles(tmp_path):
         path.write_bytes(audio.content)
         from medu_server.rj import decode, length_of
         assert abs(length_of(decode("ffmpeg", audio.content)) - 20) < 0.3
+
+
+async def test_hosts_lines_fall_back_to_one_dialogue_take_if_cloning_fails(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        lead = await set_up(client)
+        other = (await client.post("/backend/v1/admin/fm/voices/cast/max",
+                                   headers=ADMIN)).json()
+        ai = app.state.ai
+        voices = {"Zara": ai.voice(lead["id"]), "Max": ai.voice(other["id"])}
+        lines = [("Zara", "Hello there, night owls."), ("Max", "Ha! Hello."),
+                 ("Zara", "Stay with us.")]
+        from medu_server.rj import length_of
+        pcm = await ai.dialogue(voices, lines)
+        both = world.prompts[-1]
+        assert sum(n["class_type"] == "FB_Qwen3TTSVoiceClone" for n in both.values()) == 3
+        assert length_of(pcm) > 3  # three lines and the pauses between them
+        world.refuse = lambda graph: sum(n["class_type"] == "FB_Qwen3TTSVoiceClone"
+                                         for n in graph.values()) > 1
+        pcm = await ai.dialogue(voices, lines)
+        take = world.prompts[-1]
+        assert any(n["class_type"] == "FB_Qwen3TTSDialogueInference" for n in take.values())
+        assert length_of(pcm) > 1
 
 
 def test_frequencies_are_said_like_a_host_says_them():
