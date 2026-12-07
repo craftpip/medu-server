@@ -211,6 +211,7 @@ LEAD_IN = 1.2  # the bed alone before the voices start
 VOICE_CHAIN = ("deesser=i=0.5:m=0.6:f=0.5,highpass=f=90,acompressor=threshold=-22dB:ratio=4:"
                "attack=4:release=90:makeup=5,equalizer=f=180:t=q:w=1:g=1.5,"
                "equalizer=f=3200:t=q:w=1.2:g=3,alimiter=limit=0.95:level=false")
+CHATTERBOX_SHORT = 21  # letters; see `speak`
 LOUDNESS = "loudnorm=I=-14:TP=-1:LRA=9"
 TAIL = 1.8  # the bed alone after they finish, fading out
 
@@ -1088,6 +1089,15 @@ class AI:
         if not voice.get("reference"):
             raise HTTPException(409, f"The voice \"{voice.get('name')}\" isn't made yet.")
         load = {"class_type": "LoadAudio", "inputs": {"audio": voice["reference"]}}
+        # Chatterbox can't say a line shorter than about 21 letters: its node pads one with
+        # "hmm" at both ends, which is heard. Such a line is spoken by Qwen3-TTS from the
+        # same reference instead (Chatterbox still, with the padding, if that fails).
+        if engine == "chatterbox" and qwen and len(text.strip()) < CHATTERBOX_SHORT:
+            try:
+                return await self._run({"1": load, "2": self._clone("1", voice, text, qwen),
+                                        "3": self._save("2")})
+            except HTTPException as error:
+                logger.warning("A short line stays with Chatterbox: %s", error.detail)
         if engine == "chatterbox" or not qwen:
             if not code:
                 raise HTTPException(422, f"{language} needs Indic Parler-TTS.")
