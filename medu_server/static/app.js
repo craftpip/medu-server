@@ -1722,7 +1722,7 @@ async function loadCast() {
     const actions = el("div", "row-actions");
     if (c.voice_id) actions.append(button("Play", () => hear(`/backend/v1/admin/fm/voices/${c.voice_id}/audio`, c.name, c.role)));
     // Opens the workshop filled in with this RJ: nothing is made or saved until you say so.
-    actions.append(button(c.voice_id ? "Edit" : "Add", () => {
+    actions.append(button(c.voice_id ? "Edit" : "Add voice", () => {
       const made = c.voice_id && fmAI.voices.find(v => v.id === c.voice_id);
       voiceShop(made || null, made ? null : [$("fm-cast"), c.key]);
       if (!made) {
