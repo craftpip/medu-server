@@ -15,7 +15,7 @@ from .audiomuse import ProviderUnavailable
 from .devices import client_info
 from .fm import DEFAULT_REFRESH_HOURS
 from .jellyfin import key, valid_id
-from .rj import ENGINES, LANGUAGES, LINK_KINDS, STYLES
+from .rj import CAST, ENGINES, LANGUAGES, LINK_KINDS, STYLES
 
 router = APIRouter(prefix="/backend")
 
@@ -609,6 +609,13 @@ class Source(Input):
         return {"type": self.type, "ids": list(dict.fromkeys(self.ids))}
 
 
+class CoHost(Input):
+    """Another host on air with the RJ: links become a conversation between them."""
+    name: str = Field(min_length=1, max_length=60)
+    voice_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    persona: str = Field(default="", max_length=500)
+
+
 class Jockey(Input):
     """A station's radio jockey: who they are, how they talk, the kinds of link they do, a
     link after every `every` songs, each `seconds` long, spoken in `voice_id`'s voice.
@@ -626,6 +633,10 @@ class Jockey(Input):
     seconds: int = Field(default=15, ge=6, le=60)
     voice_id: str = Field(default="", pattern=r"^[0-9a-f]{0,32}$")
     language: Literal[tuple(LANGUAGES)] = "English"
+    cohosts: list[CoHost] = Field(default_factory=list, max_length=2)
+    music: bool = True
+    music_style: str = Field(default="", max_length=500)
+    ident_voice_id: str = Field(default="", pattern=r"^[0-9a-f]{0,32}$")
 
 
 class StationAds(Input):
@@ -752,6 +763,30 @@ async def fm_voice_create(request: Request, body: Voice):
     when the model has to load). Its sample is at `/v1/admin/fm/voices/{id}/audio`."""
     await who(request, admin=True)
     return await request.app.state.ai.make_voice(**body.model_dump())
+
+
+@router.get("/v1/admin/fm/voices/cast")
+async def fm_voice_cast(request: Request):
+    """Ready-made RJ voices for different shows, and which of them are already made."""
+    await who(request, admin=True)
+    made = {v.get("cast"): v["id"] for v in request.app.state.ai.settings()["voices"]
+            if v.get("cast")}
+    return {"cast": [{"key": key, "name": c[0], "role": c[1], "description": c[2],
+                      "persona": c[4], "voice_id": made.get(key)}
+                     for key, c in CAST.items()]}
+
+
+@router.post("/v1/admin/fm/voices/cast/{key}", status_code=201)
+async def fm_voice_cast_make(request: Request, key: str = PathParam(pattern=r"^[a-z]{2,20}$")):
+    """Make one of the ready-made RJ voices (designed in character)."""
+    await who(request, admin=True)
+    if key not in CAST:
+        raise HTTPException(404, "No such voice in the cast")
+    ai = request.app.state.ai
+    existing = next((v for v in ai.settings()["voices"] if v.get("cast") == key), None)
+    name, _, description, text, _ = CAST[key]
+    return await ai.make_voice(name, description, voice_id=existing and existing["id"],
+                               text=text, cast=key)
 
 
 @router.put("/v1/admin/fm/voices/{voice_id}")
@@ -1008,4 +1043,32 @@ async def fm_station_ad_audio(request: Request, station_id: str = FM_ID, ad_id: 
     """A take of the ad (0: the newest)."""
     await who(request, admin=True)
     return FileResponse(request.app.state.breaks.ad_audio(ad_id, station_id, take),
+                        media_type="audio/mpeg")
+
+
+
+# ---------------------------------------------------------------------- a station's music
+
+@router.get("/v1/admin/fm/{station_id}/music")
+async def fm_music(request: Request, station_id: str = FM_ID):
+    """The station's music: beds the hosts talk over, stings, and jingles (its name shouted
+    over a sting), with `status` and `making`."""
+    await who(request, admin=True)
+    station_data(request, station_id)
+    return request.app.state.breaks.music(station_id)
+
+
+@router.post("/v1/admin/fm/{station_id}/music", status_code=202)
+async def fm_music_make(request: Request, station_id: str = FM_ID):
+    """Make (again) the station's music, in the background: a few minutes, mostly loading
+    the music model."""
+    await who(request, admin=True)
+    return request.app.state.breaks.make_music(station_id, station_data(request, station_id))
+
+
+@router.get("/v1/admin/fm/{station_id}/music/{name}")
+async def fm_music_file(request: Request, station_id: str = FM_ID,
+                        name: str = PathParam(pattern=r"^[a-z]+-[0-9a-f]{8}-\d+\.mp3$")):
+    await who(request, admin=True)
+    return FileResponse(request.app.state.breaks.music_file(station_id, name),
                         media_type="audio/mpeg")

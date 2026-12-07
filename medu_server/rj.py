@@ -124,6 +124,68 @@ REFERENCE_TEXT = ("Hey, good evening and welcome back! You're listening to the b
                   "something you're going to love. Stay right here with me.")
 
 
+# A cast of ready-made RJ voices, for different shows. Each is designed from its description
+# saying its reference line in character, so every clone of it keeps that energy.
+CAST = {
+    "zara": ("Zara", "Morning show host", "A young woman radio DJ hosting a hit-music "
+             "morning show: bursting with excitement, bubbly and cheeky, a big smile you can "
+             "hear, fast and punchy delivery with lots of pitch movement, little laughs "
+             "between phrases, loud and bright like a top pop radio host.",
+             "Good morning, good morning, GOOD morning! You are locked in, and oh my gosh, "
+             "have we got a show for you today! Let's go!",
+             "the bubbly, excitable lead host who loves a terrible pun"),
+    "max": ("Max", "Co-host and hype man", "A young man radio co-host and hype man: loud, "
+            "playful and cheeky, laughs easily, high energy, quick comic timing, warm and "
+            "friendly, classic top forty radio energy.",
+            "Ha! Yes! That one never gets old, does it? Max here, and trust me, the next hour "
+            "is absolutely stacked. Turn it up!",
+            "the loud, cheeky hype man who teases the other hosts"),
+    "dev": ("Dev", "Deadpan producer", "A young man, a radio producer dragged on air: dry, "
+            "deadpan and sarcastic, flat delivery with perfect comic timing, slightly "
+            "unimpressed, quietly funny.",
+            "Yes, hello. It's me. Dev. The coffee machine is still broken, and no, I am not "
+            "laughing at that joke. Moving on.",
+            "the deadpan producer: one dry, sarcastic line at a time"),
+    "luna": ("Luna", "Late-night host", "A woman late-night radio host: soft, velvety and "
+             "intimate, slow and relaxed, smiling warmly, breathy and calm, like she is "
+             "talking to one person at midnight.",
+             "Hey, you. Still awake? Me too. Pour something warm, dim the lights, and stay a "
+             "while. This next one is just for us.",
+             "the warm, slow late-night host"),
+    "rocco": ("Rocco", "Drive-time host", "A man afternoon drive-time radio host: big "
+              "confident voice, upbeat and punchy, a showman, rich and resonant, lots of "
+              "swagger and fun.",
+              "It's five o'clock somewhere, and right here it's the drive home, baby! Windows "
+              "down, volume up, let's ride this one out together!",
+              "the swaggering drive-time showman"),
+    "riya": ("Riya", "Mumbai RJ", "A young Indian woman radio jockey from Mumbai: super "
+             "energetic and dramatic, playful Indian English accent, fast and expressive, "
+             "giggles, loves gossip and filmi drama.",
+             "Hello hello, Mumbai! Kya scene hai? It's your girl Riya, and today's gossip is "
+             "so hot, even the chai is getting nervous! Let's go!",
+             "the dramatic, gossip-loving Mumbai RJ"),
+    "boom": ("Boom", "Trailer announcer", "A booming, deep male movie-trailer announcer: "
+             "huge, dramatic and over the top, slow and powerful, every word an event.",
+             "In a world where the coffee machine has been broken since twenty nineteen, one "
+             "radio station dared to keep playing the hits.",
+             "the booming trailer voice, for station idents and big ads"),
+}
+# The music a station's beds and stings are made from, by show style (ACE-Step tags).
+MUSIC = {
+    "morning": "upbeat modern pop, bright synth plucks, punchy four-on-the-floor drums, warm "
+               "bass, feel-good, energetic",
+    "late_night": "smooth late-night lo-fi r&b, soft keys, mellow bass, gentle brushed drums, "
+                  "warm and intimate",
+    "classic": "feel-good pop rock, clean guitars, steady drums, bright and friendly",
+    "minimal": "minimal ambient electronic, soft pads, light pulse, calm",
+}
+BED_SECONDS = 32
+STING_SECONDS = 5
+BED_LEVEL = 0.32  # the bed's level under the voices (and full in the gaps between them)
+LEAD_IN = 1.2  # the bed alone before the voices start
+TAIL = 1.8  # the bed alone after they finish, fading out
+
+
 def default_settings():
     return {
         "llm": {"url": "", "model": "", "key": ""},
@@ -259,6 +321,90 @@ def fit(seconds, spoken_seconds):
     if need > TEMPO[1]:
         return None
     return max(TEMPO[0], need) if need < 1 else need
+
+
+def produce(ffmpeg, voice_pcm, path, seconds=None, tempo=1.0, bed=None, sting=None):
+    """The link as it airs: the voices (PCM), `tempo` times as fast, over a music `bed` (a
+    file, looped) that ducks under them and swells between them, after a `sting` (a
+    jingle: a file) if given; exactly `seconds` long if given (else as long as it takes),
+    fading out at the end."""
+    if bed is None:
+        return encode(ffmpeg, voice_pcm, path, seconds, tempo)
+    start = lead_of(ffmpeg, sting)
+    sting_len = start + 0.6 if sting is not None else 0.0
+    voice_len = length_of(voice_pcm) / tempo
+    total = seconds if seconds is not None else start + voice_len + TAIL
+    delay = int(start * 1000)
+    bed_from = max(0, int((sting_len - 0.8) * 1000)) if sting is not None else 0
+    stereo = f"aformat=sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
+    speed = f",atempo={tempo:.4f}" if abs(tempo - 1) > 0.005 else ""
+    graph = [f"[0:a]{stereo}{speed},adelay={delay}|{delay},apad[v]", "[v]asplit[v1][vk]",
+             f"[1:a]{stereo},volume={BED_LEVEL},afade=t=in:d=0.5,"
+             f"adelay={bed_from}|{bed_from}[bed]",
+             "[bed][vk]sidechaincompress=threshold=0.015:ratio=10:attack=30:release=600[duck]"]
+    mix = "[duck][v1]"
+    inputs = ["-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0",
+              "-stream_loop", "-1", "-i", str(bed)]
+    if sting is not None:
+        inputs += ["-i", str(sting)]
+        graph.append(f"[2:a]{stereo}[st]")
+        mix += "[st]"
+    fade = max(0.0, total - TAIL)
+    graph.append(f"{mix}amix=inputs={mix.count('[')}:normalize=0:duration=longest,"
+                 f"atrim=0:{total:.3f},afade=t=out:st={fade:.3f}:d={TAIL},"
+                 "loudnorm=I=-16:TP=-1.5:LRA=11")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".part")
+    run = subprocess.run([ffmpeg, "-v", "error", "-y", *inputs, "-filter_complex",
+                          ";".join(graph), "-ar", str(SAMPLE_RATE), "-ac", "2", "-b:a", "192k",
+                          "-f", "mp3", str(partial)], input=voice_pcm, capture_output=True,
+                         timeout=300)
+    if run.returncode:
+        partial.unlink(missing_ok=True)
+        raise HTTPException(500, "The link couldn't be mixed: "
+                            + run.stderr.decode(errors="replace")[-300:])
+    partial.replace(path)
+    return path
+
+
+def sting_lead(ffmpeg, sting=None):
+    """Seconds of music around the voices in a link with a bed: before them (the bed alone,
+    or the `sting` a file) and after them."""
+    return lead_of(ffmpeg, sting) + TAIL
+
+
+def lead_of(ffmpeg, sting=None):
+    if sting is None:
+        return LEAD_IN
+    probe = subprocess.run([ffmpeg, "-v", "error", "-i", str(sting), "-f", "s16le", "-ac",
+                            "1", "-ar", str(SAMPLE_RATE), "pipe:1"], capture_output=True,
+                           timeout=60)
+    return max(length_of(probe.stdout) - 0.6, 0.3) if probe.returncode == 0 else LEAD_IN
+
+
+def script_lines(text, names):
+    """A script for several hosts ("Name: line" a line) as [(name, line)]; a line without a
+    known name is the lead host's (the first name)."""
+    out = []
+    lookup = {n.lower(): n for n in names if n}
+    labels = "|".join(re.escape(n) for n in sorted(lookup, key=len, reverse=True))
+    if labels:  # "Zara: hi! Max: ha!" on one line is two lines
+        text = re.sub(rf"(?i)(?<!^)\s*\**\b({labels})\**\s*:\s", r"\n\1: ", text)
+    for raw in text.splitlines():
+        raw = raw.strip().strip("*")
+        if not raw:
+            continue
+        match = re.match(r"^\**\s*([^:*]{1,40}?)\s*\**\s*:\s*(.+)$", raw)
+        who = lookup.get(match[1].strip().lower()) if match else None
+        line = spoken(match[2] if who else raw)
+        if not line:
+            continue
+        who = who or names[0]
+        if out and out[-1][0] == who:
+            out[-1] = (who, out[-1][1] + " " + line)
+        else:
+            out.append((who, line))
+    return out
 
 
 # ---------------------------------------------------------------------- the AI
@@ -535,8 +681,9 @@ class AI:
                 "others": [label for node, label in OTHER_NODES.items() if node in nodes],
                 "recommended": ready[0] if ready else None}
 
-    async def _run(self, graph):
-        """Run a ComfyUI graph that saves one audio file; its bytes."""
+    async def _run(self, graph, every=False):
+        """Run a ComfyUI graph that saves audio: the bytes of its first file (`every`: of
+        all of them, in the order of their save nodes' ids)."""
         base = self._comfy()
         async with self.comfy_lock:
             try:
@@ -565,17 +712,28 @@ class AI:
             message = next((m[1].get("exception_message") for m in status.get("messages", [])
                             if m[0] == "execution_error"), "")
             raise HTTPException(502, f"ComfyUI failed: {message or 'unknown error'}"[:300])
-        files = [a for out in (entry.get("outputs") or {}).values()
-                 for a in out.get("audio", []) if a.get("type", "output") == "output"]
+        outputs = entry.get("outputs") or {}
+        files = [a for node in sorted(outputs) for a in outputs[node].get("audio", [])
+                 if a.get("type", "output") == "output"]
         if not files:
             raise HTTPException(502, "ComfyUI saved no audio")
-        audio = files[0]
-        response = await self.http.get(base + "/view", params={
-            "filename": audio["filename"], "subfolder": audio.get("subfolder", ""),
-            "type": audio.get("type", "output")}, timeout=60)
-        if response.status_code >= 400:
-            raise HTTPException(502, "ComfyUI's audio couldn't be fetched")
-        return response.content
+        fetched = []
+        for audio in files if every else files[:1]:
+            response = await self.http.get(base + "/view", params={
+                "filename": audio["filename"], "subfolder": audio.get("subfolder", ""),
+                "type": audio.get("type", "output")}, timeout=60)
+            if response.status_code >= 400:
+                raise HTTPException(502, "ComfyUI's audio couldn't be fetched")
+            fetched.append(response.content)
+        return fetched if every else fetched[0]
+
+    async def free(self):
+        """Unload ComfyUI's models: the music and speech models don't fit the GPU together."""
+        try:
+            await self.http.post(self._comfy() + "/free", json={
+                "unload_models": True, "free_memory": True}, timeout=30)
+        except httpx.HTTPError:
+            pass
 
     async def _upload(self, data, name):
         """Put a file in ComfyUI's input folder (medu_fm/name); what LoadAudio calls it."""
@@ -645,30 +803,119 @@ class AI:
             "seed": seed % 2**31, "attention": "sdpa",
             "unload_model_after_generate": self._unload()}}, "3": self._save("2")})
 
+    async def music(self, tags, beds=2, stings=3, seed=None):
+        """A station's music, made in one ComfyUI job so the music model loads once (it is
+        slow to load): `beds` instrumental beds of BED_SECONDS and `stings` jingle stings of
+        STING_SECONDS, as audio bytes ([beds…, stings…])."""
+        seed = seed if seed is not None else int(time.time()) % 2**31
+        graph = {
+            "unet": {"class_type": "UNETLoader", "inputs": {
+                "unet_name": "acestep_v1.5_turbo.safetensors", "weight_dtype": "default"}},
+            "model": {"class_type": "ModelSamplingAuraFlow", "inputs": {
+                "model": ["unet", 0], "shift": 3.0}},
+            "clip": {"class_type": "DualCLIPLoader", "inputs": {
+                "clip_name1": "qwen_0.6b_ace15.safetensors",
+                "clip_name2": "qwen_4b_ace15.safetensors", "type": "ace", "device": "default"}},
+            "vae": {"class_type": "VAELoader", "inputs": {"vae_name": "ace_1.5_vae.safetensors"}},
+        }
+        pieces = ([(f"radio show music bed, instrumental, {tags}, steady groove, no vocals, "
+                    "loopable background music for a radio host to talk over", BED_SECONDS)]
+                  * beds
+                  + [(f"radio station jingle sting, instrumental, {tags}, big bright opening "
+                      "hit, rising sweep, short punchy logo melody, ends on a strong final "
+                      "chord, no vocals", STING_SECONDS)] * stings)
+        for n, (piece_tags, seconds) in enumerate(pieces):
+            k = f"{n:02d}"
+            graph |= {
+                f"t{k}": {"class_type": "TextEncodeAceStepAudio1.5", "inputs": {
+                    "clip": ["clip", 0], "tags": piece_tags, "lyrics": "[instrumental]",
+                    "seed": seed + n, "bpm": 118, "duration": seconds, "timesignature": "4",
+                    "language": "en", "keyscale": "A major", "generate_audio_codes": True,
+                    "cfg_scale": 2.0, "temperature": 0.85, "top_p": 0.9, "top_k": 0,
+                    "min_p": 0.0}},
+                f"z{k}": {"class_type": "ConditioningZeroOut", "inputs": {
+                    "conditioning": [f"t{k}", 0]}},
+                f"e{k}": {"class_type": "EmptyAceStep1.5LatentAudio", "inputs": {
+                    "seconds": seconds, "batch_size": 1}},
+                f"k{k}": {"class_type": "KSampler", "inputs": {
+                    "model": ["model", 0], "positive": [f"t{k}", 0],
+                    "negative": [f"z{k}", 0], "latent_image": [f"e{k}", 0],
+                    "seed": seed + n, "steps": 8, "cfg": 1.0, "sampler_name": "euler",
+                    "scheduler": "simple", "denoise": 1.0}},
+                f"d{k}": {"class_type": "VAEDecodeAudio", "inputs": {
+                    "samples": [f"k{k}", 0], "vae": ["vae", 0]}},
+                f"s{k}": {"class_type": "SaveAudio", "inputs": {
+                    "audio": [f"d{k}", 0], "filename_prefix": "medu_fm/music"}},
+            }
+        await self.free()
+        try:
+            return await self._run(graph, every=True)
+        finally:
+            await self.free()
+
+    async def dialogue(self, voices, lines, language="English"):
+        """Several hosts talking: `lines` [(name, text)], `voices` {name: voice} (Qwen3-TTS
+        voices with a reference). One take, quick turns between them."""
+        qwen = (LANGUAGES.get(language) or LANGUAGES["English"])[0]
+        if len(voices) == 1 or not qwen or any(
+                v.get("engine", "qwen") != "qwen" or not v.get("reference")
+                for v in voices.values()):
+            # One host, or a voice the dialogue model can't speak: each line on its own.
+            parts = [await asyncio.to_thread(decode, self.ffmpeg, await self.speak(
+                voices[name], text, language)) for name, text in lines]
+            gap = b"\0\0" * int(SAMPLE_RATE * 0.18)
+            return gap.join([await asyncio.to_thread(trimmed, self.ffmpeg, p) for p in parts])
+        graph, bank = {}, {}
+        roles = {name: f"Host{n}" for n, name in enumerate(voices, 1)}
+        for n, (name, voice) in enumerate(voices.items(), 1):
+            graph[f"l{n}"] = {"class_type": "LoadAudio", "inputs": {"audio": voice["reference"]}}
+            graph[f"p{n}"] = {"class_type": "FB_Qwen3TTSVoiceClonePrompt", "inputs": {
+                "ref_audio": [f"l{n}", 0], "ref_text": voice.get("text") or "",
+                "model_choice": "1.7B", "device": "auto", "precision": "bf16",
+                "attention": "sdpa"}}
+            bank[f"role_name_{n}"] = roles[name]
+            bank[f"prompt_{n}"] = [f"p{n}", 0]
+        script = "\n".join(f"{roles[name]}: {text}" for name, text in lines)
+        graph |= {
+            "bank": {"class_type": "FB_Qwen3TTSRoleBank", "inputs": bank},
+            "talk": {"class_type": "FB_Qwen3TTSDialogueInference", "inputs": {
+                "script": script, "role_bank": ["bank", 0], "model_choice": "1.7B",
+                "device": "auto", "precision": "bf16", "language": qwen,
+                "pause_linebreak": 0.15, "period_pause": 0.25, "comma_pause": 0.1,
+                "question_pause": 0.3, "hyphen_pause": 0.1, "merge_outputs": True,
+                "batch_size": 4, "temperature": 0.9, "attention": "sdpa",
+                "seed": int(hashlib.sha256(script.encode()).hexdigest()[:8], 16),
+                "unload_model_after_generate": self._unload()}},
+            "save": self._save("talk")}
+        audio = await self._run(graph)
+        return await asyncio.to_thread(decode, self.ffmpeg, audio)
+
     # ------------------------------------------------------------------ voices
 
     async def make_voice(self, name, description, engine="qwen", language="English",
-                         voice_id=None):
+                         voice_id=None, text=None, cast=""):
         """Design a voice from its description, and keep that take as its reference."""
         if engine not in ENGINES:
             raise HTTPException(422, "Unknown voice model")
         voice = (self.voice(voice_id) if voice_id else None) or {
             "id": uuid.uuid4().hex, "created": int(time.time() * 1000)}
         voice.update(name=name, description=description, engine=engine, language=language,
-                     ready=False, error="")
+                     ready=False, error="", cast=cast)
+        reference = text or REFERENCE_TEXT
         if engine == "indic_parler":
-            voice["text"] = REFERENCE_TEXT
-            audio = await self.speak(voice, REFERENCE_TEXT, language)
+            voice["text"] = reference
+            audio = await self.speak(voice, reference, language)
         else:
-            text = REFERENCE_TEXT
+            text = reference
             if language != "English":
                 try:
                     text = await self.chat(
                         f"Translate into {language}. Reply with the translation only.",
-                        REFERENCE_TEXT, max_tokens=300)
+                        reference, max_tokens=300)
                 except HTTPException:
                     pass
-            audio = await self.design(text, description, language)
+            # A cast voice's take 11 came out the liveliest in tests: keep it repeatable.
+            audio = await self.design(text, description, language, 11 if cast else None)
             pcm = await asyncio.to_thread(decode, self.ffmpeg, audio)
             flac = await asyncio.to_thread(subprocess.run, [
                 self.ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1",
@@ -698,21 +945,38 @@ class AI:
         words = words or words_for(seconds)
         style = STYLES.get(rj.get("style"), STYLES["classic"])
         where = " ".join(filter(None, [station.get("frequency"), station.get("name")]))
-        about = " ".join(filter(None, [
-            f"You are {rj.get('name') or 'the RJ'}, the radio jockey on {where}, a music "
-            "radio station.", station.get("description"), f"Your style: {style[1]}",
-            rj.get("persona"),
-            f"The producer's brief for the show (follow it closely):\n{rj['prompt']}"
-            if rj.get("prompt") else ""]))
-        system = (
-            f"{about}\n"
-            f"Write exactly what you say on air, in {rj.get('language') or 'English'}: "
-            f"spoken words only, about {words} words ({seconds} seconds). A speech engine "
-            "reads it aloud, so write normal sentences with capital letters and full "
-            "punctuation, finish every sentence, and write numbers and times as words a "
-            "person says. No stage directions, sound effects, emojis, hashtags, lists or "
-            "quotation marks around the whole thing. Never invent song titles or facts. "
-            "Sound like a real FM host, not an assistant.")
+        hosts = [h for h in rj.get("hosts") or [] if h.get("name")]
+        brief = (f"The producer's brief for the show (follow it closely):\n{rj['prompt']}"
+                 if rj.get("prompt") else "")
+        rules = ("A speech engine reads it aloud, so write normal sentences with capital "
+                 "letters and full punctuation, finish every sentence, and write numbers and "
+                 "times as words a person says. No stage directions, sound effects, emojis, "
+                 "hashtags, lists or quotation marks. Never invent song titles or facts.")
+        if len(hosts) > 1:
+            cast = "; ".join(f"{h['name']}: {h.get('persona') or 'a host'}" for h in hosts)
+            names = ", ".join(h["name"] for h in hosts)
+            system = (
+                f"You write the on-air banter of the hosts of {where}, a music radio "
+                f"station. {station.get('description') or ''} Style: {style[1]}\n"
+                f"The hosts: {cast}.\n{brief}\n"
+                f"Write a real FM link for {names}, in {rj.get('language') or 'English'}: "
+                f"about {words} words in all ({seconds} seconds), as a quick, lively "
+                "conversation: short lines, real back-and-forth, interruptions, reactions "
+                "like 'Ha!', 'No way!' or 'Oh come on', teasing, a laugh, each host in "
+                "character; the lead host carries the music. One line each per turn, every "
+                "line starting with the speaker's name and a colon, like 'Name: words'. "
+                f"{rules} Sound like real radio hosts having fun, not an assistant.")
+        else:
+            about = " ".join(filter(None, [
+                f"You are {rj.get('name') or 'the RJ'}, the radio jockey on {where}, a music "
+                "radio station.", station.get("description"), f"Your style: {style[1]}",
+                rj.get("persona"), brief]))
+            system = (
+                f"{about}\n"
+                f"Write exactly what you say on air, in {rj.get('language') or 'English'}: "
+                f"spoken words only, about {words} words ({seconds} seconds). {rules} "
+                "Sound like a real, excited FM host with energy and personality, not an "
+                "announcer or an assistant: react, have fun, talk to the listener.")
         lines = [f"This break: {LINK_KINDS[kind][1]}",
                  f"Time now: {time_words(moment or time.localtime())} (say the time only "
                  "if this break is a time check; a greeting for the time of day is fine).",
@@ -723,8 +987,11 @@ class AI:
             lines.append(f"Search results you may use:\n{notes}")
         text = await self.chat(system, "\n".join(lines), max_tokens=2000)
         songs = [i for i in [*before, after] if i]
-        names = [station.get("name"), rj.get("name"),
+        names = [station.get("name"), rj.get("name"), *[h["name"] for h in hosts],
                  *[n for i in songs for n in [i.get("Name"), *(i.get("Artists") or [])]]]
+        if len(hosts) > 1:  # tidy each line, keeping who says it
+            lines = script_lines(text, [h["name"] for h in hosts])
+            return "\n".join([f"{who}: {await self.tidy(line, names)}" for who, line in lines])
         return await self.tidy(text, names)
 
     async def tidy(self, text, names=()):
@@ -852,21 +1119,30 @@ class AI:
                 "around it.")
 
     async def render(self, voice, text, path, seconds=None, language="English",
-                     style="classic"):
-        """Speak `text` in `voice` into an MP3 at `path`. With `seconds`, fitted to exactly
-        that long. Returns (how long it was spoken, whether it was made: it isn't when too
-        long for `seconds`)."""
-        audio = await self.speak(voice, text, language, style)
-        pcm = await asyncio.to_thread(decode, self.ffmpeg, audio)
+                     style="classic", bed=None, sting=None, voices=None):
+        """Speak `text` in `voice` into an MP3 at `path`, over a music `bed` (after a
+        `sting`) if given; `voices` {name: voice}: `text` is a script for several hosts
+        ("Name: line" a line). With `seconds`, fitted to exactly that long. Returns (how
+        long the voices took, whether it was made: it isn't when too long for `seconds`)."""
+        if voices and len(voices) > 1:
+            lines = script_lines(text, list(voices))
+            pcm = await self.dialogue(voices, lines, language)
+        else:
+            audio = await self.speak(voice, text, language, style)
+            pcm = await asyncio.to_thread(decode, self.ffmpeg, audio)
         pcm = await asyncio.to_thread(trimmed, self.ffmpeg, pcm)
         said = length_of(pcm)
         if seconds is None:
-            await asyncio.to_thread(encode, self.ffmpeg, pcm, path)
+            await asyncio.to_thread(produce, self.ffmpeg, pcm, path, None, 1.0, bed, sting)
             return said, True
-        tempo = fit(seconds, said)
+        if bed is None:
+            tempo = fit(seconds, said)
+        else:  # music fills what the voices don't: never slower, a little faster if long
+            room = seconds - (await asyncio.to_thread(sting_lead, self.ffmpeg, sting))
+            tempo = 1.0 if said <= room else (said / room if said / room <= TEMPO[1] else None)
         if tempo is None:
             return said, False
-        await asyncio.to_thread(encode, self.ffmpeg, pcm, path, seconds, tempo)
+        await asyncio.to_thread(produce, self.ffmpeg, pcm, path, seconds, tempo, bed, sting)
         return said, True
 
     async def audio_length(self, data):

@@ -16,13 +16,26 @@ import hashlib
 import json
 import logging
 import random
+import re
+import subprocess
 import time
 import uuid
 
 from fastapi import HTTPException
 
 from .jellyfin import key
-from .rj import LINK_KINDS, words_for
+from .rj import (
+    LEAD_IN,
+    LINK_KINDS,
+    MUSIC,
+    SAMPLE_RATE,
+    STING_SECONDS,
+    TAIL,
+    decode,
+    encode,
+    trimmed,
+    words_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +61,14 @@ def rj_of(data):
     rj.setdefault("seconds", 15)
     rj.setdefault("voice_id", "")
     rj.setdefault("language", "English")
+    rj.setdefault("cohosts", [])  # [{name, voice_id, persona}]: up to two more hosts
+    rj.setdefault("music", True)  # the station's music under the hosts, once it is made
+    rj.setdefault("music_style", "")  # what its music sounds like (else from its style)
+    rj.setdefault("ident_voice_id", "")  # who shouts the station's name in its jingles
+    # Everyone on air, the lead first.
+    rj["hosts"] = [{"name": rj["name"] or "the RJ", "voice_id": rj["voice_id"],
+                    "persona": rj["persona"]},
+                   *[h for h in rj["cohosts"] if h.get("name") and h.get("voice_id")]]
     return rj
 
 
@@ -70,6 +91,15 @@ def version_of(ad):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
 
 
+def rj_music_room(sting):
+    """Seconds a link's music plays without the hosts (before and after them)."""
+    return (STING_SECONDS + 1.5 - 0.6 if sting else LEAD_IN) + TAIL
+
+
+IDENTS = ["{frequency}! {name}!", "You're locked in to {frequency}, {name}!",
+          "{name}! {frequency}!", "This is {name}!"]
+
+
 def takes_of(state):
     """An ad's takes, oldest first: [{path, seconds, text, sources, keyword, made}]. Older
     versions kept one, as `path` and `seconds`."""
@@ -89,6 +119,46 @@ def every_hours(data):
     if data.get("kind") in ("search", "ai") and data.get("refresh_days"):
         return data["refresh_days"] * 24  # older ads said it in days
     return 0
+
+
+def spoken_frequency(frequency):
+    """95.5 as a host says it: "Ninety-five point five"."""
+    match = re.fullmatch(r"\s*(\d{2,3})(?:\.(\d))?\s*(fm|FM)?\s*", frequency or "")
+    if not match:
+        return frequency or ""
+    ones = ["", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+    teens = ["ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+             "seventeen", "eighteen", "nineteen"]
+    tens = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty",
+            "ninety"]
+    def say(n):
+        if n >= 100:
+            return "one oh " + ones[n % 10] if n < 110 else "one " + say(n - 100)
+        if n < 10:
+            return ones[n] or "zero"
+        if n < 20:
+            return teens[n - 10]
+        return tens[n // 10] + ("-" + ones[n % 10] if n % 10 else "")
+    out = say(int(match[1]))
+    if match[2] is not None:
+        out += " point " + (ones[int(match[2])] or "oh")
+    return out[0].upper() + out[1:]
+
+
+def jingle(ffmpeg, voice_pcm, sting, path):
+    """A jingle: `sting` (music) with the voice shouting the station's name over it."""
+    stereo = f"aformat=sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
+    graph = (f"[0:a]{stereo},adelay=350|350,volume=1.6[v];[1:a]{stereo},volume=0.8[m];"
+             "[m][v]amix=inputs=2:normalize=0:duration=longest,"
+             "loudnorm=I=-14:TP=-1.5:LRA=11")
+    run = subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "s16le", "-ar", str(SAMPLE_RATE),
+                          "-ac", "1", "-i", "pipe:0", "-i", str(sting), "-filter_complex",
+                          graph, "-b:a", "192k", "-f", "mp3", str(path)], input=voice_pcm,
+                         capture_output=True, timeout=120)
+    if run.returncode:
+        raise HTTPException(500, "The jingle couldn't be mixed: "
+                            + run.stderr.decode(errors="replace")[-200:])
+    return path
 
 
 FILLERS = ["Thanks for spending your time with us.", "Stay right here, there's plenty more "
@@ -142,6 +212,8 @@ class Breaks:
                     created REAL NOT NULL, updated REAL NOT NULL
                 );
             """)
+            db.execute("CREATE TABLE IF NOT EXISTS fm_music (station_id TEXT PRIMARY KEY, "
+                       "state TEXT NOT NULL)")
             if "station_id" not in {c["name"] for c in db.execute("PRAGMA table_info(fm_ads)")}:
                 # Ads belong to a station ('': the shared library of older versions).
                 db.execute("ALTER TABLE fm_ads ADD COLUMN station_id TEXT NOT NULL DEFAULT ''")
@@ -274,7 +346,8 @@ class Breaks:
                 return
             self._set(break_id, status="making")
             text, path = await self.link(identity, station, json.loads(row["data"]),
-                                         row["seconds"], f"links/{break_id}.mp3")
+                                         row["seconds"], f"links/{break_id}.mp3",
+                                         row["station_id"])
             with self.catalogue.db() as db:
                 if db.execute("SELECT 1 FROM fm_breaks WHERE id=?", (break_id,)).fetchone():
                     db.execute("UPDATE fm_breaks SET status='ready', path=?, text=? WHERE id=?",
@@ -294,13 +367,20 @@ class Breaks:
         finally:
             self.tasks.pop(break_id, None)
 
-    async def link(self, identity, station, data, seconds, name):
+    async def link(self, identity, station, data, seconds, name, station_id=""):
         """Write and speak one link into audio/`name`, fitted to `seconds`: (text, name)."""
         rj = rj_of(station)
         voice = (self.ai.voice(rj["voice_id"]) if rj["voice_id"] else None) \
             or self.ai.default_voice()
         if not voice or not voice.get("ready"):
             raise HTTPException(409, "Make a voice for the RJ first.")
+        voices = {rj["hosts"][0]["name"]: voice}
+        for host in rj["hosts"][1:]:
+            other = self.ai.voice(host["voice_id"])
+            if other and other.get("ready") and host["name"] not in voices:
+                voices[host["name"]] = other
+        rj["hosts"] = [h for h in rj["hosts"] if h["name"] in voices]
+        bed, sting = self.music_for(station, data.get("kind", "link"), station_id)
         ids = [*data.get("before", []), *([data["after"]] if data.get("after") else [])]
         items = {key(i["Id"]): i for i in await self.jellyfin.hydrate(identity, ids)} \
             if ids else {}
@@ -320,25 +400,146 @@ class Breaks:
                 kind = "joke"  # nothing found: something light instead
         words, text = None, None
         for attempt in range(TRIES):
+            # With music, it plays alone a moment before and after the hosts.
+            talk = seconds - (rj_music_room(sting) if bed else 0)
+            words = words or words_for(talk)
             try:
-                text = await self.ai.write_link(station, {**rj, "seconds": seconds}, kind,
+                text = await self.ai.write_link(station, {**rj, "seconds": round(talk)}, kind,
                                                 before, after, notes=notes, words=words)
             except HTTPException as error:
                 logger.warning("FM link written without the language model: %s", error.detail)
-                text = fallback_link(station, before, after, seconds)
+                text = fallback_link(station, before, after, talk)
             said, made = await self.ai.render(voice, text, self.audio_dir / name, seconds,
-                                              rj["language"], rj["style"])
-            if made and (said >= seconds * 0.7 or attempt == TRIES - 1):
+                                              rj["language"], rj["style"], bed, sting,
+                                              voices if len(voices) > 1 else None)
+            # Too short is fine over music (it plays on); without, it leaves a silence.
+            if made and (bed or said >= seconds * 0.7 or attempt == TRIES - 1):
                 return text, name
             # Too long to fit, or so short it would leave a long silence: again, nearer.
-            words = max(6, round(len(text.split()) * seconds * 0.92 / max(said, 0.5)))
+            words = max(6, round(len(text.split()) * talk * 0.92 / max(said, 0.5)))
         # Still too long after every try: just the names, which always fit.
         text = fallback_link(station, before[-1:], after)
         _, made = await self.ai.render(voice, text, self.audio_dir / name, seconds,
-                                       rj["language"], rj["style"])
+                                       rj["language"], rj["style"], bed, sting)
         if not made:
             raise HTTPException(500, "The link doesn't fit its slot; make the slot longer.")
         return text, name
+
+    # ------------------------------------------------------------------ the station's music
+    # Made once per station, in one ComfyUI job (the music model is slow to load): beds the
+    # hosts talk over, and jingles: a sting with the station's name shouted over it.
+
+    def music(self, station_id):
+        with self.catalogue.db() as db:
+            row = db.execute("SELECT state FROM fm_music WHERE station_id=?",
+                             (station_id,)).fetchone()
+        state = json.loads(row[0]) if row else {"status": "none"}
+        state["making"] = f"music:{station_id}" in self.tasks
+        return state
+
+    def _music_state(self, station_id, state):
+        with self.catalogue.db() as db:
+            db.execute("INSERT INTO fm_music (station_id, state) VALUES (?, ?) ON CONFLICT"
+                       "(station_id) DO UPDATE SET state=excluded.state",
+                       (station_id, json.dumps(state)))
+
+    def make_music(self, station_id, station):
+        task = f"music:{station_id}"
+        if task not in self.tasks:
+            self.tasks[task] = asyncio.create_task(self._make_music(station_id, station))
+        return self.music(station_id)
+
+    async def _make_music(self, station_id, station):
+        task = f"music:{station_id}"
+        old = self.music(station_id)
+        try:
+            rj = rj_of(station)
+            tags = rj["music_style"] or MUSIC.get(rj["style"], MUSIC["classic"])
+            self._music_state(station_id, {**old, "status": "making", "error": "",
+                                           "tags": tags})
+            pieces = await self.ai.music(tags)
+            stamp = uuid.uuid4().hex[:8]
+            folder = f"music/{station_id}"
+            (self.audio_dir / folder).mkdir(parents=True, exist_ok=True)
+            beds, stings = [], []
+            for n, data in enumerate(pieces):
+                kind = "bed" if n < 2 else "sting"
+                path = f"{folder}/{kind}-{stamp}-{n}.mp3"
+                pcm = await asyncio.to_thread(decode, self.ai.ffmpeg, data)
+                await asyncio.to_thread(encode, self.ai.ffmpeg, pcm, self.audio_dir / path)
+                (beds if kind == "bed" else stings).append(path)
+            # Jingles: the station's name shouted over each sting.
+            voice_id = rj["ident_voice_id"] or rj["voice_id"]
+            voice = (self.ai.voice(voice_id) if voice_id else None) or self.ai.default_voice()
+            jingles = []
+            words = {"frequency": spoken_frequency(station.get("frequency") or ""),
+                     "name": station.get("name") or "the station"}
+            for n, sting in enumerate(stings):
+                line = IDENTS[n % len(IDENTS)].format(**words).replace("! !", "!")
+                if not words["frequency"]:
+                    line = f"{words['name']}!"
+                pcm = await asyncio.to_thread(decode, self.ai.ffmpeg,
+                                              await self.ai.speak(voice, line, rj["language"],
+                                                                  "morning"))
+                pcm = await asyncio.to_thread(trimmed, self.ai.ffmpeg, pcm)
+                path = f"{folder}/jingle-{stamp}-{n}.mp3"
+                await asyncio.to_thread(jingle, self.ai.ffmpeg, pcm,
+                                        self.audio_dir / sting, self.audio_dir / path)
+                jingles.append({"path": path, "text": line})
+            self._music_state(station_id, {"status": "ready", "tags": tags, "beds": beds,
+                                           "stings": stings, "jingles": jingles,
+                                           "made": self.clock(), "error": ""})
+            for gone in old.get("beds", []) + old.get("stings", []) + [
+                    j["path"] for j in old.get("jingles", [])]:
+                self._drop_unused(gone)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            known = isinstance(error, HTTPException) and isinstance(error.detail, str)
+            if not known:
+                logger.exception("Could not make FM music for %s", station_id)
+            self._music_state(station_id, {**old, "status": "failed" if not old.get("beds")
+                                           else "ready", "error": error.detail if known
+                                           else "The music couldn't be made."})
+        finally:
+            self.tasks.pop(task, None)
+
+    def music_for(self, station, kind, station_id):
+        """The bed (and jingle, or None) for a link of `kind`: none if the station has no
+        music or doesn't want it under its hosts. A station ID always opens with a jingle;
+        other links now and then."""
+        rj = rj_of(station)
+        state = self.music(station_id) if station_id else {}
+        if not rj["music"] or not state.get("beds"):
+            return None, None
+        bed = self.audio_dir / self.rng.choice(state["beds"])
+        jingles = state.get("jingles") or []
+        sting = None
+        if jingles and (kind == "station_id" or self.rng.random() < 0.3):
+            sting = self.audio_dir / self.rng.choice(jingles)["path"]
+        return bed, sting
+
+    def ad_bed(self, station_id):
+        """The music under the station's ads: its last bed, if it has music."""
+        beds = self.music(station_id).get("beds") if station_id else None
+        return self.audio_dir / beds[-1] if beds else None
+
+    def delete_music(self, station_id):
+        state = self.music(station_id)
+        with self.catalogue.db() as db:
+            db.execute("DELETE FROM fm_music WHERE station_id=?", (station_id,))
+        for gone in state.get("beds", []) + state.get("stings", []) + [
+                j["path"] for j in state.get("jingles", [])]:
+            self._drop_unused(gone)
+
+    def music_file(self, station_id, name):
+        state = self.music(station_id)
+        files = state.get("beds", []) + state.get("stings", []) + [
+            j["path"] for j in state.get("jingles", [])]
+        match = next((f for f in files if f.rsplit("/", 1)[-1] == name), None)
+        if not match or not (self.audio_dir / match).is_file():
+            raise HTTPException(404, "No such music")
+        return self.audio_dir / match
 
     # ------------------------------------------------------------------ serving
 
@@ -494,6 +695,7 @@ class Breaks:
     def delete_station_ads(self, station_id):
         for ad in self._ads(station_id=station_id):
             self.delete_ad(ad["id"])
+        self.delete_music(station_id)
 
     def _ad_state(self, ad_id, state):
         with self.catalogue.db() as db:
@@ -527,15 +729,16 @@ class Breaks:
             name = f"ads/{ad_id}-{uuid.uuid4().hex[:10]}.mp3"
             language = data.get("language") or rj["language"] or "English"
             style = "morning" if data.get("spot") != "news" else rj["style"]
+            bed = self.ad_bed(ad["station_id"])
             said, _ = await self.ai.render(voice, text, self.audio_dir / name, None,
-                                           language, style)
+                                           language, style, bed)
             if said > data["seconds"] * 1.3:  # far too long: once more, shorter
                 text = await self.ai.chat(
                     "Shorten this radio spot to about the given number of words, keeping "
                     "what it is about and its ending. Spoken words only.",
                     f"About {words_for(data['seconds'] * 0.9)} words:\n{text}")
                 said, _ = await self.ai.render(voice, text, self.audio_dir / name, None,
-                                               language, style)
+                                               language, style, bed)
             self._ad_made(ad_id, state, {"path": name, "seconds": round(said, 3),
                                          "text": text, "sources": sources,
                                          "keyword": keyword, "made": self.clock()},

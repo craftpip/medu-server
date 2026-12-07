@@ -227,7 +227,8 @@ class FM:
                 "next_refresh": int(due * 1000) if due is not None else None,
                 "refresh_error": state.get("error", "") if state.get("failures") else "",
                 "refresh_failed": int(state["tried"] * 1000) if state.get("failures") else None,
-                "rj": rj_of(data), "ads": ads_of(data),
+                "rj": {k: v for k, v in rj_of(data).items() if k != "hosts"},
+                "ads": ads_of(data),
             })
         return out
 
@@ -723,7 +724,7 @@ class FM:
         name = f"samples/{uuid.uuid4().hex}.mp3"
         text, _ = await self.breaks.link(identity, data, {
             "kind": kind, "before": songs[:1], "after": songs[1] if len(songs) > 1 else None},
-            float(rj["seconds"]), name)
+            float(rj["seconds"]), name, station_id)
         return {"text": text, "kind": kind,
                 "audio": f"/backend/v1/admin/fm/{name}"}
 

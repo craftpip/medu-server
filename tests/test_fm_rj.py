@@ -43,6 +43,7 @@ class Studio(OnAir):
                       "ChatterboxMTLTTS": {}, "SeedVCRun": {}}
         self.say = None  # what the language model says, if not the default
         self.llm_down = False
+        self.frees = 0
 
     async def handle(self, request):
         host, path = request.url.host, request.url.path
@@ -54,19 +55,30 @@ class Studio(OnAir):
                 self.prompts.append(graph)
                 job = f"job{len(self.prompts)}"
                 text = next((n["inputs"].get("target_text") or n["inputs"].get("text")
-                             for n in graph.values()
-                             if "target_text" in n["inputs"] or "text" in n["inputs"]), "")
-                self.jobs[job] = max(1.0, len(text.split()) / WORDS_PER_SECOND)
+                             or n["inputs"].get("script")
+                             for n in graph.values() if {"target_text", "text", "script"}
+                             & set(n["inputs"])), "")
+                text = " ".join(w for w in text.split() if not w.endswith(":"))
+                saves = sorted(k for k, n in graph.items() if n["class_type"] == "SaveAudio")
+                music = {k: n["inputs"]["seconds"] for k, n in graph.items()
+                         if n["class_type"] == "EmptyAceStep1.5LatentAudio"}
+                self.jobs[job] = ([music[k] for k in sorted(music)] if music
+                                  else [max(1.0, len(text.split()) / WORDS_PER_SECOND)])
+                self.jobs[job + "saves"] = saves
                 return httpx.Response(200, json={"prompt_id": job})
             if path.startswith("/history/"):
                 job = path.rsplit("/", 1)[1]
                 return httpx.Response(200, json={job: {
                     "status": {"status_str": "success"},
-                    "outputs": {"9": {"audio": [{"filename": f"{job}.wav",
-                                                 "subfolder": "medu_fm", "type": "output"}]}}}})
+                    "outputs": {save: {"audio": [{"filename": f"{job}-{n}.wav",
+                                                  "subfolder": "medu_fm", "type": "output"}]}
+                                for n, save in enumerate(self.jobs[job + "saves"])}}})
             if path == "/view":
-                job = request.url.params["filename"].split(".")[0]
-                return httpx.Response(200, content=tone(self.jobs[job]))
+                job, n = request.url.params["filename"].split(".")[0].split("-")
+                return httpx.Response(200, content=tone(self.jobs[job][int(n)]))
+            if path == "/free":
+                self.frees += 1
+                return httpx.Response(200, json={})
             if path == "/upload/image":
                 self.uploads.append(await request.aread())
                 return httpx.Response(200, json={"name": "voice.flac", "subfolder": "medu_fm"})
@@ -452,3 +464,72 @@ async def test_an_ad_cut_off_by_a_restart_is_made_later(tmp_path):
         assert ads[0]["making"]
         await breaks.settle()
         assert breaks.ad_out(breaks._ad(made.json()["id"]))["status"] == "ready"
+
+
+async def test_hosts_banter_over_the_stations_music_with_jingles(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        clock = [1_000_000.0]
+        app.state.fm.clock = lambda: clock[0]
+        lead = await set_up(client)
+        cast = (await client.get("/backend/v1/admin/fm/voices/cast", headers=ADMIN)).json()
+        assert {c["key"] for c in cast["cast"]} >= {"zara", "max", "dev", "luna"}
+        made = await client.post("/backend/v1/admin/fm/voices/cast/max", headers=ADMIN)
+        assert made.status_code == 201, made.text
+        design = world.prompts[-1]["1"]["inputs"]
+        assert "hype man" in design["instruct"] and "Turn it up" in design["text"]
+        max_voice = made.json()
+        # Made again, it is the same voice, not a second one.
+        again = await client.post("/backend/v1/admin/fm/voices/cast/max", headers=ADMIN)
+        assert again.json()["id"] == max_voice["id"]
+        station = await make(client, source="playlist", playlist_id="p1", name="Hit Squad",
+                             frequency="95.5",
+                             rj={"enabled": True, "name": "Zara", "voice_id": lead["id"],
+                                 "every": 1, "seconds": 20, "kinds": ["station_id"],
+                                 "cohosts": [{"name": "Max", "voice_id": max_voice["id"],
+                                              "persona": "the cheeky hype man"}]})
+        # The station's music: one ComfyUI job for all of it, the GPU freed around it.
+        frees = world.frees
+        music = await client.post(f"/backend/v1/admin/fm/{station['id']}/music",
+                                  headers=ADMIN)
+        assert music.status_code == 202
+        await app.state.breaks.settle()
+        job = next(g for g in world.prompts if any(
+            n["class_type"] == "EmptyAceStep1.5LatentAudio" for n in g.values()))
+        assert sum(n["class_type"] == "SaveAudio" for n in job.values()) == 5
+        assert world.frees >= frees + 2
+        state = (await client.get(f"/backend/v1/admin/fm/{station['id']}/music",
+                                  headers=ADMIN)).json()
+        assert state["status"] == "ready" and len(state["beds"]) == 2
+        assert [j["text"] for j in state["jingles"]][0] == "Ninety-five point five! Hit Squad!"
+        bed = state["beds"][0].rsplit("/", 1)[1]
+        played = await client.get(f"/backend/v1/admin/fm/{station['id']}/music/{bed}",
+                                  headers=ADMIN)
+        assert played.status_code == 200
+        # A link: the hosts talk to each other, in one dialogue take, over the bed.
+        world.say = ("Zara: You're locked in to the Hit Squad, oh my gosh!\n"
+                     "Max: Ha! She says that every time.\nZara: Because it's true!")
+        heard = (await client.get(f"/backend/v1/fm/{station['id']}")).json()
+        await app.state.breaks.settle()
+        system = world.chats[-1]["messages"][0]["content"]
+        assert "Max: the cheeky hype man" in system and "'Name: words'" in system
+        talk = next(g for g in reversed(world.prompts) if any(
+            n["class_type"] == "FB_Qwen3TTSDialogueInference" for n in g.values()))
+        script = next(n for n in talk.values()
+                      if n["class_type"] == "FB_Qwen3TTSDialogueInference")["inputs"]["script"]
+        assert script.count("\n") >= 2 and script.splitlines()[1].startswith("Host2: Ha!"), script
+        link = next(e["item"] for e in [heard["now"], *heard["next"]]
+                    if e["item"].get("MeduFm", {}).get("break") == "link")
+        audio = await client.get(f"/Audio/{link['Id']}/universal")
+        assert audio.status_code == 200
+        path = tmp_path / "link.mp3"
+        path.write_bytes(audio.content)
+        from medu_server.rj import decode, length_of
+        assert abs(length_of(decode("ffmpeg", audio.content)) - 20) < 0.3
+
+
+def test_frequencies_are_said_like_a_host_says_them():
+    from medu_server.breaks import spoken_frequency
+    assert spoken_frequency("95.5") == "Ninety-five point five"
+    assert spoken_frequency("104.0") == "One oh four point oh"
+    assert spoken_frequency("88") == "Eighty-eight"
+    assert spoken_frequency("Radio") == "Radio"

@@ -1443,8 +1443,26 @@ async function loadAI() {
     li.append(info, actions); return li;
   }));
   if (!ai.voices.length) $("fm-voices").append(el("li", "faint small", "No voices yet."));
+  loadCast();
   fillSelect($("ad-voice"), voiceOptions("The station's ad voice"), $("ad-voice").value);
   if (!$("ad-language").options.length) fillSelect($("ad-language"), [["", "The station's language"], ...languages], "");
+}
+// The ready-made RJ cast.
+async function loadCast() {
+  const { cast } = await api("/backend/v1/admin/fm/voices/cast");
+  $("fm-cast").replaceChildren(...cast.map(c => {
+    const li = el("li", "fm-voice");
+    const info = el("div");
+    info.append(el("b", "", `${c.name} · ${c.role}`), el("p", "faint small", c.description));
+    const actions = el("div", "row-actions");
+    if (c.voice_id) actions.append(button("Play", () => hear(`/backend/v1/admin/fm/voices/${c.voice_id}/audio`, c.name, c.role)));
+    actions.append(button(c.voice_id ? "Make again" : "Add", async () => {
+      notice(`Designing ${c.name}… (up to two minutes the first time)`);
+      await api(`/backend/v1/admin/fm/voices/cast/${c.key}`, { method: "POST" });
+      await loadAI(); notice(`${c.name} is ready. Press Play to hear them.`);
+    }));
+    li.append(info, actions); return li;
+  }));
 }
 function searchRows() {
   const provider = $("ai-search-provider").value;
@@ -1521,6 +1539,14 @@ function fmBreaksForm(station) {
   $("rj-every").value = String(rj.every || 2); $("rj-seconds").value = String(rj.seconds || 15);
   if ($("rj-seconds").selectedIndex < 0) $("rj-seconds").value = "15";
   $("rj-persona").value = rj.persona || ""; $("rj-prompt").value = rj.prompt || "";
+  [1, 2].forEach(n => {
+    const host = (rj.cohosts || [])[n - 1] || {};
+    $(`co${n}-name`).value = host.name || ""; $(`co${n}-persona`).value = host.persona || "";
+    fillSelect($(`co${n}-voice`), voiceOptions("No one"), host.voice_id || "");
+  });
+  $("rj-music").checked = rj.music !== false; $("rj-music-style").value = rj.music_style || "";
+  fillSelect($("rj-ident-voice"), voiceOptions("The RJ's voice"), rj.ident_voice_id || "");
+  stationMusic(station);
   const kinds = new Set(rj.kinds || ["link", "that_was", "coming_up", "station_id", "time_check"]);
   $("rj-kinds").replaceChildren(...Object.entries(ai.link_kinds).map(([k, label]) => {
     const chip = el("label", "chip"); const box = document.createElement("input"); box.type = "checkbox"; box.value = k; box.checked = kinds.has(k);
@@ -1532,6 +1558,26 @@ function fmBreaksForm(station) {
   $("ads-style").value = ads.style || ""; fmAdIds = ads.ids || [];
   breakFields();
 }
+// A station's own music: beds under the hosts, and jingles.
+let musicTimer;
+async function stationMusic(station) {
+  clearTimeout(musicTimer);
+  const actions = $("music-actions");
+  if (!station?.id) { $("music-state").textContent = "Save the station first, then make its music here."; actions.replaceChildren(); return; }
+  const music = await api(`/backend/v1/admin/fm/${station.id}/music`);
+  const file = path => `/backend/v1/admin/fm/${station.id}/music/${path.split("/").pop()}`;
+  $("music-state").textContent = music.making || music.status === "making" ? "Making the music… a few minutes, mostly loading the music model."
+    : music.status === "ready" ? `${music.beds.length} beds, ${music.jingles.length} jingles${music.error ? ` · last try: ${music.error}` : ""}`
+    : music.status === "failed" ? `Couldn't make it: ${music.error}` : "No music yet: the hosts talk without a bed.";
+  const items = [];
+  (music.beds || []).forEach((bed, i) => items.push(button(`Bed ${i + 1}`, () => hear(file(bed), station.name, `Music bed ${i + 1}`))));
+  (music.jingles || []).forEach((j, i) => items.push(button(`Jingle ${i + 1}`, () => hear(file(j.path), station.name, j.text))));
+  if (!music.making) items.push(button(music.status === "ready" ? "Make new music" : "Make the music", async () => {
+    await api(`/backend/v1/admin/fm/${station.id}/music`, { method: "POST" }); notice("Making the station's music: a few minutes…"); stationMusic(station);
+  }));
+  actions.replaceChildren(...items);
+  if (music.making && fmEditing?.id === station.id) musicTimer = setTimeout(() => stationMusic(station).catch(() => {}), 5000);
+}
 function breakFields() { $("rj-fields").hidden = !$("rj-on").checked; $("ads-fields").hidden = !$("ads-on").checked; }
 $("rj-on").addEventListener("change", breakFields); $("ads-on").addEventListener("change", breakFields);
 let fmAdIds = [];
@@ -1540,7 +1586,9 @@ function fmBreaksBody() {
   return {
     rj: { enabled: $("rj-on").checked, name: $("rj-name").value.trim(), style: $("rj-style").value || "classic",
       voice_id: $("rj-voice").value, language: $("rj-language").value || "English", every: Number($("rj-every").value),
-      seconds: Number($("rj-seconds").value), persona: $("rj-persona").value.trim(), prompt: $("rj-prompt").value.trim(), kinds: kinds.length ? kinds : ["link"] },
+      seconds: Number($("rj-seconds").value), persona: $("rj-persona").value.trim(), prompt: $("rj-prompt").value.trim(), kinds: kinds.length ? kinds : ["link"],
+      cohosts: [1, 2].map(n => ({ name: $(`co${n}-name`).value.trim(), voice_id: $(`co${n}-voice`).value, persona: $(`co${n}-persona`).value.trim() })).filter(h => h.name && h.voice_id),
+      music: $("rj-music").checked, music_style: $("rj-music-style").value.trim(), ident_voice_id: $("rj-ident-voice").value },
     ads: { enabled: $("ads-on").checked, every: Number($("ads-every").value), per_break: Number($("ads-per").value),
       ids: fmAdIds, voice_id: $("ads-voice").value, style: $("ads-style").value.trim() } };
 }
