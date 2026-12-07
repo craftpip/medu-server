@@ -140,7 +140,7 @@
       <section class="view" data-view="fm" hidden>
         <header class="page-head row">
           <div><p class="eyebrow">MĒDU FM</p><h1>FM stations</h1><p class="dim">Stations that are always on air. Everyone who tunes in in MĒDU hears the same song at the same moment, from wherever it has got to. Nobody can skip or seek.</p></div>
-          <div class="row-actions"><button type="button" id="fm-ai-open" class="ghost"><svg><use href="#i-sliders-horizontal"/></svg>AI &amp; voices</button><button type="button" id="fm-new" class="primary"><svg><use href="#i-radio"/></svg>New station</button></div>
+          <div class="row-actions"><button type="button" id="beds-open" class="ghost"><svg><use href="#i-music"/></svg>Talk-over music</button><button type="button" id="fm-ai-open" class="ghost"><svg><use href="#i-sliders-horizontal"/></svg>AI &amp; voices</button><button type="button" id="fm-new" class="primary"><svg><use href="#i-radio"/></svg>New station</button></div>
         </header>
         <section id="fm-ai" class="panel" hidden>
           <div class="panel-head"><span class="tile-icon"><svg><use href="#i-sliders-horizontal"/></svg></span><div><h2>AI &amp; voices</h2><p class="dim small">The radio jockey and the ads are written by a language model and spoken by ComfyUI.</p></div><button type="button" id="fm-ai-close" class="ghost small-btn">Close</button></div>
@@ -169,6 +169,22 @@
             <label class="wide">Description <span class="faint small">who they are and how they sound</span><textarea id="voice-description" rows="2" maxlength="1000"></textarea></label>
           </div>
           <div class="tile-actions"><button type="button" id="voice-create" class="primary">Create voice</button><span class="faint small">Takes from a few seconds to two minutes, the first time ComfyUI loads the model.</span></div>
+        </section>
+        <section id="fm-beds" class="panel" hidden>
+          <div class="panel-head"><span class="tile-icon"><svg><use href="#i-music"/></svg></span><div><h2>Talk-over music</h2><p class="dim small">The music your hosts and ads talk over, by mood. Bring it in from your Jellyfin library or upload it. Use music you may broadcast: royalty-free or your own. Tracks are copied to this server; your library is not changed.</p></div><button type="button" id="beds-close" class="ghost small-btn">Close</button></div>
+          <p id="beds-summary" class="small"></p>
+          <div id="beds-job" class="beds-job" hidden><span id="beds-job-text" class="small"></span><div id="beds-job-bar" class="pb-bar"><span></span></div><button type="button" id="beds-stop" class="ghost small-btn">Stop</button></div>
+          <div id="beds-list" class="beds-list"></div>
+          <h3 class="sub">Bring music in</h3>
+          <div class="fm-grid">
+            <label>Mood <span class="faint small">pick one or name a new one</span><input id="beds-mood" list="beds-moods" maxlength="24" placeholder="upbeat"><datalist id="beds-moods"></datalist></label>
+            <label>From<select id="beds-type"><option value="library">A whole library</option><option value="playlist">Playlists</option><option value="artist">Artists</option><option value="album">Albums</option><option value="genre">Genres</option><option value="song">Single songs</option></select></label>
+            <label>At most <span class="faint small">tracks; a random lot if there are more</span><input id="beds-limit" type="number" min="1" max="300" value="100"></label>
+            <div class="wide beds-source"><input id="beds-search" type="search" autocomplete="off" aria-label="Find what to bring in" hidden><div id="beds-picked" class="beds-picked"></div><div id="beds-options" class="beds-options"></div></div>
+          </div>
+          <div class="tile-actions"><button type="button" id="beds-import" class="primary">Bring in from Jellyfin</button></div>
+          <h3 class="sub">Or upload files</h3>
+          <div class="tile-actions"><input id="beds-files" type="file" accept="audio/*" multiple aria-label="Audio files"><button type="button" id="beds-upload" class="ghost">Upload to this mood</button></div>
         </section>
         <section id="fm-ads" class="panel" hidden>
           <div class="panel-head"><span class="tile-icon"><svg><use href="#i-audio-lines"/></svg></span><div><h2 id="fm-ads-title">Ads &amp; news</h2><p class="dim small">This station's own ads and news spots, written in its style. Give one keywords and it searches the web for the latest on them every few hours, and makes a fresh spot from what it finds, funny or serious, as its prompt says.</p></div><button type="button" id="fm-ads-close" class="ghost small-btn">Close</button></div>

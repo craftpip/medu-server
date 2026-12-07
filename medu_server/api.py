@@ -766,14 +766,80 @@ async def fm_voice_create(request: Request, body: Voice):
     return await request.app.state.ai.make_voice(**body.model_dump())
 
 
+BED_MOOD = PathParam(pattern=r"^[a-z0-9][a-z0-9_-]{0,23}$")
+BED_NAME = PathParam(min_length=1, max_length=140, pattern=r"^[^/\\]+\.mp3$")
+
+
+class BedImport(Input):
+    mood: str = Field(min_length=1, max_length=24)
+    type: Literal["playlist", "album", "artist", "genre", "song", "library"]
+    ids: list[str] = Field(min_length=1, max_length=50)
+    limit: int = Field(100, ge=1, le=300)
+
+
+class BedMove(Input):
+    to: str = Field(min_length=1, max_length=24)
+
+
 @router.get("/v1/admin/fm/beds")
 async def fm_beds(request: Request):
-    """The bed library: how many music tracks each mood has (files in the server's
-    `fm_audio/beds/<mood>/` folder). A station's links and ads play over them."""
+    """The bed library: the music hosts and ads talk over, by mood (`moods`: each mood's
+    tracks with their lengths), and `job`, the import under way or last run."""
     await who(request, admin=True)
-    breaks = request.app.state.breaks
-    return {"folder": str(breaks.audio_dir / "beds"),
-            "moods": {mood: len(files) for mood, files in breaks.bed_library().items()}}
+    return await request.app.state.beds.listing()
+
+
+@router.post("/v1/admin/fm/beds/import", status_code=202)
+async def fm_beds_import(request: Request, body: BedImport):
+    """Bring music in from Jellyfin, in the background: the songs of playlists, albums,
+    artists, genres, single songs or whole libraries (a random `limit` of them if there
+    are more), converted to MP3. Use music you may broadcast: royalty-free or your own."""
+    return await request.app.state.beds.bring(
+        await who(request, admin=True), body.mood, body.type, body.ids, body.limit)
+
+
+@router.delete("/v1/admin/fm/beds/import", status_code=204)
+async def fm_beds_import_stop(request: Request):
+    await who(request, admin=True)
+    request.app.state.beds.stop()
+
+
+@router.post("/v1/admin/fm/beds/{mood}", status_code=201)
+async def fm_beds_upload(request: Request, mood: str = BED_MOOD,
+                         name: str = Query("", max_length=200)):
+    """Add a track to a mood: the audio file as the request body, `name` its file name."""
+    await who(request, admin=True)
+    data = await request.body()
+    if not data or len(data) > 100 * 1024 * 1024:
+        raise HTTPException(422, "Send an audio file of up to 100 MB.")
+    return await request.app.state.beds.upload(mood, name, data)
+
+
+@router.delete("/v1/admin/fm/beds/{mood}", status_code=204)
+async def fm_beds_mood_delete(request: Request, mood: str = BED_MOOD):
+    """Remove a mood and all its tracks."""
+    await who(request, admin=True)
+    request.app.state.beds.delete(mood)
+
+
+@router.get("/v1/admin/fm/beds/{mood}/{name}")
+async def fm_beds_file(request: Request, mood: str = BED_MOOD, name: str = BED_NAME):
+    await who(request, admin=True)
+    return FileResponse(request.app.state.beds.file(mood, name), media_type="audio/mpeg")
+
+
+@router.put("/v1/admin/fm/beds/{mood}/{name}", status_code=204)
+async def fm_beds_move(request: Request, body: BedMove, mood: str = BED_MOOD,
+                       name: str = BED_NAME):
+    """Move a track to another mood."""
+    await who(request, admin=True)
+    request.app.state.beds.move(mood, name, body.to)
+
+
+@router.delete("/v1/admin/fm/beds/{mood}/{name}", status_code=204)
+async def fm_beds_delete(request: Request, mood: str = BED_MOOD, name: str = BED_NAME):
+    await who(request, admin=True)
+    request.app.state.beds.delete(mood, name)
 
 
 @router.get("/v1/admin/fm/voices/cast")
@@ -981,6 +1047,28 @@ async def fm_refresh(request: Request, station_id: str = FM_ID):
 async def fm_delete(request: Request, station_id: str = FM_ID):
     await who(request, admin=True)
     request.app.state.fm.delete(station_id)
+
+
+class StudioAction(Input):
+    action: Literal["skip", "remove", "move", "play"]
+    item: str | None = Field(None, max_length=64)
+    start: int | None = None
+    by: int = Field(0, ge=-50, le=50)
+    what: Literal["ad", "jingle", "song", "say"] | None = None
+    ref: str | None = Field(None, max_length=64)
+    text: str = Field("", max_length=2000)
+    when: Literal["next", "now"] = "next"
+
+
+@router.post("/v1/admin/fm/{station_id}/studio")
+async def fm_studio(request: Request, body: StudioAction, station_id: str = FM_ID):
+    """Run the station by hand, live. `skip` ends the item on air now; `remove` takes an
+    upcoming entry (`item`, `start`) off; `move` moves it `by` places; `play` puts an
+    `ad` (`ref` its id), a `jingle`, a `song` (`ref` its Jellyfin id) or words for the hosts
+    to `say` (`text`) on air `next` or `now`. Everyone tuned in follows within a couple
+    of seconds. Returns the new rundown."""
+    return await request.app.state.fm.studio(
+        await who(request, admin=True), station_id, **body.model_dump())
 
 
 @router.get("/v1/admin/fm/{station_id}/rundown")

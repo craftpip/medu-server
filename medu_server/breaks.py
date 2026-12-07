@@ -366,6 +366,98 @@ class Breaks:
                 (self.audio_dir / row[2]).unlink(missing_ok=True)
         db.execute(f"DELETE FROM fm_breaks WHERE {where}", args)
 
+    # ------------------------------------------------------------------ the studio
+    # Breaks put on air by hand, and the upkeep of links when the schedule is changed.
+
+    def _insert(self, db, station_id, kind, seconds, data, status, path="", text=""):
+        break_id = uuid.uuid4().hex
+        db.execute("INSERT INTO fm_breaks (id, station_id, kind, start, seconds, data, "
+                   "status, path, text) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                   (break_id, station_id, kind, seconds, json.dumps(data), status, path, text))
+        self.known.add(break_id)
+        return break_id, seconds
+
+    def air_ad(self, db, station_id, ad_id):
+        """One of the station's ads (its newest take), as a break to put on air."""
+        ad = self._ad(ad_id)
+        takes = takes_of(ad["state"])
+        if not takes or ad["station_id"] not in ("", station_id):
+            raise HTTPException(409, "That ad isn't ready to play.")
+        take = takes[-1]
+        return self._insert(db, station_id, "ad", float(take["seconds"]),
+                            {"ad": ad_id, "name": ad["data"]["name"],
+                             "spot": ad["data"].get("spot", "ad")}, "ready", take["path"],
+                            take.get("text", ""))
+
+    def air_jingle(self, db, station_id, index=None):
+        """One of the station's jingles, as a break to put on air."""
+        jingles = self.music(station_id).get("jingles") or []
+        if not jingles:
+            raise HTTPException(409, "This station has no jingles yet: make them first.")
+        pick = jingles[index % len(jingles)] if index is not None else self.rng.choice(jingles)
+        seconds = duration_of(self.ai.ffmpeg, self.audio_dir / pick["path"]) or STING_SECONDS
+        return self._insert(db, station_id, "ad", round(seconds, 3),
+                            {"name": "Jingle", "spot": "jingle"}, "ready", pick["path"],
+                            pick.get("text", ""))
+
+    async def speak(self, identity, station_id, station, text):
+        """Words for the hosts to say, spoken now exactly as given ("Zara: …" lines for
+        several hosts), over the station's music: what `air_words` puts on air."""
+        hosts = len(rj_of(station)["hosts"])
+        seconds = float(min(90, max(8, round(
+            len(text.split()) / (2.6 if hosts < 2 else 1.6) + 6))))
+        break_id = uuid.uuid4().hex
+        _, path = await self.link(identity, station, {"kind": "say", "say": text},
+                                  seconds, f"links/{break_id}.mp3", station_id)
+        return {"id": break_id, "seconds": seconds, "text": text, "path": path}
+
+    def air_words(self, db, station_id, spoken):
+        db.execute("INSERT INTO fm_breaks (id, station_id, kind, start, seconds, data, "
+                   "status, path, text) VALUES (?, ?, 'link', 0, ?, ?, 'ready', ?, ?)",
+                   (spoken["id"], station_id, spoken["seconds"],
+                    json.dumps({"kind": "say", "say": spoken["text"], "before": [],
+                                "after": None}), spoken["path"], spoken["text"]))
+        self.known.add(spoken["id"])
+        return spoken["id"], spoken["seconds"]
+
+    def drop(self, db, ids):
+        """Breaks taken off the schedule."""
+        for break_id in ids:
+            row = db.execute("SELECT kind, path FROM fm_breaks WHERE id=?",
+                             (break_id,)).fetchone()
+            task = self.tasks.pop(break_id, None)
+            if task:
+                task.cancel()
+            if row and row[0] == "link" and row[1]:
+                (self.audio_dir / row[1]).unlink(missing_ok=True)
+            db.execute("DELETE FROM fm_breaks WHERE id=?", (break_id,))
+            self.known.discard(key(break_id))
+
+    def retime(self, db, station_id, entries, now):
+        """The schedule was changed to `entries` [(start, item, seconds)]: breaks take their
+        new times, and a link whose songs changed (it would announce the wrong one) is
+        written again, if there is time."""
+        kinds = self.ids(db, station_id)
+        run = []  # the songs since the last link
+        for n, (start, item_id, _) in enumerate(entries):
+            if key(item_id) not in kinds:
+                run.append(item_id)
+                continue
+            db.execute("UPDATE fm_breaks SET start=? WHERE id=?", (start, item_id))
+            if kinds[key(item_id)] != "link":
+                continue
+            row = db.execute("SELECT data, status FROM fm_breaks WHERE id=?",
+                             (item_id,)).fetchone()
+            data = json.loads(row[0])
+            after = next((e[1] for e in entries[n + 1:] if key(e[1]) not in kinds), None)
+            if data.get("kind") != "say" and n > 0 and (
+                    data.get("after") != after or data.get("before", [])[-1:] != run[-1:]):
+                data.update(before=run[-4:] or data.get("before", []), after=after)
+                if start > now + 45 and row[1] != "making":
+                    db.execute("UPDATE fm_breaks SET data=?, status='planned', tries=0 "
+                               "WHERE id=?", (json.dumps(data), item_id))
+            run = []
+
     # ------------------------------------------------------------------ links
 
     def make_links(self, identity, station_id, station):
@@ -452,6 +544,15 @@ class Breaks:
             if not notes:
                 kind = "joke"  # nothing found: something light instead
         words, text = None, None
+        if kind == "say":  # the studio's own words, as given
+            text = data.get("say") or ""
+            said, made = await self.ai.render(voice, text, self.audio_dir / name, seconds,
+                                              rj["language"], rj["style"], bed, sting,
+                                              voices if len(voices) > 1 else None, bed_at)
+            if not made:
+                raise HTTPException(422, "That is too much to say in the time: make it "
+                                    "shorter.")
+            return text, name
         for attempt in range(TRIES):
             # With music, it plays alone a moment before and after the hosts.
             talk = seconds - (rj_music_room(sting) if bed else 0)
@@ -697,7 +798,9 @@ class Breaks:
         data = json.loads(row["data"]) if row else {}
         rj = rj_of(station)
         where = " ".join(filter(None, [station.get("frequency"), station.get("name")]))
-        if row and row["kind"] == "ad" and data.get("spot") == "news":
+        if row and row["kind"] == "ad" and data.get("spot") == "jingle":
+            name, artist = where or "Jingle", "MĒDU FM"
+        elif row and row["kind"] == "ad" and data.get("spot") == "news":
             name, artist = data.get("name") or "News", f"News · {where}"
         elif row and row["kind"] == "ad":
             name, artist = data.get("name") or "Advertisement", f"Ad break · {where}"

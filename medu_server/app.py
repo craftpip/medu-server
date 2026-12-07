@@ -20,6 +20,7 @@ from . import activity, libraries
 from .acoustic import Acoustic
 from .api import router
 from .audiomuse import AudioMuse, ProviderUnavailable
+from .beds import Beds
 from .breaks import Breaks
 from .catalogue import Catalogue
 from .config import Settings
@@ -221,6 +222,8 @@ def create_app(settings: Settings | None = None, *, transport=None):
             app.state.fm = FM(app.state.catalogue, app.state.jellyfin, app.state.audiomuse,
                               app.state.breaks)
             app.state.breaks.clock = lambda: app.state.fm.clock()
+            app.state.fm.devices = app.state.devices
+            app.state.beds = Beds(app.state.breaks, app.state.jellyfin, app.state.fm)
             app.state.taste = Taste(app.state.jellyfin, app.state.audiomuse,
                                     app.state.experience)
             app.state.recommendations = Recommendations(
@@ -324,6 +327,7 @@ def create_app(settings: Settings | None = None, *, transport=None):
                 # analysis finish as "completed" instead of being marked resumable.
                 for task in background:
                     task.cancel()
+                await app.state.beds.close()
                 await app.state.fm.close()
                 await app.state.ai.close()
                 await app.state.catalogue.close()
@@ -350,9 +354,13 @@ def create_app(settings: Settings | None = None, *, transport=None):
                                     status_code=403)
         if request.method in {"POST", "PUT", "PATCH"}:
             chunks, size = [], 0
+            # Audio sent to MĒDU FM (an ad, a voice's clip, a bed track) is a whole file.
+            path = request.url.path
+            most = 100 * 1024 * 1024 if path.startswith("/backend/v1/admin/fm/") and (
+                path.endswith("/audio") or "/fm/beds/" in path) else 65536
             async for chunk in request.stream():
                 size += len(chunk)
-                if size > 65536:
+                if size > most:
                     return JSONResponse({"detail": "Request body is too large"}, status_code=413)
                 chunks.append(chunk)
             request._body = b"".join(chunks)

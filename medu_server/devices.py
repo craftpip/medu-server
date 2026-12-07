@@ -240,6 +240,27 @@ class Devices:
                                   "repeat": row.get("repeat")}
         return devices[device_id]
 
+    # ------------------------------------------------------------------ FM listeners
+
+    def fm_listeners(self, station_id):
+        """How many devices say they are tuned to the station."""
+        return sum(1 for devices in self.memory.values() for memory in devices.values()
+                   if (memory.get("fm") or {}).get("id") == station_id)
+
+    def retune(self, station_id):
+        """Ask every device tuned to the station to tune in again (its schedule changed:
+        the studio skipped a song, or put something on air). How many were asked."""
+        asked = 0
+        for user, devices in self.memory.items():
+            mine = [m for m in devices.values() if (m.get("fm") or {}).get("id") == station_id]
+            for memory in mine:
+                memory["tune"] = {"station_id": station_id, "request": uuid.uuid4().hex,
+                                  "at": time.time()}
+            if mine:
+                asked += len(mine)
+                self.hub.changed(user)
+        return asked
+
     # ------------------------------------------------------------------ reports
 
     async def observe(self, identity, device, payload, kind):

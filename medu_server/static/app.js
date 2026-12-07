@@ -1363,7 +1363,7 @@ async function loadStations() {
       await preview(fresh.now.item);
       audio.currentTime = Math.max(0, (fresh.server_time - fresh.now.start) / 1000);
     }));
-    actions.append(button("Schedule", async () => fmToggleRundown(li, station)));
+    actions.append(button("Studio", async () => fmToggleRundown(li, station)));
     actions.append(button("Ads & news", async () => openStationAds(li, station)));
     if (station.rj?.enabled) actions.append(button("Hear the RJ", async () => {
       notice("Writing and speaking a link…");
@@ -1548,7 +1548,7 @@ function fmBreaksForm(station) {
   });
   $("rj-music").checked = rj.music !== false; $("rj-music-style").value = rj.music_style || "";
   fillSelect($("rj-ident-voice"), voiceOptions("The RJ's voice"), rj.ident_voice_id || "");
-  fillSelect($("rj-bed-mood"), [["", "Bed library: the mood for the style"], ...Object.entries(fmBeds).map(([mood, n]) => [mood, `Bed library: ${mood} (${n} tracks)`]), ["generated", "Generated for this station (ACE-Step)"]], rj.bed_mood || "");
+  fillSelect($("rj-bed-mood"), [["", "Talk-over music: the mood for the style"], ...Object.entries(fmBeds).map(([mood, tracks]) => [mood, `Talk-over music: ${mood} (${tracks.length} tracks)`]), ["generated", "Generated for this station (ACE-Step)"]], rj.bed_mood || "");
   stationMusic(station);
   const kinds = new Set(rj.kinds || ["link", "that_was", "coming_up", "station_id", "time_check"]);
   $("rj-kinds").replaceChildren(...Object.entries(ai.link_kinds).map(([k, label]) => {
@@ -1686,56 +1686,286 @@ function renderAds() {
   if (!fmAdList.length) $("fm-ad-list").append(el("li", "faint small", "No ads or news yet. Make the first one below."));
 }
 
-// A station's schedule: what airs when, an hour or more ahead.
+// A station's studio: what airs when, an hour or more ahead, and running it by hand. Skip
+// the item on air, put an ad, a jingle, a song or your own words on air, move or remove what
+// is coming. Everyone tuned in follows.
+const fmStudioTimers = new Map();
 async function fmToggleRundown(li, station, keep = false) {
   let box = li.querySelector(".fm-rundown");
-  if (box && !keep) { box.remove(); fmOpenRundowns.delete(station.id); return; }
+  if (box && !keep) { box.remove(); fmOpenRundowns.delete(station.id); clearInterval(fmStudioTimers.get(station.id)); fmStudioTimers.delete(station.id); return; }
   fmOpenRundowns.add(station.id);
   if (!box) { box = el("div", "fm-rundown"); li.append(box); }
-  const plan = await api(`/backend/v1/admin/fm/${station.id}/rundown`);
+  fmRenderStudio(box, station, await api(`/backend/v1/admin/fm/${station.id}/rundown`));
+  clearInterval(fmStudioTimers.get(station.id));
+  // Kept current while open, unless something is being typed or picked in it.
+  fmStudioTimers.set(station.id, setInterval(async () => {
+    if (!box.isConnected) { clearInterval(fmStudioTimers.get(station.id)); return; }
+    if (document.hidden || box.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
+    try { fmRenderStudio(box, station, await request(`/backend/v1/admin/fm/${station.id}/rundown`, {})); } catch { /* next time */ }
+  }, 15000));
+}
+function fmRenderStudio(box, station, plan) {
   const shift = Date.now() - plan.server_time;  // server time to this computer's
   const at = ms => new Date(ms + shift).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const studio = body => async () => {
+    fmRenderStudio(box, station, await api(`/backend/v1/admin/fm/${station.id}/studio`, { method: "POST", body: JSON.stringify(body) }));
+  };
+  const entries = plan.entries, current = entries[0];
+  const titleOf = e => e.type === "song" ? `${e.title}${e.artist ? ` · ${e.artist}` : ""}` : e.type === "link" ? `RJ · ${e.label || "On air"}` : e.title;
+  const keepOpen = box.querySelector(".studio-desk details[open]")?.dataset.name;
+  const typed = box.querySelector(".studio-say textarea")?.value || "";
+
+  // The desk: what is on air, and what to put on air.
+  const desk = el("div", "studio-desk");
+  const air = el("div", "studio-air");
+  const left = current ? Math.max(0, (current.start + current.seconds * 1000 - plan.server_time) / 1000) : 0;
+  const who = plan.listeners === 1 ? "1 device listening" : `${plan.listeners || 0} devices listening`;
+  air.append(el("span", "studio-live", "On air"), el("b", "", current ? titleOf(current) : "Nothing"), el("span", "dim small", `${clock(left)} left · ${who}`));
+  const skip = button("Skip to the next", studio({ action: "skip" })); skip.classList.add("studio-skip");
+  air.append(skip);
+  desk.append(air);
+  const tools = el("div", "studio-tools");
+  const drawer = (name, label, fill) => {
+    const d = el("details", "studio-drawer"); d.dataset.name = name; d.open = keepOpen === name;
+    d.append(el("summary", "", label));
+    const inner = el("div", "studio-inner"); d.append(inner);
+    let filled = false;
+    const load = () => { if (!filled) { filled = true; fill(inner); } };
+    d.addEventListener("toggle", () => { if (d.open) { load(); for (const o of tools.querySelectorAll("details")) if (o !== d) o.open = false; } });
+    if (d.open) load();
+    tools.append(d);
+  };
+  drawer("ad", "Play an ad or news", async inner => {
+    const ads = (await api(`/backend/v1/admin/fm/${station.id}/ads`)).ads.filter(a => a.takes?.length || a.status === "ready");
+    if (!ads.length) { inner.append(el("p", "faint small", "This station has no ads ready. Make some under Ads & news.")); return; }
+    for (const ad of ads) {
+      const row = el("div", "studio-pick");
+      row.append(el("span", "", `${ad.name} `), el("span", "faint small", `${ad.spot === "news" ? "news" : "ad"} · ${clock(ad.length || ad.seconds)}`));
+      row.append(button("Hear", () => hear(`/backend/v1/admin/fm/${station.id}/ads/${ad.id}/audio`, ad.name, station.name)));
+      row.append(button("Next", studio({ action: "play", what: "ad", ref: ad.id, when: "next" })), button("Now", studio({ action: "play", what: "ad", ref: ad.id, when: "now" })));
+      inner.append(row);
+    }
+  });
+  drawer("jingle", "Play a jingle", async inner => {
+    const music = await api(`/backend/v1/admin/fm/${station.id}/music`);
+    if (!(music.jingles || []).length) { inner.append(el("p", "faint small", "This station has no jingles yet. Make them in its settings (Change → Music & jingles).")); return; }
+    music.jingles.forEach((j, n) => {
+      const row = el("div", "studio-pick");
+      row.append(el("span", "", `"${j.text}"`), el("span", ""));
+      row.append(button("Hear", () => hear(`/backend/v1/admin/fm/${station.id}/music/${j.path.split("/").pop()}`, "Jingle", station.name)));
+      row.append(button("Next", studio({ action: "play", what: "jingle", ref: String(n), when: "next" })), button("Now", studio({ action: "play", what: "jingle", ref: String(n), when: "now" })));
+      inner.append(row);
+    });
+  });
+  drawer("song", "Play a song", inner => {
+    const input = el("input"); input.type = "search"; input.placeholder = "Find a song: title or artist"; input.setAttribute("aria-label", "Find a song");
+    const found = el("div", "studio-found");
+    let timer;
+    input.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        const term = input.value.trim();
+        if (term.length < 2) { found.replaceChildren(); return; }
+        const page = await request(fmSearchPath("song", term), {}).catch(() => ({ Items: [] }));
+        if (input.value.trim() !== term) return;
+        found.replaceChildren(...(page.Items || []).map(song => {
+          const row = el("div", "studio-pick");
+          row.append(el("span", "", song.Name), el("span", "faint small", `${(song.Artists || []).join(", ")} · ${clock((song.RunTimeTicks || 0) / 1e7)}`), el("span", ""));
+          row.append(button("Next", studio({ action: "play", what: "song", ref: song.Id, when: "next" })), button("Now", studio({ action: "play", what: "song", ref: song.Id, when: "now" })));
+          return row;
+        }));
+        if (!found.children.length) found.append(el("p", "faint small", "No song found."));
+      }, 300);
+    });
+    inner.append(input, found);
+  });
+  if (station.rj?.enabled) drawer("say", "Say something", inner => {
+    inner.classList.add("studio-say");
+    const text = el("textarea"); text.rows = 3; text.maxLength = 2000; text.value = typed;
+    const hosts = [station.rj.name, ...(station.rj.cohosts || []).map(c => c.name)].filter(Boolean);
+    text.placeholder = hosts.length > 1 ? `${hosts[0]}: Big news, everyone!\n${hosts[1]}: Wait, what?` : "Big news, everyone! Tonight at nine…";
+    inner.append(el("p", "faint small", hosts.length > 1 ? `Spoken exactly as written, over the station's music. Start a line with a host's name (${hosts.join(", ")}) to say who speaks it.` : "Spoken exactly as written, over the station's music."), text);
+    const row = el("div", "row-actions");
+    const go = when => async () => {
+      if (!text.value.trim()) throw new Error("Write what to say first.");
+      notice("Speaking it… this takes up to a minute.");
+      const body = { action: "play", what: "say", text: text.value, when };
+      text.value = "";
+      try { await studio(body)(); notice("It's on the schedule."); } catch (error) { text.value = body.text; throw error; }
+    };
+    row.append(button("Say it next", () => go("next")()), button("Say it now", () => go("now")()));
+    inner.append(row);
+  });
+  desk.append(tools);
+
+  // What is coming.
   const list = el("ol", "rundown");
-  const entries = plan.entries;
   const songs = entries.filter(e => e.type === "song").length, links = entries.filter(e => e.type === "link").length, ads = entries.filter(e => e.type === "ad").length;
   const end = entries.length ? entries.at(-1).start + entries.at(-1).seconds * 1000 : plan.server_time;
-  box.replaceChildren(el("p", "small dim", `Until ${at(end)}: ${songs} songs, ${links} RJ links, ${ads} ads. Links are written and spoken about 20 minutes before they air, while someone is listening.`), list);
-  let run = [];
-  const flush = () => {
-    if (!run.length) return;
-    const group = el("li", "rd-run");
-    group.append(el("p", "rd-head", run.length === 1 ? "1 song" : `${run.length} songs back to back`));
-    for (const song of run) {
-      const row = el("div", `rd-row${song.start <= plan.server_time ? " now" : ""}`);
-      row.append(el("span", "rd-time", at(song.start)), el("span", "", `${song.title}${song.artist ? ` · ${song.artist}` : ""}`), el("span", "faint small", clock(song.seconds)));
-      group.append(row);
-    }
-    list.append(group); run = [];
+  const upcoming = entries.slice(1);
+  const controls = (entry, n) => {
+    const box = el("span", "rd-ctl");
+    if (n < 0) return box;  // on air: Skip is on the desk
+    const ref = { item: entry.id, start: entry.start };
+    const up = act("chevron-right", "Earlier", studio({ action: "move", ...ref, by: -1 }), "rd-up");
+    const down = act("chevron-right", "Later", studio({ action: "move", ...ref, by: 1 }), "rd-down");
+    up.disabled = n === 0; down.disabled = n === upcoming.length - 1;
+    box.append(up, down, act("x", "Take off the schedule", studio({ action: "remove", ...ref })));
+    return box;
   };
-  let adBreak = null;
-  for (const entry of entries) {
-    if (entry.type === "song") { adBreak = null; run.push(entry); continue; }
-    flush();
-    if (entry.type === "ad") {
-      if (!adBreak) { adBreak = el("li", "rd-ads"); adBreak.append(el("p", "rd-head", `Ad break · ${at(entry.start)}`)); list.append(adBreak); }
-      const row = el("div", "rd-row");
-      row.append(el("span", "rd-time", at(entry.start)), el("span", "", entry.title), el("span", "faint small", clock(entry.seconds)));
-      row.append(button("Play", () => hear(`/Audio/${entry.id}/stream`, entry.title, "Ad")));
-      adBreak.append(row); continue;
+  let group = null, groupKind = "";
+  entries.forEach((entry, i) => {
+    const n = i - 1;
+    if (entry.type === "link") {
+      group = null;
+      const link = el("li", `rd-link ${entry.status}`);
+      const status = { planned: "to be written", making: "being written and spoken…", ready: "ready", failed: "failed: music instead" }[entry.status] || entry.status;
+      const head = el("div", `rd-row${i === 0 ? " now" : ""}`);
+      head.append(el("span", "rd-time", at(entry.start)), el("b", "", titleOf(entry)), el("span", "faint small", `${clock(entry.seconds)} · ${status}`));
+      const play = entry.status === "ready" ? button("Hear", () => hear(`/Audio/${entry.id}/stream`, titleOf(entry), station.name)) : el("span", "");
+      head.append(play, controls(entry, n));
+      link.append(head);
+      if (entry.text) link.append(el("p", "small rd-text", `"${entry.text}"`));
+      if (entry.error) link.append(el("p", "small refresh-failed", entry.error));
+      list.append(link); return;
     }
-    adBreak = null;
-    const link = el("li", `rd-link ${entry.status}`);
-    const status = { planned: "to be written", making: "being written and spoken…", ready: "ready", failed: "failed: silence" }[entry.status] || entry.status;
-    const head = el("div", "rd-row");
-    head.append(el("span", "rd-time", at(entry.start)), el("b", "", `RJ · ${entry.label}`), el("span", "faint small", `${clock(entry.seconds)} · ${status}`));
-    if (entry.status === "ready") head.append(button("Play", () => hear(`/Audio/${entry.id}/stream`, `RJ · ${entry.label}`, station.name)));
-    link.append(head);
-    if (entry.text) link.append(el("p", "small rd-text", `"${entry.text}"`));
-    if (entry.error) link.append(el("p", "small refresh-failed", entry.error));
-    list.append(link);
-  }
-  flush();
+    if (!group || groupKind !== entry.type) {
+      groupKind = entry.type;
+      group = el("li", entry.type === "ad" ? "rd-ads" : "rd-run");
+      group.append(el("p", "rd-head", entry.type === "ad" ? `Break · ${at(entry.start)}` : "Songs"));
+      list.append(group);
+    }
+    const row = el("div", `rd-row${i === 0 ? " now" : ""}`);
+    row.append(el("span", "rd-time", at(entry.start)), el("span", "rd-title", titleOf(entry)), el("span", "faint small", clock(entry.seconds)));
+    row.append(entry.type === "ad" ? button("Hear", () => hear(`/Audio/${entry.id}/stream`, entry.title, station.name)) : el("span", ""), controls(entry, n));
+    group.append(row);
+  });
+  const top = list.scrollTop = box.querySelector(".rundown")?.scrollTop || 0;
+  box.replaceChildren(desk, el("p", "small dim", `Planned until ${at(end)}: ${songs} songs, ${links} RJ links, ${ads} ads and jingles. Links are written and spoken about 20 minutes before they air, while someone is listening. What you change here plays on every device tuned in.`), list);
+  list.scrollTop = top;
 }
+
+// ------------------------------------------------------------ Talk-over music (bed library)
+// The music hosts and ads talk over, by mood: brought in from Jellyfin, or uploaded.
+let bedsPolling = null;
+async function loadBeds(data = null) {
+  data ||= await api("/backend/v1/admin/fm/beds");
+  fmBeds = data.moods;
+  const moods = Object.keys(data.moods);
+  $("beds-moods").replaceChildren(...moods.map(m => new Option(m)));
+  const total = moods.reduce((n, m) => n + data.moods[m].length, 0);
+  $("beds-summary").textContent = total ? `${total} tracks in ${moods.length} ${moods.length === 1 ? "mood" : "moods"}. A station picks a mood in its settings (Change → Music & jingles); each link and ad then plays over a different track.` : "No music yet. Bring some in below.";
+  const open = new Set([...$("beds-list").querySelectorAll("details[open]")].map(d => d.dataset.mood));
+  $("beds-list").replaceChildren(...moods.map(mood => {
+    const tracks = data.moods[mood];
+    const d = el("details", "beds-mood"); d.dataset.mood = mood; d.open = open.has(mood);
+    const sum = el("summary", ""); sum.append(el("b", "", mood), el("span", "dim small", ` ${tracks.length} ${tracks.length === 1 ? "track" : "tracks"} · ${clock(tracks.reduce((n, t) => n + t.seconds, 0))}`));
+    d.append(sum);
+    const path = name => `/backend/v1/admin/fm/beds/${mood}/${encodeURIComponent(name)}`;
+    for (const track of tracks) {
+      const row = el("div", "studio-pick");
+      row.append(el("span", "", track.name.replace(/\.[a-z0-9]+$/i, "")), el("span", "faint small", clock(track.seconds)));
+      row.append(button("Play", () => hear(path(track.name), track.name.replace(/\.[a-z0-9]+$/i, ""), `Talk-over music · ${mood}`)));
+      if (track.name.endsWith(".mp3")) {
+        const move = document.createElement("select"); move.className = "beds-move"; move.setAttribute("aria-label", "Move to another mood");
+        move.replaceChildren(new Option("Move to…", ""), ...moods.filter(m => m !== mood).map(m => new Option(m, m)), new Option("A new mood…", "+"));
+        move.addEventListener("change", async () => {
+          let to = move.value; move.value = "";
+          if (to === "+") to = (prompt("The new mood's name (letters, digits, -):") || "").trim().toLowerCase().replace(/\s+/g, "-");
+          if (!to) return;
+          try { await api(path(track.name), { method: "PUT", body: JSON.stringify({ to }) }); await loadBeds(); } catch (error) { notice(error.message, true); }
+        });
+        row.append(move, button("Remove", async () => { await api(path(track.name), { method: "DELETE" }); await loadBeds(); }));
+      }
+      d.append(row);
+    }
+    const all = button("Remove this mood", async () => {
+      if (!confirm(`Remove "${mood}" and its ${tracks.length} tracks from the server? Your Jellyfin library is not touched.`)) return;
+      await api(`/backend/v1/admin/fm/beds/${mood}`, { method: "DELETE" }); await loadBeds();
+    });
+    all.classList.add("danger"); d.append(all);
+    return d;
+  }));
+  const job = data.job;
+  $("beds-job").hidden = !job;
+  if (job) {
+    const parts = [`${job.added} added`];
+    if (job.skipped) parts.push(`${job.skipped} already there`);
+    if (job.failed) parts.push(`${job.failed} failed`);
+    $("beds-job-text").textContent = job.running ? `Bringing music into "${job.mood}": ${job.done} of ${job.total} (${parts.join(", ")})…` : `Brought into "${job.mood}": ${parts.join(", ")}${job.error ? ` · ${job.error}` : ""}.`;
+    $("beds-job-bar").firstElementChild.style.width = `${job.total ? Math.round(100 * job.done / job.total) : 0}%`;
+    $("beds-stop").hidden = !job.running;
+  }
+  clearTimeout(bedsPolling);
+  if (job?.running && !$("fm-beds").hidden) bedsPolling = setTimeout(() => loadBeds().catch(() => {}), 2000);
+}
+let bedsPicked = new Map();
+function bedsShowPicked() {
+  $("beds-picked").replaceChildren(...[...bedsPicked].map(([id, name]) => {
+    const chip = el("button", "chip", `${name} ×`); chip.type = "button"; chip.setAttribute("aria-label", `Remove ${name}`);
+    chip.addEventListener("click", () => { bedsPicked.delete(id); bedsShowPicked(); });
+    return chip;
+  }));
+}
+async function bedsSource() {
+  const kind = $("beds-type").value, options = $("beds-options"), search = $("beds-search");
+  bedsPicked = new Map(); bedsShowPicked(); options.replaceChildren(); search.value = "";
+  const listed = kind === "playlist" || kind === "genre" || kind === "library";
+  search.hidden = listed;
+  search.placeholder = `Find ${kind === "artist" || kind === "album" ? "an" : "a"} ${kind}`;
+  if (!listed) return;
+  const entries = kind === "library" ? [...$("library").options].filter(o => o.value).map(o => ({ id: o.value, name: o.text }))
+    : await fmLoadOptions(kind) || [];
+  bedsOffer(entries.map(e => ({ id: e.id, name: e.name, note: e.count ? `${e.count} songs` : "" })));
+}
+function bedsOffer(entries) {
+  $("beds-options").replaceChildren(...entries.map(e => {
+    const label = el("label", "check"), box = document.createElement("input");
+    box.type = "checkbox"; box.checked = bedsPicked.has(e.id);
+    box.addEventListener("change", () => { if (box.checked) bedsPicked.set(e.id, e.name); else bedsPicked.delete(e.id); bedsShowPicked(); });
+    label.append(box, ` ${e.name} `, el("span", "faint small", e.note || ""));
+    return label;
+  }));
+  if (!entries.length) $("beds-options").append(el("p", "faint small", "Nothing found."));
+}
+let bedsTimer;
+$("beds-search").addEventListener("input", () => {
+  clearTimeout(bedsTimer);
+  bedsTimer = setTimeout(async () => {
+    const kind = $("beds-type").value, term = $("beds-search").value.trim();
+    if (term.length < 2) { $("beds-options").replaceChildren(); return; }
+    const page = await request(fmSearchPath(kind, term), {}).catch(() => ({ Items: [] }));
+    if ($("beds-search").value.trim() !== term) return;
+    bedsOffer((page.Items || []).map(i => ({ id: i.Id, name: i.Name, note: kind === "artist" ? "" : (i.Artists || [i.AlbumArtist]).filter(Boolean).join(", ") })));
+  }, 300);
+});
+$("beds-type").addEventListener("change", () => bedsSource().catch(e => notice(e.message, true)));
+$("beds-open").addEventListener("click", () => action($("beds-open"), async () => {
+  $("fm-beds").hidden = !$("fm-beds").hidden;
+  if (!$("fm-beds").hidden) { await loadBeds(); await bedsSource(); $("fm-beds").scrollIntoView({ behavior: "smooth", block: "nearest" }); }
+}));
+$("beds-close").addEventListener("click", () => { $("fm-beds").hidden = true; });
+const bedsMood = () => $("beds-mood").value.trim().toLowerCase().replace(/\s+/g, "-");
+$("beds-import").addEventListener("click", () => action($("beds-import"), async () => {
+  if (!bedsMood()) throw new Error("Name the mood these tracks are for: upbeat, chill, or your own.");
+  if (!bedsPicked.size) throw new Error("Pick what to bring in first.");
+  const job = await api("/backend/v1/admin/fm/beds/import", { method: "POST", body: JSON.stringify({ mood: bedsMood(), type: $("beds-type").value, ids: [...bedsPicked.keys()].slice(0, 50), limit: Math.max(1, Math.min(300, +$("beds-limit").value || 100)) }) });
+  notice(`Bringing ${job.total} tracks into "${job.mood}"…`);
+  await loadBeds();
+}));
+$("beds-stop").addEventListener("click", () => action($("beds-stop"), async () => { await api("/backend/v1/admin/fm/beds/import", { method: "DELETE" }); await loadBeds(); }));
+$("beds-upload").addEventListener("click", () => action($("beds-upload"), async () => {
+  const files = [...$("beds-files").files];
+  if (!bedsMood()) throw new Error("Name the mood these tracks are for.");
+  if (!files.length) throw new Error("Choose audio files first.");
+  let data = null;
+  for (const [n, file] of files.entries()) {
+    notice(`Uploading ${n + 1} of ${files.length}: ${file.name}`);
+    data = await api(`/backend/v1/admin/fm/beds/${encodeURIComponent(bedsMood())}?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" } });
+  }
+  $("beds-files").value = ""; notice(`${files.length} ${files.length === 1 ? "track" : "tracks"} added.`);
+  await loadBeds(data);
+}));
 
 // ------------------------------------------------------------ Play a song on a device
 // From Discover: any of your devices that is online, to play the song now, next or last, or

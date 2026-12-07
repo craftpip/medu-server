@@ -125,6 +125,35 @@ given, so a break that changed length later would knock listeners off the statio
 A link that comes out too long or too short is written again nearer the length (up to three
 times), then fitted.
 
+### Hosts, music and jingles
+- A station has a lead RJ and up to two **co-hosts**, each with a name, a voice and a
+  persona. Links are then written as a conversation and spoken in their voices
+  (Qwen3-TTS dialogue). A cast of ready-made RJ voices can be added in one click.
+- Hosts and ads talk **over music**, which ducks under the voice; a **jingle** (the
+  station's name shouted over a sting) opens some links. Voices go through a compressor and
+  EQ and everything is brought to −14 LUFS, as loud as the songs.
+- **Talk-over music** (dashboard → FM stations → Talk-over music): a bed library on the
+  server, `fm_audio/beds/<mood>/`. Music is brought in from Jellyfin (a whole library,
+  playlists, artists, albums, genres, songs; a random lot up to a limit), converted to MP3,
+  or uploaded; tracks can be heard, moved between moods and removed. A station picks a mood;
+  each link and ad plays over a random stretch of a random track. Use music you may
+  broadcast (royalty-free or your own). A station can instead have its music generated
+  (ACE-Step), which is slow.
+- A link that isn't ready when it airs plays a jingle and music, never silence.
+
+### The studio (dashboard → a station → Studio)
+The schedule, run by hand:
+- **Skip** the item on air; **remove** an upcoming entry or move it **earlier/later**.
+- **Play next** or **now**: one of the station's ads or news spots, a jingle, any song from
+  Jellyfin, or **words for the hosts to say** (spoken as written, "Name: line" for several
+  hosts, over the station's music; spoken first, then scheduled).
+- The rest of the schedule moves up or down to stay back to back. Links whose songs changed
+  are written again when there is time.
+- **Everyone tuned in follows:** each device that reports the station is sent a tune
+  request (the same one that moves a station between devices), so it reads the new schedule
+  within a couple of seconds. The studio shows how many devices are listening.
+- `POST /v1/admin/fm/{id}/studio` `{action: skip|remove|move|play, …}` returns the rundown.
+
 ### More ways to choose a station's songs: "sounds like"
 Besides a sound from words, a station can play songs that **sound like** chosen songs,
 playlists, artists, albums or genres (`type` "like", `of`, `ids`, `size`, `include`). Up to
@@ -147,7 +176,10 @@ similar to more of them come first. With `include`, the picks' own songs are mix
    of quiet at the end; a polished ad.
 7. ✅ Each station's own ads and news, in its style; spots from web keywords, made again
    every few hours, the newest kept in rotation; the AI's text tidied before it is spoken.
-8. Next: shows by time of day (a morning show and a late-night show on one station, each
+8. ✅ Co-hosts, talk-over music from a bed library, jingles, radio voice processing.
+9. ✅ The studio: skip, remove, move, play an ad, jingle, song or your own words, live; the
+   bed library brought in from Jellyfin or uploaded.
+10. Next: shows by time of day (a morning show and a late-night show on one station, each
    with its own RJ, style and songs); listening in the apps.
 
 ## Backend
@@ -157,5 +189,7 @@ Status: built (server only). Endpoints: `GET/PUT /v1/admin/fm/ai`,
 `GET /v1/admin/fm/{id}/rundown`, `GET/POST/PUT/DELETE /v1/admin/fm/ads[/{id}]`,
 `POST /v1/admin/fm/ads/{id}/make`, `GET/POST /v1/admin/fm/ads/{id}/audio`; a station's
 own: `GET/POST /v1/admin/fm/{id}/ads`, `PUT/DELETE /v1/admin/fm/{id}/ads/{ad}`,
-`POST …/{ad}/make`, `GET …/{ad}/audio?take=n`, `POST …/{ad}/audio`; stations take
-`rj` and `ads`, and sources of `type` "like".
+`POST …/{ad}/make`, `GET …/{ad}/audio?take=n`, `POST …/{ad}/audio`; `POST /v1/admin/fm/{id}/studio`; `GET/POST /v1/admin/fm/{id}/music`;
+`GET /v1/admin/fm/beds`, `POST/DELETE /v1/admin/fm/beds/import`,
+`POST/DELETE /v1/admin/fm/beds/{mood}`, `GET/PUT/DELETE /v1/admin/fm/beds/{mood}/{name}`;
+stations take `rj` and `ads`, and sources of `type` "like".

@@ -573,7 +573,8 @@ async def test_links_play_over_tracks_of_the_bed_library(tmp_path):
         for name in ("one.wav", "two.wav"):
             (folder / name).write_bytes(tone(120))
         beds = (await client.get("/backend/v1/admin/fm/beds", headers=ADMIN)).json()
-        assert beds["moods"] == {"upbeat": 2}
+        assert [t["name"] for t in beds["moods"]["upbeat"]] == ["one.wav", "two.wav"]
+        assert beds["moods"]["upbeat"][0]["seconds"] == 120
         station = await make(client, source="playlist", playlist_id="p1", name="Hit Squad",
                              frequency="95.5",
                              rj={"enabled": True, "voice_id": lead["id"], "seconds": 20,
@@ -606,3 +607,112 @@ def test_titles_lose_their_artist_and_refusals_never_air():
     assert refusal("I cannot write a pop music news item because the provided web results "
                    "contain only financial information.")
     assert not refusal("Oh my gosh, I can not wait for this one!")
+
+
+async def test_the_studio_runs_a_station_by_hand_and_listeners_follow(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        lead = await set_up(client)
+        station = await make(client, source="playlist", playlist_id="p1", name="Hit Squad",
+                             frequency="95.5",
+                             rj={"enabled": True, "voice_id": lead["id"], "seconds": 20,
+                                 "kinds": ["link"], "every": 2})
+        sid = station["id"]
+        ad = (await client.post(f"/backend/v1/admin/fm/{sid}/ads", headers=ADMIN, json={
+            "name": "Spice Garden", "kind": "script", "seconds": 10,
+            "text": "Spice Garden, the best biryani in town. Open late."})).json()
+        await app.state.breaks.settle()
+        # A device tuned in.
+        memory = app.state.devices.recall("alice", "phone")
+        memory["fm"] = {"id": sid, "name": "Hit Squad", "frequency": "95.5"}
+
+        async def act(**body):
+            response = await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN,
+                                         json=body)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def back_to_back(entries):
+            return all(abs(a["start"] + a["seconds"] * 1000 - b["start"]) < 5
+                       for a, b in zip(entries, entries[1:]))
+
+        before = (await client.get(f"/backend/v1/admin/fm/{sid}/rundown",
+                                   headers=ADMIN)).json()
+        assert before["listeners"] == 1
+        # An ad next: right after the song on air, everything after it later.
+        after = await act(action="play", what="ad", ref=ad["id"])
+        entries = after["entries"]
+        assert entries[0]["id"] == before["entries"][0]["id"]
+        assert entries[1]["type"] == "ad" and entries[1]["title"] == "Spice Garden"
+        assert entries[2]["id"] == before["entries"][1]["id"] and back_to_back(entries)
+        assert memory["tune"]["station_id"] == sid  # the listener is told to tune in again
+        first = memory["tune"]["request"]
+        # Skip: the song on air ends now, the ad is on air.
+        after = await act(action="skip")
+        assert after["entries"][0]["type"] == "ad"
+        assert abs(after["entries"][0]["start"] - after["server_time"]) < 1500
+        assert memory["tune"]["request"] != first
+        listener = (await client.get(f"/backend/v1/fm/{sid}")).json()
+        assert listener["now"]["item"]["Name"] == "Spice Garden"
+        # Words for the hosts, next: spoken as given.
+        after = await act(action="play", what="say", text="Big news, Hit Squad! Free biryani.")
+        said = after["entries"][1]
+        assert said["type"] == "link" and back_to_back(after["entries"])
+        await app.state.breaks.settle()
+        after = (await client.get(f"/backend/v1/admin/fm/{sid}/rundown", headers=ADMIN)).json()
+        assert after["entries"][1]["status"] == "ready"
+        assert after["entries"][1]["text"] == "Big news, Hit Squad! Free biryani."
+        # A song now; then it is moved down and removed.
+        after = await act(action="play", what="song", ref="seed", when="now")
+        assert after["entries"][0]["id"] == "seed"
+        later = after["entries"][2]
+        moved = await act(action="move", item=later["id"], start=later["start"], by=1)
+        assert moved["entries"][3]["id"] == later["id"] and back_to_back(moved["entries"])
+        gone = await act(action="remove", item=later["id"], start=moved["entries"][3]["start"])
+        assert len(gone["entries"]) == len(moved["entries"]) - 1 or back_to_back(gone["entries"])
+        assert gone["entries"][3]["id"] != later["id"]
+        # What can't be done says so.
+        bad = await client.post(f"/backend/v1/admin/fm/{sid}/studio", headers=ADMIN,
+                                json={"action": "remove", "item": "nope"})
+        assert bad.status_code == 404
+        assert (await client.post(f"/backend/v1/admin/fm/{sid}/studio",
+                                  json={"action": "skip"})).status_code == 403
+
+
+async def test_music_is_brought_into_the_bed_library_from_jellyfin(tmp_path):
+    async with studio(tmp_path) as (world, app, client):
+        await set_up(client)
+        handle = world.handle
+
+        async def with_audio(request):
+            if request.url.path.startswith("/Audio/") and request.url.path.endswith("/stream"):
+                return httpx.Response(200, content=tone(3))
+            return await handle(request)
+        world.handle = with_audio
+        app.state.jellyfin.client._transport = httpx.MockTransport(with_audio)
+        started = await client.post("/backend/v1/admin/fm/beds/import", headers=ADMIN, json={
+            "mood": "Lounge", "type": "playlist", "ids": ["p1"]})
+        assert started.status_code == 202, started.text
+        await app.state.beds.task
+        beds = (await client.get("/backend/v1/admin/fm/beds", headers=ADMIN)).json()
+        assert beds["job"]["added"] == 3 and not beds["job"]["running"]
+        tracks = beds["moods"]["lounge"]
+        assert len(tracks) == 3 and all(t["name"].endswith(".mp3") for t in tracks)
+        assert 2.5 < tracks[0]["seconds"] < 3.5
+        name = tracks[0]["name"]
+        heard = await client.get(f"/backend/v1/admin/fm/beds/lounge/{name}", headers=ADMIN)
+        assert heard.status_code == 200 and heard.headers["content-type"] == "audio/mpeg"
+        # An upload, a move to another mood, and removal.
+        up = await client.post("/backend/v1/admin/fm/beds/lounge?name=My%20Theme.wav",
+                               headers=ADMIN, content=tone(2))
+        assert up.status_code == 201 and len(up.json()["moods"]["lounge"]) == 4
+        assert (await client.put(f"/backend/v1/admin/fm/beds/lounge/{name}", headers=ADMIN,
+                                 json={"to": "party"})).status_code == 204
+        assert (await client.delete("/backend/v1/admin/fm/beds/lounge/My Theme.mp3",
+                                    headers=ADMIN)).status_code == 204
+        beds = (await client.get("/backend/v1/admin/fm/beds", headers=ADMIN)).json()
+        assert len(beds["moods"]["lounge"]) == 2 and len(beds["moods"]["party"]) == 1
+        assert (await client.delete("/backend/v1/admin/fm/beds/party",
+                                    headers=ADMIN)).status_code == 204
+        assert (await client.get("/backend/v1/admin/fm/beds/lounge/..%2Fx.mp3",
+                                 headers=ADMIN)).status_code in (404, 422)
+        assert (await client.get("/backend/v1/admin/fm/beds")).status_code == 403
