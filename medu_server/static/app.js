@@ -2667,7 +2667,7 @@ function deskSchedule() {
   const join = entry => {
     if (!entry.fade) return null;
     const s = Math.round(entry.fade * 10) / 10;
-    const tab = el("span", `rd-join ${entry.fade_from}`, entry.fade_from === "talk" ? `the hosts talk ${s} s over its start` : entry.type === "song" ? `${s} s crossfade` : `the song fades ${s} s under its start`);
+    const tab = el("span", `rd-join from-${entry.fade_from}`, entry.fade_from === "talk" ? `the hosts talk ${s} s over its start` : entry.type === "song" ? `${s} s crossfade` : `the song fades ${s} s under its start`);
     tab.title = entry.fade_from === "talk" ? "The end of the hosts' link is heard over the start of this song" : "The end of the song before is heard under the start of this";
     return tab;
   };
@@ -2706,6 +2706,8 @@ function deskSchedule() {
     row.append(entry.type === "ad" ? button("Hear", () => hear(`/Audio/${entry.id}/stream`, entry.title, station.name)) : el("span", ""), controls(entry, n));
     group.append(row);
   });
+  // The one before leaves room at its foot for what comes in over it.
+  nodes.forEach((node, n) => { if (n && node.classList.contains("rd-lap")) nodes[n - 1].style.paddingBottom = `calc(10px + ${node.style.getPropertyValue("--lap")})`; });
   els.rundown.replaceChildren(...nodes);
   els.rundown.scrollTop = top;
 }

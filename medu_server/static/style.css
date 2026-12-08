@@ -909,8 +909,8 @@ span.does-name { display: grid; gap: 0; cursor: default; }
 .spot-level output { font-weight: 600; margin-left: 6px; }
 .spot-level input[type=range] { width: 100%; accent-color: var(--accent); cursor: ew-resize; }
 .rundown > li { position: relative; }
-.rundown > li.rd-lap { margin-top: calc(-8px - var(--lap)); padding-top: calc(8px + var(--lap)); box-shadow: 0 -2px 8px rgba(0, 0, 0, .10); }
-.rd-join { position: absolute; top: -9px; right: 16px; z-index: 2; font-size: 11px; font-weight: 600; line-height: 18px; padding: 0 9px; border-radius: 9px; background: var(--accent); color: #fff; white-space: nowrap; }
-.rd-join.song { background: var(--dim); }
-.rd-join.inside { position: static; display: block; width: fit-content; margin: 1px 0 1px 66px; }
+.rundown > li.rd-lap { margin-top: calc(-8px - var(--lap)); box-shadow: 0 -3px 10px rgba(0, 0, 0, .12); background: var(--panel); }
+.rd-join { position: absolute; top: -10px; left: 66px; z-index: 2; font-size: 11px; font-weight: 600; line-height: 19px; padding: 0 10px; border-radius: 10px; background: var(--accent); color: #fff; white-space: nowrap; }
+.rd-join.from-song { background: var(--dim); color: var(--panel); }
+.rd-join.inside { position: static; display: block; width: fit-content; margin: 2px 0 2px 66px; }
 .rundown li.done + li.rd-lap, .rundown li:not(:has([data-start]:not(.done))) + li.rd-lap { margin-top: 0; }
