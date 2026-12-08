@@ -892,7 +892,7 @@ async def fm_voice_take(request: Request, body: VoiceTake):
 
 @router.post("/v1/admin/fm/voices/clone")
 async def fm_voice_clone(request: Request, said: str = Query("", max_length=600),
-                         engine: Literal["qwen", "chatterbox"] = "qwen",
+                         engine: Literal["voxcpm", "qwen", "chatterbox", "chatterbox_turbo"] = "qwen",
                          language: Literal[tuple(LANGUAGES)] = "English",
                          of: str = Query("", pattern=r"^([0-9a-f]{32}|[a-z]{0,20})$")):
     """A take cloned from a recording of someone speaking: the file as the request body.
@@ -936,7 +936,7 @@ async def fm_voice_keep(request: Request, body: VoiceKeep):
 
 
 class VoiceEngine(Input):
-    engine: Literal["qwen", "chatterbox"]
+    engine: Literal["voxcpm", "qwen", "chatterbox", "chatterbox_turbo"]
 
 
 @router.post("/v1/admin/fm/voices/engine")

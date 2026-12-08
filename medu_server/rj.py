@@ -56,10 +56,17 @@ LINE_GAP = 0.22  # seconds between two hosts' lines
 
 # The speech models MĒDU knows how to drive, by the ComfyUI node that provides each.
 ENGINES = {
+    "voxcpm": {
+        "label": "VoxCPM2 (design a voice, then clone it)",
+        "nodes": ["VoxCPM_TTS", "VoxCPM_VoiceCloning"],
+        "about": "Recommended. Clear and quick, short lines too; a voice made from a "
+                 "description, then the same voice for every link and ad. 30 languages, "
+                 "Hindi among them.",
+    },
     "qwen": {
         "label": "Qwen3-TTS 1.7B (design a voice, then clone it)",
         "nodes": ["FB_Qwen3TTSVoiceDesign", "FB_Qwen3TTSVoiceClone"],
-        "about": "Recommended. A voice made from a description, then the same voice for "
+        "about": "A voice made from a description, then the same voice for "
                  "every link and ad. English, Chinese, Japanese, Korean, German, French, "
                  "Russian, Portuguese, Spanish, Italian.",
     },
@@ -69,6 +76,12 @@ ENGINES = {
         "about": "Lively delivery, 23 languages (Hindi too). The voice is designed with "
                  "Qwen3-TTS, then Chatterbox speaks in it.",
     },
+    "chatterbox_turbo": {
+        "label": "Chatterbox Turbo (English)",
+        "nodes": ["FB_Qwen3TTSVoiceDesign", "ChatterboxTTS"],
+        "about": "English only. Clean on short lines, where Chatterbox Multilingual adds "
+                 "sounds. The voice is designed with Qwen3-TTS, then Turbo speaks in it.",
+    },
     "indic_parler": {
         "label": "Indic Parler-TTS",
         "nodes": ["IndicParlerTTS"],
@@ -76,6 +89,8 @@ ENGINES = {
                  "description each time, so the voice varies a little.",
     },
 }
+# The models that speak from a voice's reference clip: a voice can be switched between them.
+CLONERS = ("voxcpm", "qwen", "chatterbox", "chatterbox_turbo")
 # Other speech nodes worth showing when ComfyUI has them, though MĒDU doesn't drive them.
 OTHER_NODES = {"SeedVCRun": "Seed-VC (voice conversion, not text to speech)",
                "FB_Qwen3TTSCustomVoice": "Qwen3-TTS CustomVoice"}
@@ -725,8 +740,9 @@ class AI:
         """Every voice that can speaks with `engine` from now on: those with a reference
         clip (designed or cloned), which Qwen3-TTS and Chatterbox both speak from. How
         many were changed."""
-        if engine not in ("qwen", "chatterbox"):
-            raise HTTPException(422, "Voices can be switched between Qwen3-TTS and Chatterbox.")
+        if engine not in CLONERS:
+            raise HTTPException(422, "Voices can be switched between VoxCPM2, Qwen3-TTS "
+                                     "and Chatterbox.")
         data, changed = self.settings(), 0
         for voice in data["voices"]:
             if voice.get("reference") and voice.get("engine", "qwen") != engine:
@@ -1075,10 +1091,34 @@ class AI:
             "seed": self.voice_seed(voice), **CLONE_SAMPLING, "attention": "sdpa",
             "unload_model_after_generate": self._unload() if unload is None else unload}}
 
+    def _voxcpm(self, text, design="", voice=None, seed=None):
+        """A VoxCPM2 graph saying `text`: in a new voice made from `design`, or in `voice`
+        (from its reference clip), `design` then steering how it is said."""
+        graph = {"2": {"class_type": "VoxCPM_TTS", "inputs": {
+            "model_name": "VoxCPM2", "lora_name": "None", "text": text,
+            "voice_design": design, "cfg": 2.0, "steps": 10, "normalize_text": True,
+            "seed": seed if seed is not None else int(time.time()) % 2**31,
+            "force_offload": self._unload(), "device": "cuda", "dtype": "auto"}},
+            "3": self._save("2")}
+        if voice:
+            graph["1"] = {"class_type": "LoadAudio", "inputs": {"audio": voice["reference"]}}
+            # From the clip alone. (Given the clip's words as well it carries on from the
+            # clip instead, and babbles unless they are exactly what is said in it.)
+            graph["4"] = {"class_type": "VoxCPM_VoiceCloning", "inputs": {
+                "trim_silence": False, "reference_audio": ["1", 0]}}
+            graph["2"]["inputs"]["voice_config"] = ["4", 0]
+        return graph
+
     async def speak(self, voice, text, language="English", style="classic"):
         """`text` in `voice`: the audio ComfyUI made."""
         stage("Speaking it")
         engine = voice.get("engine", "qwen")
+        if engine == "voxcpm":
+            if not voice.get("reference"):
+                raise HTTPException(409, f"The voice \"{voice.get('name')}\" isn't made yet.")
+            delivery = "steady, clear and confident" if style == "ad" else STYLES.get(
+                style, STYLES["classic"])[2].removeprefix("an ").removeprefix("a ")
+            return await self._run(self._voxcpm(text, delivery, voice, self.voice_seed(voice)))
         qwen, code, indic = LANGUAGES.get(language) or LANGUAGES["English"]
         seed = self.voice_seed(voice)
         if engine == "indic_parler" or (engine == "qwen" and not qwen and indic):
@@ -1093,6 +1133,20 @@ class AI:
         if not voice.get("reference"):
             raise HTTPException(409, f"The voice \"{voice.get('name')}\" isn't made yet.")
         load = {"class_type": "LoadAudio", "inputs": {"audio": voice["reference"]}}
+        if engine == "chatterbox_turbo":
+            if language != "English":
+                raise HTTPException(422, "Chatterbox Turbo speaks English only.")
+            lively = {"morning": 0.7, "late_night": 0.4, "minimal": 0.35}.get(style, 0.5)
+            return await self._run({"1": load, "2": {"class_type": "ChatterboxTTS", "inputs": {
+                "model_pack_name": "chatterbox-turbo", "text": text, "max_new_tokens": 1000,
+                "flow_cfg_scale": 0.7, "exaggeration": lively, "temperature": 0.8,
+                "cfg_weight": 0.5, "repetition_penalty": 1.2, "min_p": 0.05, "top_p": 1.0,
+                "seed": seed, "use_watermark": False, "device": "auto", "dtype": "auto",
+                "attention_mode": "sdpa", "top_k": 1000, "normalize_loudness": True,
+                "num_steps": 10, "cfg_scale": 1.0, "enable_chunking": True,
+                "max_chars_per_chunk": 400, "chunk_combination_method": "auto",
+                "silence_between_chunks_ms": 100, "audio_prompt": ["1", 0]}},
+                "3": self._save("2")})
         # Chatterbox can't say a line shorter than about 21 letters: its node pads one with
         # "hmm" at both ends, which is heard. Such a line is spoken by Qwen3-TTS from the
         # same reference instead (Chatterbox still, with the padding, if that fails).
@@ -1263,7 +1317,10 @@ class AI:
                 except HTTPException:
                     pass
             # A cast voice's take 11 came out the liveliest in tests: keep it repeatable.
-            audio = await self.design(text, description, language, 11 if cast else None)
+            if engine == "voxcpm":
+                audio = await self._run(self._voxcpm(text, description))
+            else:
+                audio = await self.design(text, description, language, 11 if cast else None)
             pcm = await asyncio.to_thread(decode, self.ffmpeg, audio)
             flac = await asyncio.to_thread(subprocess.run, [
                 self.ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1",
@@ -1281,7 +1338,7 @@ class AI:
         """A voice cloned from a recording of someone speaking (any format FFmpeg reads):
         its first 30 seconds are the voice's reference. `said`: the words spoken in it,
         when known (the clone is closer with them)."""
-        if engine not in ("qwen", "chatterbox"):
+        if engine not in CLONERS:
             raise HTTPException(422, "That voice model can't clone a recording")
         try:
             pcm = await asyncio.to_thread(decode, self.ffmpeg, recording)

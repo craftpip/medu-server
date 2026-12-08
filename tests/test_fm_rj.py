@@ -165,7 +165,7 @@ async def test_settings_keep_keys_secret_and_list_comfyuis_speech_models(tmp_pat
         check = (await client.post("/backend/v1/admin/fm/ai/check", headers=ADMIN)).json()
         assert check["llm"]["ok"] and check["llm"]["models"] == ["local-model"]
         engines = {e["id"]: e["ready"] for e in check["comfyui"]["engines"]}
-        assert engines == {"qwen": True, "chatterbox": True, "indic_parler": False}
+        assert engines == {"qwen": True, "chatterbox": True, "indic_parler": False, "voxcpm": False, "chatterbox_turbo": False}
         assert check["comfyui"]["recommended"] == "qwen"
         assert check["comfyui"]["others"] == ["Seed-VC (voice conversion, not text to speech)"]
         # The voice was designed, its take sent back to ComfyUI as its reference.

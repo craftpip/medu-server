@@ -1681,7 +1681,7 @@ async function loadAI() {
   $("ai-llm-key").value = ""; $("ai-llm-key-state").textContent = ai.llm.key_set ? "A key is saved. Leave this empty to keep it." : "";
   $("ai-comfy-url").value = ai.comfyui.url; $("ai-comfy-keep").checked = ai.comfyui.keep_loaded !== false;
   fillSelect($("ai-comfy-engine"), Object.entries(ai.engines).map(([k, e]) => [k, e.label]), ai.comfyui.engine || "qwen");
-  setHidden("ai-comfy-engine-all", !["qwen", "chatterbox"].includes($("ai-comfy-engine").value));
+  setHidden("ai-comfy-engine-all", !["voxcpm", "qwen", "chatterbox", "chatterbox_turbo"].includes($("ai-comfy-engine").value));
   $("ai-search-provider").value = ai.search.provider; $("ai-search-url").value = ai.search.url;
   $("ai-search-key").value = ""; $("ai-search-key-state").textContent = ai.search.key_set ? "A key is saved. Leave this empty to keep it." : "";
   searchRows();
@@ -1951,7 +1951,7 @@ $("voice-takes-which").addEventListener("click", event => { const tab = event.ta
 // The default voice model is saved as soon as it is picked; and every voice can be moved to it.
 $("ai-comfy-engine").addEventListener("change", async () => {
   const engine = $("ai-comfy-engine").value;
-  setHidden("ai-comfy-engine-all", !["qwen", "chatterbox"].includes(engine));
+  setHidden("ai-comfy-engine-all", !["voxcpm", "qwen", "chatterbox", "chatterbox_turbo"].includes(engine));
   try { fmAI = { ...fmAI, ...(await api("/backend/v1/admin/fm/ai", { method: "PUT", body: JSON.stringify({ comfyui: { url: fmAI.comfyui.url, keep_loaded: fmAI.comfyui.keep_loaded !== false, engine } }) })) }; notice(`New voices are made with ${fmAI.engines[engine].label}.`); }
   catch (error) { notice(error.message, true); }
 });
