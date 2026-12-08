@@ -2642,7 +2642,7 @@ async function deskSongs() {
 function deskUpdate(plan) {
   if (!desk || (desk.plan && plan.read < desk.plan.read)) return;  // an older reading that arrived late
   desk.plan = plan; desk.shift = Date.now() - plan.server_time;
-  const sig = JSON.stringify(plan.entries.map(e => [e.id, Math.round(e.start / 1000), e.seconds, e.status, e.text, e.error, e.progress?.stage, e.title]));
+  const sig = JSON.stringify(plan.entries.map(e => [e.id, Math.round(e.start / 1000), e.seconds, e.status, e.text, e.error, e.progress?.stage, e.title, e.fade]));
   if (sig !== desk.sig) { desk.sig = sig; deskSchedule(); }
   deskTick();
 }
@@ -2662,6 +2662,16 @@ function deskSchedule() {
     box.append(up, down, off);
     return box;
   };
+  // Where an entry starts under the end of the one before: a tab that joins the two, and the
+  // two drawn overlapping, by more the longer they are heard together.
+  const join = entry => {
+    if (!entry.fade) return null;
+    const s = Math.round(entry.fade * 10) / 10;
+    const tab = el("span", `rd-join ${entry.fade_from}`, entry.fade_from === "talk" ? `the hosts talk ${s} s over its start` : entry.type === "song" ? `${s} s crossfade` : `the song fades ${s} s under its start`);
+    tab.title = entry.fade_from === "talk" ? "The end of the hosts' link is heard over the start of this song" : "The end of the song before is heard under the start of this";
+    return tab;
+  };
+  const lap = (node, entry) => { if (entry.fade) { node.classList.add("rd-lap"); node.style.setProperty("--lap", `${Math.round(Math.min(26, 8 + entry.fade * 1.5))}px`); } };
   const top = els.rundown.scrollTop;
   let group = null, kind = "";
   const nodes = [];
@@ -2671,6 +2681,7 @@ function deskSchedule() {
       const link = el("li", `rd-link ${entry.status}`); link.dataset.start = entry.start; link.dataset.end = entry.start + entry.seconds * 1000;
       link.dataset.n = n; link.dataset.id = entry.id; link.draggable = n > 0;
       const status = { planned: "to be written", making: "being made", ready: "ready", failed: "failed: music instead" }[entry.status] || entry.status;
+      const tab = join(entry); if (tab) { link.append(tab); lap(link, entry); }
       const head = el("div", "rd-row");
       head.append(el("span", "rd-time", at(entry.start)), el("b", "", deskTitle(entry)), el("span", "faint small", `${clock(entry.seconds)} · ${status}`));
       head.append(entry.status === "ready" ? button("Hear", () => hear(`/Audio/${entry.id}/stream`, deskTitle(entry), station.name)) : el("span", ""), controls(entry, n));
@@ -2683,9 +2694,10 @@ function deskSchedule() {
     if (!group || kind !== entry.type) {
       kind = entry.type;
       group = el("li", entry.type === "ad" ? "rd-brk" : "rd-run");
+      const tab = join(entry); if (tab) { group.append(tab); lap(group, entry); }
       group.append(el("p", "rd-head", entry.type === "ad" ? `Break · ${at(entry.start)}` : "Songs"));
       nodes.push(group);
-    }
+    } else { const tab = join(entry); if (tab) { tab.classList.add("inside"); group.append(tab); } }
     const row = el("div", "rd-row"); row.dataset.start = entry.start; row.dataset.end = entry.start + entry.seconds * 1000;
     row.dataset.n = n; row.dataset.id = entry.id; row.draggable = n > 0;
     const title = el("span", "rd-title", entry.type === "song" ? `${entry.title}${entry.artist ? ` · ${entry.artist}` : ""}` : entry.title);

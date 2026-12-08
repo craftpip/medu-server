@@ -784,9 +784,23 @@ class FM:
             identity, [e[1] for e in entries if key(e[1]) not in made])}
         rows = []
         fixed = self.clock() + LOCK_SECONDS
+        # How the entries overlap (as `on_air` tells the apps): an entry whose slot is
+        # shorter than its sound plays on under the start of the next for `fade` seconds;
+        # `fade_from` says what that is: a "song" fading out, or the hosts' "talk" going on.
+        station_row = self._row(station_id)
+        lengths = {key(s[0]): s[1] for s in json.loads(station_row["songs"])}
+        spoken = breaks.link_lengths(station_id) if breaks else {}
+        before = None
         for start, item_id, length in entries:
             row = {"start": int(start * 1000), "seconds": length, "id": item_id,
                    "locked": start < fixed}
+            if before:
+                talk = key(before[1]) in spoken
+                whole = spoken.get(key(before[1])) if talk else lengths.get(key(before[1]))
+                tail = round(whole - before[2], 3) if whole else 0
+                if 0.5 <= tail <= 15.05:
+                    row.update(fade=tail, fade_from="talk" if talk else "song")
+            before = (start, item_id, length)
             info = made.get(key(item_id))
             if info:
                 row.update(type=info["kind"], status=info["status"], text=info["text"],
