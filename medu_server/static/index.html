@@ -444,10 +444,13 @@
               </div>
               <div class="wide rj-does"><p class="small"><b>What the RJ does</b> <span class="faint">one of the ticked ones in each break, never the same twice running. Each has its own music and its own way in and out of the songs.</span></p>
                 <div class="does-table">
-                  <div class="does-head"><span>Does it</span><span>Music under it</span><span>Song before fades under it</span><span>Talks over the next song</span><span>Song's level meanwhile</span></div>
-                  <div class="does-row does-all"><span class="does-name"><b>All of them</b><span class="faint small">unless set on its own row</span></span>
+                  <div class="does-head"><span>Does it</span><span>Music under it</span><span>Song before fades under it <i class="faint">(crossfade)</i></span><span>Talks over the next song</span><span>Song's level meanwhile</span></div>
+                  <div class="does-row does-all"><span class="does-name"><b>All of them, and ads</b><span class="faint small">unless set on its own row</span></span>
                     <div class="does-cell"><span class="does-label faint small">Music under it</span><select id="rj-bed-mood" aria-label="The music under everything the RJ does"></select></div>
-                    <div class="does-cell does-note faint small">Left empty, a row crossfades and talks over as the station does (Songs &amp; station).</div></div>
+                    <div class="does-cell" id="all-fade"></div><div class="does-cell" id="all-over"></div><div class="does-cell" id="all-under"></div><input type="hidden" id="fm-talk-fade"></div>
+                  <div class="does-row does-all"><span class="does-name"><b>Song into song</b><span class="faint small">back to back, no talking between</span></span>
+                    <div class="does-cell faint small">How long one song's end plays under the start of the next.</div>
+                    <div class="does-cell" id="all-songs"></div></div>
                   <div id="rj-kinds"></div>
                 </div>
                 <label class="wide" id="rj-music-style-row">Sound of generated music<input id="rj-music-style" maxlength="500" placeholder="upbeat modern pop, bright synths, punchy drums, feel-good"></label>

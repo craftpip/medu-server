@@ -1185,7 +1185,8 @@ async def test_the_song_before_a_link_fades_under_it_as_that_kind_is_set(tmp_pat
               "seconds": 20, "kinds": ["time_check"], "music": False}
         plain = await make(client, source="playlist", playlist_id="p1", rj=rj)
         faded = await make(client, source="playlist", playlist_id="p1", frequency="101.1",
-                           rj={**rj, "mix": {"time_check": {"fade": 5}}})
+                           talk_fade=5, rj=rj)
+        assert faded["talk_fade"] == 5 and plain["talk_fade"] is None
 
         async def before_links(station):
             plan = (await client.get(f"/backend/v1/admin/fm/{station['id']}/rundown",

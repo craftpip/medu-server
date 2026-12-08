@@ -1360,8 +1360,10 @@ function fmOpen(station = null, show = true) {
   $("fm-description").value = station?.description || ""; $("fm-order").value = station?.order || "shuffle";
   $("fm-library").replaceChildren(...[...$("library").options].map(o => new Option(o.value ? o.text : "All libraries", o.value)));
   $("fm-library").value = station?.library_id || "";
-  $("fm-crossfade").value = String(station?.crossfade || 0); if ($("fm-crossfade").selectedIndex < 0) $("fm-crossfade").value = "0";
-  $("fm-talk-over").value = String(station?.talk_over || 0); if ($("fm-talk-over").selectedIndex < 0) $("fm-talk-over").value = "0";
+  for (const [id, value] of [["fm-crossfade", station?.crossfade || 0], ["fm-talk-over", station?.talk_over || 0]]) {
+    if (![...$(id).options].some(o => o.value === String(value))) $(id).append(new Option(`${value} seconds`, String(value)));
+    $(id).value = String(value);
+  }
   $("fm-talk-under").value = station?.talk_under || 35; $("fm-talk-under").dispatchEvent(new Event("input"));
   for (const option of [...$("fm-refresh").options]) if (option.dataset.own) option.remove();
   $("fm-refresh").value = String(station?.refresh_hours || (station && station.source !== "song" ? 0 : 24));
@@ -1381,7 +1383,7 @@ async function fmSave() {
   if (!fmBlocks.length) throw new Error("Add where the station's songs come from: a sound, playlists, artists, genres, albums or songs.");
   const body = { name: $("fm-name").value.trim(), frequency: $("fm-frequency").value.trim(),
     description: $("fm-description").value.trim(), order: $("fm-order").value, library_id: $("fm-library").value,
-    crossfade: Number($("fm-crossfade").value), talk_over: Number($("fm-talk-over").value), talk_under: Number($("fm-talk-under").value),
+    crossfade: Number($("fm-crossfade").value), talk_fade: $("fm-talk-fade").value === "" || Number($("fm-talk-fade").value) < 0 ? null : Number($("fm-talk-fade").value), talk_over: Number($("fm-talk-over").value), talk_under: Number($("fm-talk-under").value),
     refresh_hours: Number($("fm-refresh").value), sources: fmBlocks.map(block => block.source()),
     ...fmBreaksBody() };
   const editing = fmEditing;
@@ -2171,6 +2173,26 @@ function fmBreaksForm(station) {
     const dim = () => row.classList.toggle("off", !box.checked); box.addEventListener("change", dim); dim();
     return row;
   }));
+  // The default for every row left on "auto": the station's own mix (the same settings as
+  // on Songs & station, which also crossfade a song into a song).
+  $("fm-talk-fade").value = station?.talk_fade ?? -1;
+  const whole = (place, id, max, min, step, unit, off) => {
+    const wrap = el("div", "does-slide"), box = el("input"), out = el("output", ""), field = $(id);
+    box.type = "range"; box.min = min; box.max = max; box.step = step; box.value = field.value || min;
+    box.setAttribute("aria-label", place.dataset.label || "");
+    const show = () => { out.textContent = Number(box.value) < 0 ? "as songs" : Number(box.value) === 0 ? off : `${box.value}${unit}`; };
+    const set = () => {
+      if (field.tagName === "SELECT" && ![...field.options].some(o => o.value === box.value)) field.append(new Option(`${box.value} seconds`, box.value));
+      field.value = box.value; field.dispatchEvent(new Event("input")); show();
+    };
+    box.addEventListener("input", set);
+    box.addEventListener("wheel", event => { event.preventDefault(); box.value = Math.max(min, Math.min(max, Number(box.value) + (event.deltaY < 0 ? step : -step))); set(); }, { passive: false });
+    show(); wrap.append(box, out); place.replaceChildren(wrap);
+  };
+  whole($("all-fade"), "fm-talk-fade", 12, -1, 1, " s", "off");
+  whole($("all-songs"), "fm-crossfade", 12, 0, 1, " s", "off");
+  whole($("all-over"), "fm-talk-over", 15, 0, 1, " s", "off");
+  whole($("all-under"), "fm-talk-under", 100, 5, 5, "%", "");
   $("brk-on").checked = Boolean(ads.enabled); $("brk-every").value = String(ads.every || 4); $("brk-per").value = String(ads.per_break || 2);
   if ($("brk-every").selectedIndex < 0) $("brk-every").value = "4";
   fillSelect($("brk-voice"), voiceOptions("The RJ's voice"), ads.voice_id || "");

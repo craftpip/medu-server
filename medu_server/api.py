@@ -656,6 +656,9 @@ class Station(Input):
     # the hosts go on talking over the start of the next song, which plays at `talk_under`
     # percent of its level meanwhile and then comes up.
     crossfade: int = Field(default=0, ge=0, le=12)
+    # Seconds a song's end plays under the start of anything that isn't a song: the hosts,
+    # an ad, a jingle (left out: `crossfade`, which is then for everything).
+    talk_fade: int | None = Field(default=None, ge=0, le=12)
     talk_over: int = Field(default=0, ge=0, le=15)
     talk_under: int = Field(default=35, ge=5, le=100)
     source: Literal["vibe", "playlist", "song"] = "vibe"
@@ -675,7 +678,7 @@ class Station(Input):
                               size=self.size, ids=[pick] if pick else [])]
         data = {name: getattr(self, name) for name in (
             "name", "frequency", "description", "order", "library_id", "refresh_hours",
-            "crossfade", "talk_over", "talk_under")}
+            "crossfade", "talk_fade", "talk_over", "talk_under")}
         data["sources"] = [source.settings() for source in sources]
         data["rj"] = self.rj.model_dump()
         data["ads"] = self.ads.model_dump()

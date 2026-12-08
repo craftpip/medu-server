@@ -249,6 +249,7 @@ class FM:
                 "rj": {k: v for k, v in rj_of(data).items() if k != "hosts"},
                 "ads": ads_of(data),
                 "crossfade": data.get("crossfade") or 0,
+                "talk_fade": data.get("talk_fade"),
                 "talk_over": data.get("talk_over") or 0,
                 "talk_under": data.get("talk_under") or 35,
             })
@@ -489,7 +490,7 @@ class FM:
                 songs = self._songs(parts)
                 state = json.dumps(self._read(parts))
                 self._replan(station_id)
-            elif any(old.get(k) != new.get(k) for k in ("order", "rj", "ads", "crossfade", "talk_over")):
+            elif any(old.get(k) != new.get(k) for k in ("order", "rj", "ads", "crossfade", "talk_fade", "talk_over")):
                 self._replan(station_id)  # its breaks are planned again too
             with self.catalogue.db() as db:
                 db.execute("UPDATE fm_stations SET data=?, songs=?, updated=?, state=? WHERE id=?",
@@ -666,13 +667,26 @@ class FM:
                      slot_of(song[1], fade)))
             horizon = now + (PLAN_SECONDS if talk or adverts else 0)
             whole = (None, 0)  # the song planned last, at its full length
+            segment_fade = data.get("talk_fade")  # a song's end under anything but a song
+
+            def tail(into):
+                """The song planned just now ends under what follows for `into` seconds
+                (None: as songs crossfade), unless it is about to play."""
+                last = log[-1]
+                if (into is not None and into != fade and added and added[-1] is last
+                        and last[1] == whole[0] and last[0] > now + LOCK_SECONDS):
+                    log[-1] = added[-1] = (last[0], last[1], slot_of(whole[1], into))
+
             while (sum(1 for e in played() if e[0] + e[2] > now) < AHEAD + 1
                    or log[-1][0] + log[-1][2] < horizon):
                 song = self._next_song(songs, played(), order)
                 if adverts and len(since("ad")) >= ads["every"]:
                     recent = breaks.recent_ads(db, station_id)
-                    for ad_id, length in breaks.plan_ads(db, station_id,
-                                                          log[-1][0] + log[-1][2], ads, recent):
+                    spots = breaks.plan_ads(db, station_id, log[-1][0] + log[-1][2], ads,
+                                            recent)
+                    if spots:
+                        tail(segment_fade)
+                    for ad_id, length in spots:
                         kinds[ad_id] = "ad"
                         add((log[-1][0] + log[-1][2], ad_id, length))
                 if talk and len(since("link")) >= rj["every"]:
@@ -684,10 +698,8 @@ class FM:
                     # The song before it fades out under its start, for as long as this kind
                     # of link has it (else as the station crossfades): that song, if it was
                     # planned just now and isn't about to play, gives up that much of its end.
-                    into, last = own.get("fade"), log[-1]
-                    if (into is not None and into != fade and added and added[-1] is last
-                            and last[1] == whole[0] and last[0] > now + LOCK_SECONDS):
-                        log[-1] = added[-1] = (last[0], last[1], slot_of(whole[1], into))
+                    into = own.get("fade")
+                    tail(segment_fade if into is None else into)
                     # The hosts' last words go over the start of the song: it starts sooner,
                     # by as much as this kind of link is let (else as the station has it).
                     over = own.get("over")
@@ -741,7 +753,8 @@ class FM:
         # the start of the song, which plays at `under` of its level until they finish.
         fade = data.get("crossfade") or 0
         mix = (data.get("rj") or {}).get("mix") or {}
-        if fade or data.get("talk_over") or any(m.get("over") for m in mix.values()):
+        if (fade or data.get("talk_over") or data.get("talk_fade")
+                or any(m.get("over") or m.get("fade") for m in mix.values())):
             lengths = {key(s[0]): s[1] for s in json.loads(row["songs"])}
             spoken = breaks.link_lengths(station_id) if breaks else {}
             link_kind = breaks.link_mix(station_id) if breaks else {}
