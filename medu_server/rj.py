@@ -1052,7 +1052,9 @@ class AI:
                 "device": "auto", "precision": "bf16",
                 "language": (LANGUAGES.get(language) or ("English",))[0] or "Auto",
                 "seed": seed if seed is not None else int(time.time()) % 2**31,
-                "attention": "sdpa", "unload_model_after_generate": self._unload()}},
+                # Always unloaded: it is used once per voice, and left in memory it took
+                # the room Chatterbox needs, which then failed on every link.
+                "attention": "sdpa", "unload_model_after_generate": True}},
             "2": self._save("1")})
 
     @staticmethod
@@ -1063,7 +1065,7 @@ class AI:
         key = str(voice.get("id") or voice.get("reference") or voice.get("name") or "")
         return int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % 2**31
 
-    def _clone(self, load, voice, text, language):
+    def _clone(self, load, voice, text, language, unload=None):
         """A Qwen3-TTS VoiceClone node saying `text` from `voice`'s reference (loaded by the
         node `load`), with its own seed and the same sampling every time."""
         return {"class_type": "FB_Qwen3TTSVoiceClone", "inputs": {
@@ -1071,7 +1073,7 @@ class AI:
             "precision": "bf16", "language": language, "ref_audio": [load, 0],
             "ref_text": voice.get("text") or "", "x_vector_only": not voice.get("text"),
             "seed": self.voice_seed(voice), **CLONE_SAMPLING, "attention": "sdpa",
-            "unload_model_after_generate": self._unload()}}
+            "unload_model_after_generate": self._unload() if unload is None else unload}}
 
     async def speak(self, voice, text, language="English", style="classic"):
         """`text` in `voice`: the audio ComfyUI made."""
@@ -1096,7 +1098,7 @@ class AI:
         # same reference instead (Chatterbox still, with the padding, if that fails).
         if engine == "chatterbox" and qwen and len(text.strip()) < CHATTERBOX_SHORT:
             try:
-                return await self._run({"1": load, "2": self._clone("1", voice, text, qwen),
+                return await self._run({"1": load, "2": self._clone("1", voice, text, qwen, True),
                                         "3": self._save("2")})
             except HTTPException as error:
                 logger.warning("A short line stays with Chatterbox: %s", error.detail)
