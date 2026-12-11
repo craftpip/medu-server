@@ -410,7 +410,7 @@ function renderStatus(status) {
   // Features
   const cap = capabilities || {};
   const FEATURES = [["jellyfin_gateway", "Jellyfin gateway"], ["per_user_login", "Sign in per user"], ["vibe_search", "Vibe search"], ["vibe_steering", "Vibe steering"],
-    ["taste_profile", "Taste pills"], ["personal_recommendations", "Personal suggestions"], ["smart_mix", "Smart Instant Mix"], ["radio", "Radio"], ["radio_sync", "Radio sync"],
+    ["taste_profile", "Taste pills"], ["personal_recommendations", "Personal suggestions"], ["smart_mix", "Smart Instant Mix"], ["radio", "Mix"], ["radio_sync", "Mix sync"],
     ["devices", "MĒDU Party"], ["exclusive_playback", "One device at a time"], ["live_audio", "MĒDU Echo"], ["local_acoustic", "Local acoustic"], ["catalogue_sync", "Catalogue sync"]];
   fill("features", cap, () => FEATURES.map(([key, label]) => {
     const v = cap[key], on = Boolean(v);
@@ -853,7 +853,7 @@ function show(result, title, search = false) {
       loading(`More like ${item.Name}`);
       show(await api(`/backend/v1/tracks/${encodeURIComponent(item.Id)}/similar?${params}`), `More like ${item.Name}`);
     }));
-    actions.append(act("radio", "Start a radio", async () => {
+    actions.append(act("radio", "Start a mix", async () => {
       const session = await api("/backend/v1/radio/sessions", { method: "POST", body: JSON.stringify({ seed_id: item.Id, ...scope() }) });
       radio = session.session_id; await nextRadio();
     }));
@@ -930,10 +930,10 @@ $("pb-bar").addEventListener("click", event => {
   if (audio.duration) audio.currentTime = (event.clientX - r.left) / r.width * audio.duration;
 });
 async function nextRadio() {
-  loading("Your radio");
+  loading("Your mix");
   const result = await api(`/backend/v1/radio/sessions/${encodeURIComponent(radio)}/next?limit=20`, { method: "POST", body: "{}" });
-  show(result, "Your radio, continued");
-  if (result.exhausted) notice("No more unheard matches in this radio pool. Try another seed.");
+  show(result, "Your mix, continued");
+  if (result.exhausted) notice("No more unheard matches in this mix pool. Try another seed.");
 }
 $("next-radio").addEventListener("click", event => action(event.currentTarget, nextRadio));
 $("search-form").addEventListener("submit", event => {
@@ -1073,7 +1073,7 @@ $("save-playlist").addEventListener("click", event => action(event.currentTarget
   notice("Saved as a private playlist in your Jellyfin account.");
 }));
 $("forget").addEventListener("click", event => action(event.currentTarget, async () => {
-  if (!confirm("Delete your backend listening history, feedback and radio sessions? Jellyfin history is unchanged.")) return;
+  if (!confirm("Delete your backend listening history, feedback and mix sessions? Jellyfin history is unchanged.")) return;
   await api("/backend/v1/me/history", { method: "DELETE" }); radio = null; notice("Your backend history has been deleted.");
 }));
 $("library").addEventListener("change", () => { radio = null; show({ items: [] }, "Your next discovery"); loadTaste(); });
@@ -3061,7 +3061,7 @@ $("beds-upload").addEventListener("click", () => action($("beds-upload"), async 
 
 // ------------------------------------------------------------ Play a song on a device
 // From Discover: any of your devices that is online, to play the song now, next or last, or
-// to start a radio from it there.
+// to start a mix from it there.
 let openMenu = null;
 function closeDeviceMenu() {
   if (!openMenu) return;
@@ -3075,7 +3075,7 @@ async function sendToDevice(device, item, how) {
     const session = await api("/backend/v1/radio/sessions", { method: "POST", body: JSON.stringify({ seed_id: item.Id, ...scope() }) });
     const batch = await api(`/backend/v1/radio/sessions/${encodeURIComponent(session.session_id)}/next?limit=40`, { method: "POST" });
     ids = [item.Id, ...(batch.items || []).map(i => i.Id).filter(id => id !== item.Id)];
-    action = "play"; said = `Radio from ${item.Name} started`;
+    action = "play"; said = `Mix from ${item.Name} started`;
   }
   await api("/backend/v1/devices/command", { method: "POST", body: JSON.stringify({ device_id: device.device_id, action, item_ids: ids }) });
   notice(`${said} on ${device.name || "the device"}.`);
@@ -3096,7 +3096,7 @@ async function deviceMenu(row, actions, item) {
     const name = el("span", "device-name"); name.append(icon(kindIcon(device)), el("b", "", device.name || "Device"));
     if (device.now_playing && !device.now_playing.paused) name.append(el("span", "faint small", "playing"));
     const ways = el("div", "device-ways");
-    for (const [how, label] of [["play", "Play"], ["play_next", "Play next"], ["play_last", "Add to queue"], ["radio", "Start radio"]]) {
+    for (const [how, label] of [["play", "Play"], ["play_next", "Play next"], ["play_last", "Add to queue"], ["radio", "Start a mix"]]) {
       ways.append(button(label, () => sendToDevice(device, item, how)));
     }
     line.append(name, ways); menu.append(line);

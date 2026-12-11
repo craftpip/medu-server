@@ -156,7 +156,7 @@ class Experience:
             row = db.execute("SELECT * FROM radio WHERE id=? AND user_id=?",
                              (session_id, user_id)).fetchone()
         if row is None:
-            raise HTTPException(404, "Radio session not found")
+            raise HTTPException(404, "Mix session not found")
         return {**dict(row), "visited": json.loads(row["visited"])}
 
     def advance(self, user_id, session_id, visited):

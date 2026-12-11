@@ -30,7 +30,7 @@ Windows, macOS) and [MĒDU for Android](https://github.com/craftpip/medu-android
 - **Taste pills:** `GET /backend/v1/taste` describes what you're into in words, such as "relaxed jazz", "indie" or an artist. It compares your favourites, most-played, likes and recent listening against a random sample of the music you can see, using AudioMuse's per-song genre and mood scores (Jellyfin genre tags aren't used). Each pill says how to open it: a vibe search (with steering) or similar-to-artist. Without AudioMuse you get artist pills only. Cached for 15 minutes; a like or dislike rebuilds it.
 - **Personal suggestions:** seeds from Jellyfin favorites, recent gateway listening, explicit likes and queue additions. Skips are temporary exposure signals; explicit dislikes are excluded.
 - Optionally set `REPLACE_AUDIO_SUGGESTIONS=true` to replace Jellyfin's audio Suggestions endpoint with personal mixes.
-- **Radio:** server-side session tracks already played recommendations to avoid repeating them during continuation.
+- **Mix:** an endless queue of similar songs started from a song; a server-side session tracks already played recommendations to avoid repeating them during continuation.
 - **MĒDU FM:** stations that are always on air, like FM radio. An administrator sets them up on the dashboard (FM stations) from any mix of sounds (AudioMuse vibe search), Jellyfin playlists, artists, genres and albums, and single songs (one song alone plays on a loop); the station plays all of them together, each song once, shuffled or in order, and has a name and an optional dial number. The server keeps every station's clock: whoever tunes in joins the song on air part way through, and everyone hears the same moment. There is no skipping or seeking. `GET /backend/v1/fm` lists the stations a listener can hear with what's on air; a song a listener can't see is left out for them (their device waits for the next one), and a station is shown to them as long as they can see one of the songs it has coming up. A station reads its songs again by itself (every day unless you choose every 6 hours, every week or never), so it follows its playlists and the library and a station from a sound gets other songs with that sound; the song on air always plays to its end, and a source that can't be read (AudioMuse down, a playlist gone) keeps the songs it had while the rest refresh, and is tried again later. It happens when someone asks about the stations, as the administrator who was last on the server since it started. "Read songs again" does it at once.
 - **MĒDU Party:** see every device you're playing on and control it from any other, as in Spotify Connect. Built on Jellyfin's own session remote control; the server adds remembered offline devices (last track, queue and position), one-call playback transfer between devices, and "one device at a time": when a device starts playing, your other devices pause. Set `EXCLUSIVE_PLAYBACK=false` to allow several at once.
 - Private Jellyfin playlist creation, explicit feedback and a per-user backend-history delete endpoint.
@@ -217,7 +217,7 @@ curl -X POST -H "Authorization: MediaBrowser Token=\"$JELLYFIN_TOKEN\"" -H 'Cont
   http://localhost:8097/backend/v1/feedback
 ```
 
-Create a radio session, then use the returned `session_id` for batches:
+Start a mix (the API calls it a radio session), then use the returned `session_id` for batches:
 
 ```bash
 curl -X POST -H "Authorization: MediaBrowser Token=\"$JELLYFIN_TOKEN\"" -H 'Content-Type: application/json' \
@@ -241,7 +241,7 @@ curl -X POST -H "Authorization: MediaBrowser Token=\"$JELLYFIN_TOKEN\"" -H 'Cont
   http://localhost:8097/backend/v1/devices/command
 ```
 
-Responses contain user-visible Jellyfin item DTOs, a request ID, source and reason. Candidate counts can be smaller than requested when visibility, dislikes, duplicates or library restrictions remove tracks. Radio has a bounded candidate pool and can exhaust; it doesn't promise infinite or seamless automatic queue filling in unmodified players.
+Responses contain user-visible Jellyfin item DTOs, a request ID, source and reason. Candidate counts can be smaller than requested when visibility, dislikes, duplicates or library restrictions remove tracks. A mix has a bounded candidate pool and can exhaust; it doesn't promise infinite or seamless automatic queue filling in unmodified players.
 
 Administrator endpoints require a Jellyfin administrator **user token**, validated using `/Users/Me`:
 
@@ -274,10 +274,10 @@ python -m pip check
 
 Tests include simulated multi-user Jellyfin/AudioMuse calls, permissions and fallbacks, actual FFmpeg audio extraction, incremental scans, streaming/range requests, and a real local WebSocket bridge. `tests/demo.py` is a **fake test fixture**, not a deployment server.
 
-- Run one Uvicorn process. SQLite scheduling and radio locks are single-process; multi-instance deployment needs shared coordination first.
-- AudioMuse and direct-file indexes need their initial analysis before they can provide relevant candidates. A partial or very small candidate pool can produce short radio batches.
+- Run one Uvicorn process. SQLite scheduling and mix session locks are single-process; multi-instance deployment needs shared coordination first.
+- AudioMuse and direct-file indexes need their initial analysis before they can provide relevant candidates. A partial or very small candidate pool can produce short mix batches.
 - AudioMuse does not automatically see the backend's read-only mount. Configure AudioMuse's media-server connection separately.
-- Playlist generation and radio previews work in the dashboard. Existing players can use smart Instant Mix without modification; they won't automatically gain the new dashboard or infinite radio refill.
+- Playlist generation and mix previews work in the dashboard. Existing players can use smart Instant Mix without modification; they won't automatically gain the new dashboard or endless mix refill.
 - LAN UDP discovery is not proxied. Add the backend address manually to clients. Jellyfin-generated absolute URLs in JSON are not rewritten.
 - Only audio suggestions and supported item/song/album/artist Instant Mix routes are intercepted. Other Jellyfin API behavior passes through unchanged.
 - The backend has not yet been tested against your actual Jellyfin, AudioMuse, GPU, reverse proxy or desktop/mobile players. See [plans/backend-foundation.md](plans/backend-foundation.md) for verification status and next steps.
