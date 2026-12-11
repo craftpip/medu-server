@@ -638,7 +638,7 @@ class StationAds(Input):
 
 
 class Station(Input):
-    """An FM station's settings. Its songs come from every one of `sources` together, each
+    """A radio station's settings. Its songs come from every one of `sources` together, each
     song once. `refresh_hours`: how often they are read again by themselves (0: never; left
     out: every day, and never for a station of single songs).
 
@@ -713,7 +713,7 @@ class SearchConnection(Input):
 
 
 class AISettings(Input):
-    """How MĒDU FM reaches its AI: `llm`, an OpenAI-compatible server (address, model, key)
+    """How MĒDU Radio reaches its AI: `llm`, an OpenAI-compatible server (address, model, key)
     that writes what the RJ says and the ads; `comfyui`, which speaks it; `search`, the web
     search that ads (and artist stories) can use. A key left empty keeps the stored one."""
     llm: Connection | None = None
@@ -1361,7 +1361,7 @@ async def server_time(request: Request):
 
 @router.get("/v1/fm")
 async def fm_stations(request: Request):
-    """The FM stations you can hear, each with what's on air: `{"stations": [{id, name,
+    """The radio stations you can hear, each with what's on air: `{"stations": [{id, name,
     frequency, description, source, order, library_id, songs, seconds, now: {item, start,
     seconds}, next: [...], server_time}], "server_time"}`. `source` is what the station is
     made from ("vibe", "playlist", "artist", "genre", "album", "song", or "mix" for several

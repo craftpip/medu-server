@@ -1149,8 +1149,8 @@ function deviceCard(device, now, resume, live, playingSomewhere) {
     // A station is shown as the station: its name, and only the name of what is on air.
     const station = shown.fm;
     const text = el("div");
-    if (station) text.append(el("b", "", [station.frequency, station.name].filter(Boolean).join(" ") || "FM station"),
-      el("span", "", ["FM station", now ? `on air: ${t.name || "…"}` : "last played"].join(" · ")));
+    if (station) text.append(el("b", "", [station.frequency, station.name].filter(Boolean).join(" ") || "Radio station"),
+      el("span", "", ["Radio station", now ? `on air: ${t.name || "…"}` : "last played"].join(" · ")));
     else text.append(el("b", "", t.name || "Untitled"), el("span", "", [t.artists?.join(", "), now ? "" : "last played"].filter(Boolean).join(" · ")));
     box.append(cover(t.image_id || t.album_id || null, 104), text);
     if (!station && Number.isFinite(shown.position_seconds)) {
@@ -1203,7 +1203,7 @@ async function pollDevices() {
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden && token && !dashLive()) pollDevices(); });
 
-// ------------------------------------------------------------ FM stations (admins)
+// ------------------------------------------------------------ Radio stations (admins)
 let fmEditing = null;
 // A station is made of any number of sources, each a block in the form: a sound, or picks
 // (playlists, artists, genres, albums, single songs).
@@ -1587,7 +1587,7 @@ $("st-tabs").addEventListener("click", event => {
 // Called whenever the stations are read: the header always, the rest when first opened or saved.
 function stationPageShow() {
   const station = stPage.station;
-  document.title = `${station.name} · MĒDU FM`;
+  document.title = `${station.name} · MĒDU Radio`;
   $("st-dial").textContent = station.frequency || "FM"; $("st-name").textContent = station.name;
   $("st-desc").textContent = station.description || ""; $("st-desc").hidden = !station.description;
   const order = station.songs === 1 ? "" : station.order === "in_order" ? " · in order" : " · shuffled";
@@ -1637,7 +1637,7 @@ $("st-delete").addEventListener("click", () => action($("st-delete"), async () =
   history.pushState(null, "", "/backend/fm"); showView();
 }));
 
-// ------------------------------------------------------------ MĒDU FM: RJ, ads, schedule
+// ------------------------------------------------------------ MĒDU Radio: RJ, ads, schedule
 let fmAI = null, fmAdList = [], adStation = null;
 // Audio from the backend (it needs the sign-in header), in the preview player.
 async function hear(url, title, artist = "") {

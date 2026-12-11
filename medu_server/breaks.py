@@ -1141,7 +1141,7 @@ class Breaks:
                     "MeduFm": {"break": "song", "kind": "", "text": "",
                                "item": data.get("item")}}
         if row and row["kind"] == "ad" and data.get("spot") == "jingle":
-            name, artist = where or "Jingle", "MĒDU FM"
+            name, artist = where or "Jingle", "MĒDU Radio"
         elif row and row["kind"] == "ad" and data.get("spot") == "news":
             name, artist = data.get("name") or "News", f"News · {where}"
         elif row and row["kind"] == "ad":
@@ -1150,7 +1150,7 @@ class Breaks:
             name = rj["name"] or "On air"
             artist = where
         return {"Id": row_or_id, "Name": name, "Type": "Audio", "MediaType": "Audio",
-                "Artists": [artist], "AlbumArtist": where, "Album": "MĒDU FM",
+                "Artists": [artist], "AlbumArtist": where, "Album": "MĒDU Radio",
                 "RunTimeTicks": int((row["seconds"] if row else 0) * 10_000_000),
                 "IsFolder": False, "Container": "mp3", "ImageTags": {},
                 "NormalizationGain": data.get("gain"),  # of the song the hosts talk over
@@ -1230,7 +1230,7 @@ class Breaks:
             raise HTTPException(422, "Say what the ad is and how it should sound.")
         searching = self.ai.settings()["search"]["provider"]
         if data["kind"] == "ai" and data.get("web") and not searching:
-            raise HTTPException(409, "Set up web search first (FM stations → AI & voices).")
+            raise HTTPException(409, "Set up web search first (Settings → AI connections).")
 
     def create_ad(self, data, station_id="", station=None):
         self.check_ad(data)

@@ -844,7 +844,7 @@ class AI:
     def _llm(self):
         llm = self.settings()["llm"]
         if not llm["url"] or not llm["model"]:
-            raise HTTPException(503, "Set up a language model first (FM stations → AI).")
+            raise HTTPException(503, "Set up a language model first (Settings → AI connections).")
         base = llm["url"].rstrip("/")
         if not base.endswith("/v1"):
             base += "/v1"
@@ -949,14 +949,14 @@ class AI:
             raise HTTPException(502, f"The web search failed: {error}") from None
         except ValueError:
             raise HTTPException(502, "The web search's answer couldn't be read") from None
-        raise HTTPException(503, "Set up web search first (FM stations → AI).")
+        raise HTTPException(503, "Set up web search first (Settings → AI connections).")
 
     # ------------------------------------------------------------------ ComfyUI
 
     def _comfy(self):
         url = self.settings()["comfyui"]["url"]
         if not url:
-            raise HTTPException(503, "Give ComfyUI's address first (FM stations → AI).")
+            raise HTTPException(503, "Give ComfyUI's address first (Settings → AI connections).")
         return url.rstrip("/")
 
     async def models(self):
