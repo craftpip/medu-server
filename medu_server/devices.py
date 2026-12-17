@@ -153,6 +153,13 @@ def tune_request(memory, now):
     return tune if tune and now - tune["at"] < TUNE_SECONDS else None
 
 
+def move_position(move, now):
+    """Where the music of a move has got to: it plays on from where it left, unless it was
+    paused on its way (`held`)."""
+    held = move.get("held")
+    return held if held is not None else move["position"] + max(0.0, now - move["at"])
+
+
 def kept_station(row, item_id):
     """The station a device's stored state belongs to (it was on air there), or None."""
     if not row or not row.get("fm") or key(row["item_id"]) != key(item_id):
@@ -337,7 +344,11 @@ class Devices:
                                   (identity.user_id, device["device_id"])).fetchone()
             started = kind == "start" or (previous is not None and bool(previous["paused"]))
             move = self.move(identity.user_id, now)
-            if move and device["device_id"] == move["to"] and not paused and (
+            # Paused on its way there, it arrives paused: that counts too (a station only once
+            # the device says it is on it, not on a report of the song it had before).
+            there = not paused or (move and move.get("held") is not None and kind != "stop" and (
+                move["item"] is not None or fm_station(payload.get("MeduFm"))))
+            if move and device["device_id"] == move["to"] and there and (
                     move["item"] is None or key(item_id) == key(move["item"])):
                 move["arrived"] = True   # It plays there: its own reports count again.
                 party.info("transfer: %s plays it, %.1fs after the request", short(move["to"]),
@@ -624,8 +635,8 @@ class Devices:
             if move["item"] and key(move["item"]) in items:
                 # Even the same song, paused there before, is shown at the moved music's place.
                 heading["now_playing"] = {
-                    "track": track(items[key(move["item"])]), "paused": False,
-                    "position_seconds": move["position"] + max(0.0, now - move["at"]),
+                    "track": track(items[key(move["item"])]), "paused": move.get("held") is not None,
+                    "position_seconds": move_position(move, now),
                     "fm": None, "queue_length": move["result"]["queue_length"] or None}
                 heading["resume"] = None
             heading["switching"] = True
@@ -841,7 +852,7 @@ class Devices:
             # Moved there a moment ago and not playing it yet: it is still that music, from where
             # it has got to by now. The device's own state is what it had before, even when that
             # was the same song (paused at an older place: 2026-12-17 13:32:54 went back 11 s).
-            state = (move["ids"], move["index"], move["position"] + time.time() - move["at"])
+            state = (move["ids"], move["index"], move_position(move, time.time()))
         modes = self.recall(identity.user_id, source, stored.get(source))
         asked = tune_request(modes, time.time())
         if asked and not (modes.get("fm") and modes["fm"]["id"] == asked["station_id"]):
@@ -1032,6 +1043,24 @@ class Devices:
             # music that left it (2026-12-17 19:06:56 a song played there was stopped as one).
             left["from"] = None
 
+    def hold(self, user_id, device_id, action):
+        """Play or pause pressed on a device the music is still on its way to: the music
+        arrives as asked. It is never called off by a pause: the device would be left on what
+        it played before (2026-12-17 20:18)."""
+        now = time.time()
+        move = self.move(user_id, now)
+        move = move if move and move["to"] == device_id else None
+        tune = tune_request(self.memory.get(key(user_id), {}).get(device_id) or {}, now)
+        if action == "play_pause":
+            held = move.get("held") is not None if move else bool(tune and tune.get("paused"))
+            action = "resume" if held else "pause"
+        if tune:
+            tune["paused"] = action == "pause"
+        if move and action == "pause" and move.get("held") is None:
+            move["held"] = move_position(move, now)
+        elif move and action == "resume" and move.get("held") is not None:
+            move["position"] = move.pop("held") - (now - move["at"])
+
     async def command(self, identity, device_id, action, *, position=None, volume=None,
                       item_ids=None, start_index=0, on=None, mode=None, index=None, station=None,
                       current=None):
@@ -1041,8 +1070,10 @@ class Devices:
         party.info("command %s -> %s (by %s)%s", action, described(session), short(current),
                    "".join(f" {k}={v}" for k, v in detail.items() if v is not None))
         if action in PLAYSTATE:
-            if action in ("pause", "stop"):
+            if action == "stop":
                 self.untune(identity.user_id, device_id)
+            elif action in ("pause", "resume", "play_pause"):
+                self.hold(identity.user_id, device_id, action)
             if action == "seek":
                 if position is None:
                     raise HTTPException(422, "seek needs position_seconds")

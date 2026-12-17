@@ -1223,3 +1223,43 @@ async def test_a_song_just_sent_to_a_device_is_what_moves_on_from_it(tmp_path):
         moved = (await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
                                    json={"to": "desk", "from": "moto"})).json()
         assert moved["item_id"] == "new", moved
+
+
+async def test_paused_on_its_way_the_station_still_arrives_and_paused(tmp_path):
+    # 2026-12-17 20:18: pausing while the moto tuned in did nothing, or lost the station.
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), session("s-moto", "moto", item="old", paused=True)]
+        station = {"Id": "st1", "Name": "Flash FM", "Frequency": "97.9"}
+        await client.post("/Sessions/Playing", json={"ItemId": "song", "MeduFm": station},
+                          headers=auth("desk"))
+        await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                          json={"to": "moto", "from": "desk"})
+
+        async def tune_after(action):
+            await client.post("/backend/v1/devices/command", headers=auth("desk"),
+                              json={"device_id": "moto", "action": action})
+            data = await listing(client)
+            return next(d for d in data["devices"] if d["device_id"] == "moto")["tune"]
+        first = await tune_after("pause")
+        assert first["station_id"] == "st1" and first["paused"] is True
+        again = await tune_after("resume")
+        assert again["paused"] is False and again["request"] == first["request"]
+
+
+async def test_paused_on_its_way_the_song_is_shown_there_paused_where_it_left_off(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [playing("s-desk", "desk", "a"), session("s-moto", "moto", item="old", paused=True)]
+        await client.post("/Sessions/Playing", json=queued("a", ["a"], PositionTicks=50 * TICKS),
+                          headers=auth("desk"))
+        await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                          json={"to": "moto", "from": "desk"})
+        await client.post("/backend/v1/devices/command", headers=auth("desk"),
+                          json={"device_id": "moto", "action": "pause"})
+
+        async def moto():
+            return next(d for d in (await listing(client))["devices"] if d["device_id"] == "moto")
+        now = (await moto())["now_playing"]
+        assert now["track"]["id"] == "a" and now["paused"] and 50 <= now["position_seconds"] < 52
+        world.sessions = [session("s-desk", "desk"), session("s-moto", "moto", item="a", paused=True)]
+        await client.post("/Sessions/Playing", json=queued("a", ["a"], IsPaused=True), headers=auth("moto"))
+        assert not (await moto()).get("switching")
