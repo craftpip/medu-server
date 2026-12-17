@@ -42,6 +42,12 @@ REPEAT = {"RepeatNone": "off", "RepeatAll": "all", "RepeatOne": "one"}
 TRUST_REPORT_SECONDS = 30         # our report counts unless Jellyfin saw one this much newer
 ACTIVE_HOLD_SECONDS = 5           # the active device stays so this long after it stops
 LAST_STATE_SECONDS = 7 * 86400    # `last_state` and offline devices in the list: this recent
+# A move between devices, from the request until the device it went to reports playing it: the
+# device list shows the moved music there (never what the device played before), a second
+# request to the same device joins this one, and neither device pauses the other meanwhile.
+# Jellyfin has taken ~10 s to pass a long queue on.
+MOVE_SECONDS = 25
+EXCLUSIVE_SETTLE_SECONDS = 0.6    # reports of devices starting together all arrive within this
 
 PLAYSTATE = {"play_pause": "PlayPause", "pause": "Pause", "resume": "Unpause",
              "next": "NextTrack", "previous": "PreviousTrack", "stop": "Stop", "seek": "Seek"}
@@ -198,6 +204,21 @@ def track(item):
             "duration_seconds": ticks(item.get("RunTimeTicks")) or None}
 
 
+def one_per_device(sessions):
+    """One session per device. Jellyfin can keep two for one device (an old one it hasn't
+    dropped yet beside the live one); taken both, the device seemed to start and stop on each
+    pass and the active device flipped back and forth. The one that is playing (or holds
+    something), can be controlled and was active last is the device."""
+    best = {}
+    for s in sessions:
+        rank = (bool(s.get("NowPlayingItem")) and not (s.get("PlayState") or {}).get("IsPaused"),
+                bool(s.get("NowPlayingItem")), bool(s.get("SupportsRemoteControl")),
+                jellyfin_time(s.get("LastActivityDate")) or 0)
+        if s["DeviceId"] not in best or rank > best[s["DeviceId"]][0]:
+            best[s["DeviceId"]] = (rank, s)
+    return [s for s in sessions if best[s["DeviceId"]][1] is s]
+
+
 class Devices:
     def __init__(self, settings, jellyfin, catalogue):
         self.settings, self.jellyfin, self.catalogue = settings, jellyfin, catalogue
@@ -218,6 +239,9 @@ class Devices:
         self.memory = {}
         self.names = {}  # what each device calls itself: {(user, device): name}
         self.active_seen = {}   # user -> active device id last computed, for the log
+        self.moves = {}         # user -> the move under way (see MOVE_SECONDS)
+        self.move_locks = {}    # user -> asyncio.Lock: one move at a time per account
+        self.pause_locks = {}   # user -> asyncio.Lock: one round of exclusive playback at a time
         self.hub = DeviceHub(self)
         self.prune()
 
@@ -248,6 +272,17 @@ class Devices:
                                   else bool(row["shuffle"]),
                                   "repeat": row.get("repeat")}
         return devices[device_id]
+
+    def move(self, user_id, now=None):
+        """The move under way for this user, if one is (see MOVE_SECONDS)."""
+        move = self.moves.get(key(user_id))
+        now = time.time() if now is None else now
+        if move and now - move["at"] < MOVE_SECONDS and not move["arrived"]:
+            return move
+        return None
+
+    def lock(self, locks, user_id):
+        return locks.setdefault(key(user_id), asyncio.Lock())
 
     def named(self, user_id, info):
         """A device says what it is called (in every request it makes). Jellyfin keeps the
@@ -296,6 +331,15 @@ class Devices:
             previous = db.execute("SELECT * FROM devices WHERE user_id=? AND device_id=?",
                                   (identity.user_id, device["device_id"])).fetchone()
             started = kind == "start" or (previous is not None and bool(previous["paused"]))
+            move = self.move(identity.user_id, now)
+            if move and device["device_id"] == move["to"] and not paused and (
+                    move["item"] is None or key(item_id) == key(move["item"])):
+                move["arrived"] = True   # It plays there: its own reports count again.
+                party.info("transfer: %s plays it, %.1fs after the request", short(move["to"]),
+                           now - move["at"])
+            elif move and device["device_id"] == move["from"] and kind != "start":
+                # A report the device sent before it was stopped, arriving late: not a start.
+                started = False
             memory = self.recall(identity.user_id, device["device_id"], previous)
             self.named(identity.user_id, device)
             if not paused and (started or not memory["playing"] or not memory["started"]):
@@ -365,16 +409,41 @@ class Devices:
                  None if memory["shuffle"] is None else int(memory["shuffle"]), memory["repeat"],
                  json.dumps(station) if station else None),
             )
+        # Everyone hears of the report at once; pausing the others waits a moment (see there).
+        self.hub.changed(identity.user_id)
         if self.settings.exclusive_playback and not paused and started:
             await self.pause_others(identity, device["device_id"])
-        self.hub.changed(identity.user_id)
 
     async def pause_others(self, identity, device_id):
+        # Two devices starting together must not pause each other (2026-12-17 12:53:36 both
+        # were, and nothing played). Their reports are handled apart: wait a moment so both are
+        # in, then only the one that started last pauses the rest, one round at a time.
         try:
             sessions = await self.sessions(identity)
         except HTTPException:
             return
+        if not any(s["DeviceId"] != device_id and s.get("NowPlayingItem")
+                   and not (s.get("PlayState") or {}).get("IsPaused") for s in sessions):
+            return   # Nothing else plays: nothing to pause, and no reason to wait.
+        await asyncio.sleep(EXCLUSIVE_SETTLE_SECONDS)
+        async with self.lock(self.pause_locks, identity.user_id):
+            mine = self.memory.get(key(identity.user_id), {})
+            me = mine.get(device_id) or {}
+            if not me.get("playing") or any(
+                    m.get("playing") and (m.get("started") or 0) > (me.get("started") or 0)
+                    for other, m in mine.items() if other != device_id):
+                return
+            await self.pause_sessions(identity, device_id)
+
+    async def pause_sessions(self, identity, device_id):
+        try:
+            sessions = await self.sessions(identity)
+        except HTTPException:
+            return
+        move = self.move(identity.user_id)
         for session in sessions:
+            if move and session["DeviceId"] == move["to"] and device_id != move["to"]:
+                continue   # The music is on its way there: it must not be paused.
             if (session["DeviceId"] != device_id and session.get("NowPlayingItem")
                     and session.get("SupportsRemoteControl")
                     and not (session.get("PlayState") or {}).get("IsPaused")):
@@ -391,9 +460,10 @@ class Devices:
         data = await self.jellyfin.request("GET", "/Sessions", identity,
                                            params={"activeWithinSeconds": 960})
         # Administrators see every user's sessions; Party is about your own devices.
-        return [s for s in data if isinstance(s, dict) and isinstance(s.get("DeviceId"), str)
+        mine = [s for s in data if isinstance(s, dict) and isinstance(s.get("DeviceId"), str)
                 and s.get("Id") and key(s.get("UserId", "")) == key(identity.user_id)
                 and s["DeviceId"] not in HIDDEN_DEVICES] if isinstance(data, list) else []
+        return one_per_device(mine)
 
     async def send(self, identity, session, command, **params):
         await self.jellyfin.request(
@@ -492,6 +562,9 @@ class Devices:
                 memory["playing"] = False
         offline = [row for device_id, row in stored.items() if device_id not in online]
         wanted.update(row["item_id"] for row in offline)
+        move = self.move(identity.user_id, now)
+        if move and move["item"]:
+            wanted.add(move["item"])
         items = {key(i["Id"]): i for i in await self.jellyfin.hydrate(identity, list(wanted))}
         for entry in devices:
             row = stored.get(entry["device_id"])
@@ -514,11 +587,29 @@ class Devices:
             })
         active = self.pick_active(devices, times, now)
         user = key(identity.user_id)
+        heading = move and next((d for d in devices if d["device_id"] == move["to"]
+                                 and d["online"]), None)
+        if heading:
+            # The music is on its way there: show it there already, playing from where it left
+            # off, and the device as the active one. What the device played before (its own
+            # paused song, or nothing) would say the move did nothing.
+            if move["item"] and key(move["item"]) in items:
+                playing = heading["now_playing"]
+                if not playing or key(playing["track"]["id"]) != key(move["item"]):
+                    heading["now_playing"] = {
+                        "track": track(items[key(move["item"])]), "paused": False,
+                        "position_seconds": move["position"] + max(0.0, now - move["at"]),
+                        "fm": None, "queue_length": move["result"]["queue_length"] or None}
+                    heading["resume"] = None
+                elif playing["paused"]:
+                    playing["paused"] = False   # Still loading it.
+            heading["switching"] = True
+            active = move["to"]
         # A device that stopped a moment ago is most likely changing what it plays (another
         # FM station, another queue): it stays the active one for a few seconds, so the
         # music isn't handed to a device that is only paused.
         before = self.active_seen.get(user)
-        if before and active != before:
+        if before and active != before and not heading:
             chosen = next((d for d in devices if d["device_id"] == active), None)
             held = next((d for d in devices if d["device_id"] == before and d["online"]), None)
             parked = bool(chosen and chosen["now_playing"] and chosen["now_playing"]["paused"])
@@ -642,6 +733,10 @@ class Devices:
 
     async def stop_source(self, identity, session, to):
         """Stop the device the music moved away from."""
+        if session and session["DeviceId"] != to and session.get("NowPlayingItem") and not session.get(
+                "SupportsRemoteControl"):
+            party.warning("transfer: %s can't be controlled now, so it was not stopped",
+                          described(session))
         if session and session["DeviceId"] != to and session.get("NowPlayingItem") and session.get(
                 "SupportsRemoteControl"):
             try:
@@ -651,7 +746,30 @@ class Devices:
                 party.warning("transfer: moved playback but could not stop %s", described(session))
 
     async def transfer(self, identity, to, source=None, current=None):
-        """Move what is playing (or was last playing) to another device."""
+        """Move what is playing (or was last playing) to another device.
+
+        One move at a time per account. A request to move to the device a move is already
+        heading for joins it: pressed twice (or from two devices) while Jellyfin is slow, the
+        music must not be sent again from an older place.
+        """
+        if source is not None and source == to:
+            raise HTTPException(409, "Music is already on that device")
+
+        def joined():
+            move = self.move(identity.user_id)
+            if move and move["to"] == to and source in (None, move["from"]):
+                party.info("transfer -> %s: already on its way (by %s)", short(to), short(current))
+                return move["result"]
+            return None
+
+        if (result := joined()) is not None:
+            return result
+        async with self.lock(self.move_locks, identity.user_id):
+            if (result := joined()) is not None:
+                return result
+            return await self.transfer_now(identity, to, source, current)
+
+    async def transfer_now(self, identity, to, source, current):
         requested = source
         sessions = await self.sessions(identity)
         target = await self.target(identity, to, sessions)
@@ -679,44 +797,79 @@ class Devices:
                     raise HTTPException(409, "Nothing is playing to move")
                 source = max(rows, key=lambda r: r["updated"])["device_id"]
         state = self.source_state(by_device.get(source), stored.get(source))
+        move = self.move(identity.user_id)
+        if move and move["to"] == source and move["item"] and (
+                state is None or key(state[0][state[1]]) != key(move["item"])):
+            # Moved there a moment ago and not playing yet: it is still that music, from where
+            # it has got to by now (the device's own old state would be what it played before).
+            state = (move["ids"], move["index"], move["position"] + time.time() - move["at"])
         if state is None:
             raise HTTPException(409, "Nothing is playing on that device")
         ids, index, position = state
         modes = self.recall(identity.user_id, source, stored.get(source))
         station = modes.get("fm") or kept_station(stored.get(source), ids[index])
+        user = key(identity.user_id)
         if station:
             # A station moves as a station: the device it goes to tunes in itself (it sees the
             # request in the device list), and joins it where it has got to, never as its song.
             # The same when a device takes up its own station again.
-            party.info("transfer %s -> %s: FM station %s", short(source), described(target),
+            party.info("transfer %s -> %s (requested from %s, by %s): FM station %s",
+                       short(source), described(target), short(requested), short(current),
                        short(station["id"]))
+            result = {"from": source, "to": to, "item_id": ids[index],
+                      "station_id": station["id"], "position_seconds": 0.0, "queue_length": 0}
+            self.moves[user] = {"to": to, "from": source if source != to else None, "item": None,
+                                "position": 0.0, "at": time.time(), "arrived": False,
+                                "result": result, "station": station}
             self.recall(identity.user_id, to, stored.get(to))["tune"] = {
                 "station_id": station["id"], "request": uuid.uuid4().hex, "at": time.time()}
             await self.stop_source(identity, by_device.get(source), to)
             self.hub.changed(identity.user_id)
-            return {"from": source, "to": to, "item_id": ids[index], "station_id": station["id"],
-                    "position_seconds": 0.0, "queue_length": 0}
+            return result
         start, window = window_of(ids, index)
         shuffle, repeat = modes["shuffle"], modes["repeat"]
         party.info("transfer %s -> %s (requested from %s, by %s): item %s at %.0fs, %d of %d queued",
                    short(source), described(target), short(requested), short(current),
                    short(ids[index]), position, len(window), len(ids))
-        await self.play(identity, target, window, index - start, position)
-        self.remember_window(identity, to, ids, start, window)
-        # Carry the modes over; the defaults (off) are what PlayNow starts with anyway.
-        for wanted, name, arguments in (
-                (shuffle is True, "SetShuffleQueue", {"ShuffleMode": "Shuffle"}),
-                (repeat in {"all", "one"}, "SetRepeatMode",
-                 {"RepeatMode": REPEAT_COMMAND.get(repeat)})):
-            if wanted:
-                try:
-                    await self.general(identity, target, name, arguments)
-                except HTTPException:
-                    party.warning("transfer: moved playback but could not set %s", name)
-        await self.stop_source(identity, by_device.get(source), to)
+        result = {"from": source, "to": to, "item_id": ids[index],
+                  "position_seconds": round(position, 1), "queue_length": len(window)}
+        # From now until the device plays it, the device list shows the music there.
+        self.moves[user] = {"to": to, "from": source if source != to else None,
+                            "item": ids[index], "position": position, "at": time.time(),
+                            "arrived": False, "result": result, "station": None,
+                            "ids": list(ids), "index": index}
         self.hub.changed(identity.user_id)
-        return {"from": source, "to": to, "item_id": ids[index],
-                "position_seconds": round(position, 1), "queue_length": len(window)}
+        # Before the device can report the window back: its first report keeps the whole queue.
+        self.remember_window(identity, to, ids, start, window)
+        sent = time.time()
+        try:
+            await self.play(identity, target, window, index - start, position)
+        except BaseException:
+            self.moves.pop(user, None)
+            self.remember_window(identity, to, ids, 0, ids)   # Clears the window again.
+            self.hub.changed(identity.user_id)
+            raise
+        took = time.time() - sent
+        if took > 2:
+            party.warning("transfer: Jellyfin took %.1fs to pass the music to %s", took,
+                          described(target))
+
+        async def set_modes():
+            # Carry the modes over; the defaults (off) are what PlayNow starts with anyway.
+            for wanted, name, arguments in (
+                    (shuffle is True, "SetShuffleQueue", {"ShuffleMode": "Shuffle"}),
+                    (repeat in {"all", "one"}, "SetRepeatMode",
+                     {"RepeatMode": REPEAT_COMMAND.get(repeat)})):
+                if wanted:
+                    try:
+                        await self.general(identity, target, name, arguments)
+                    except HTTPException:
+                        party.warning("transfer: moved playback but could not set %s", name)
+
+        # The old device stops as soon as the new one has the music, not after the modes too.
+        await asyncio.gather(self.stop_source(identity, by_device.get(source), to), set_modes())
+        self.hub.changed(identity.user_id)
+        return result
 
     def source_state(self, session, row):
         item = (session or {}).get("NowPlayingItem")
