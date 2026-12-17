@@ -1139,3 +1139,21 @@ async def test_the_song_that_plays_moves_even_when_jellyfin_kept_an_older_queue(
         body = (await client.post("/backend/v1/devices/transfer", json={"to": "moto", "from": "desk"},
                                   headers=auth("desk"))).json()
         assert body["item_id"] == "funk", body
+
+
+async def test_a_song_played_right_after_a_station_moved_there_is_what_plays(tmp_path):
+    # 2026-12-17 18:04:15: the station moved to the moto and a song was played there 0.5 s
+    # later; the moto then tuned in to the station (still asked of it) over the song.
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), session("s-phone", "phone", item="song")]
+        station = {"Id": "st1", "Name": "Flash FM", "Frequency": "97.9"}
+        await client.post("/Sessions/Playing", json={"ItemId": "song", "MeduFm": station},
+                          headers=auth("phone"))
+        await client.post("/backend/v1/devices/transfer", headers=auth("phone"),
+                          json={"to": "desk", "from": "phone"})
+        played = await client.post("/backend/v1/devices/command", headers=auth("phone"),
+                                   json={"device_id": "desk", "action": "play", "item_ids": ["other"]})
+        assert played.status_code == 200, played.text
+        data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
+        desk = next(d for d in data["devices"] if d["device_id"] == "desk")
+        assert desk["tune"] is None

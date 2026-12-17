@@ -861,6 +861,7 @@ class Devices:
             await self.stop_source(identity, by_device.get(source), to, loading)
             self.hub.changed(identity.user_id)
             return result
+        self.untune(identity.user_id, to)
         start, window = window_of(ids, index)
         shuffle, repeat = modes["shuffle"], modes["repeat"]
         party.info("transfer %s -> %s (requested from %s, by %s): item %s at %.0fs, %d of %d queued",
@@ -1003,6 +1004,15 @@ class Devices:
         self.memory.get(key(identity.user_id), {}).pop(device_id, None)
         self.hub.changed(identity.user_id)
 
+    def untune(self, user_id, device_id):
+        """Something else was asked of this device: a station on its way there stays away."""
+        memory = self.memory.get(key(user_id), {}).get(device_id)
+        if memory and memory.get("tune"):
+            memory["tune"] = None
+        move = self.move(user_id)
+        if move and move["to"] == device_id and move["station"]:
+            self.moves.pop(key(user_id), None)
+
     async def command(self, identity, device_id, action, *, position=None, volume=None,
                       item_ids=None, start_index=0, on=None, mode=None, index=None, station=None,
                       current=None):
@@ -1012,6 +1022,8 @@ class Devices:
         party.info("command %s -> %s (by %s)%s", action, described(session), short(current),
                    "".join(f" {k}={v}" for k, v in detail.items() if v is not None))
         if action in PLAYSTATE:
+            if action in ("pause", "stop"):
+                self.untune(identity.user_id, device_id)
             if action == "seek":
                 if position is None:
                     raise HTTPException(422, "seek needs position_seconds")
@@ -1046,6 +1058,8 @@ class Devices:
         elif action in PLAY:
             if not item_ids:
                 raise HTTPException(422, f"{action} needs item_ids")
+            if action == "play":
+                self.untune(identity.user_id, device_id)
             if not 0 <= start_index < len(item_ids):
                 raise HTTPException(422, "start_index is outside item_ids")
             await self.play(identity, session, item_ids, start_index, position or 0.0,
