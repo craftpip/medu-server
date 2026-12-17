@@ -1157,3 +1157,18 @@ async def test_a_song_played_right_after_a_station_moved_there_is_what_plays(tmp
         data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
         desk = next(d for d in data["devices"] if d["device_id"] == "desk")
         assert desk["tune"] is None
+
+
+async def test_a_song_started_on_a_device_after_a_station_moved_there_calls_the_station_off(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), session("s-phone", "phone", item="song")]
+        station = {"Id": "st1", "Name": "Flash FM", "Frequency": "97.9"}
+        await client.post("/Sessions/Playing", json={"ItemId": "song", "MeduFm": station},
+                          headers=auth("phone"))
+        await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                          json={"to": "desk", "from": "phone"})
+        # Played a song on the desk itself, before it had read the station request.
+        await client.post("/Sessions/Playing", json={"ItemId": "other"}, headers=auth("desk"))
+        data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
+        desk = next(d for d in data["devices"] if d["device_id"] == "desk")
+        assert desk["tune"] is None

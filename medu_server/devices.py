@@ -381,6 +381,10 @@ class Devices:
                 memory["repeat"] = repeat
             # A MĒDU app tuned to an FM station says which, so other devices show it as live.
             memory["fm"] = None if kind == "stop" else fm_station(payload.get("MeduFm"))
+            if kind == "start" and not paused and memory["fm"] is None and memory.get("tune"):
+                # It started a song of its own after the station was asked of it: the song is
+                # what plays there, the station is not tuned in to after all.
+                memory["tune"] = None
             # Kept with the device's state, so it comes back as the station, never as the song
             # that was on air: a station stopped on (the app closed, the connection went) stays
             # the device's station until it plays something else.
