@@ -359,6 +359,12 @@ class Devices:
                 move["arrived"] = True   # It plays there: its own reports count again.
                 party.info("transfer: %s plays it, %.1fs after the request", short(move["to"]),
                            now - move["at"])
+            elif (move and device["device_id"] == move["to"] and kind == "start" and not paused
+                    and (self.chosen_there(payload) not in move["over"] or now - move["at"] > 3)):
+                # It started something else after the move: put on there since, so that is the
+                # music there now. (Not what it had before, or was sent just before: that start
+                # is only late.)
+                self.moves.pop(key(identity.user_id), None)
             elif move and device["device_id"] == move["from"] and kind != "start":
                 # A report the device sent before it was stopped, arriving late: not a start.
                 started = False
@@ -893,12 +899,13 @@ class Devices:
             self.tuned_over(identity.user_id, to)
             self.moves[user] = {"to": to, "from": source if source != to else None, "item": None,
                                 "position": 0.0, "at": time.time(), "arrived": False,
-                                "result": result, "station": station}
+                                "result": result, "station": station, "over": set()}
             self.recall(identity.user_id, to, stored.get(to))["tune"] = {
                 "station_id": station["id"], "request": uuid.uuid4().hex, "at": time.time()}
             await self.stop_source(identity, by_device.get(source), to, loading)
             self.hub.changed(identity.user_id)
             return result
+        over = self.sent_before(identity.user_id, to)
         self.untune(identity.user_id, to)
         start, window = window_of(ids, index)
         shuffle, repeat = modes["shuffle"], modes["repeat"]
@@ -911,7 +918,7 @@ class Devices:
         self.moves[user] = {"to": to, "from": source if source != to else None,
                             "item": ids[index], "position": position, "at": time.time(),
                             "arrived": False, "result": result, "station": None,
-                            "ids": list(ids), "index": index}
+                            "ids": list(ids), "index": index, "over": over}
         self.hub.changed(identity.user_id)
         # Before the device can report the window back: its first report keeps the whole queue.
         self.remember_window(identity, to, ids, start, window)
@@ -1042,6 +1049,31 @@ class Devices:
         self.memory.get(key(identity.user_id), {}).pop(device_id, None)
         self.hub.changed(identity.user_id)
 
+    @staticmethod
+    def chosen_there(payload):
+        """What a start report says was put on: the station, or else the song."""
+        station = fm_station(payload.get("MeduFm"))
+        return station["id"] if station else key(payload["ItemId"])
+
+    def sent_before(self, user_id, device_id):
+        """What a new move to this device replaces: what it has, and what was still on its way
+        there. Those may yet be reported started, late."""
+        over = set()
+        memory = self.memory.get(key(user_id), {}).get(device_id) or {}
+        for station in (memory.get("fm"), memory.get("tune")):
+            if station:
+                over.add(station.get("id") or station.get("station_id"))
+        row = self.stored(user_id).get(device_id)
+        if row:
+            station = row.get("fm")
+            station = json.loads(station) if isinstance(station, str) else station
+            over.add(station["id"] if station else key(row["item_id"]))
+        move = self.move(user_id)
+        if move and move["to"] == device_id:
+            over |= move["over"]
+            over.add(key(move["item"]) if move["item"] else move["station"]["id"])
+        return over
+
     def tuned_over(self, user_id, device_id):
         """A station is asked of this device while a song may still be on its way there: the
         station replaces that song, whose start may yet be reported (and is no choice of the
@@ -1132,6 +1164,7 @@ class Devices:
         elif action in PLAY:
             if not item_ids:
                 raise HTTPException(422, f"{action} needs item_ids")
+            over = self.sent_before(identity.user_id, device_id)
             if action == "play":
                 self.untune(identity.user_id, device_id)
             if not 0 <= start_index < len(item_ids):
@@ -1147,7 +1180,8 @@ class Devices:
                     "result": {"from": None, "to": device_id, "item_id": item_ids[start_index],
                                "position_seconds": round(position or 0.0, 1),
                                "queue_length": len(item_ids)},
-                    "station": None, "ids": list(item_ids), "index": start_index}
+                    "station": None, "ids": list(item_ids), "index": start_index,
+                    "over": over}
             try:
                 await self.play(identity, session, item_ids, start_index, position or 0.0,
                                 PLAY[action])

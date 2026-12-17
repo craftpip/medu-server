@@ -1288,8 +1288,9 @@ async def test_a_song_put_on_a_device_moves_on_not_the_station_it_is_leaving(tmp
     async with world_client(tmp_path) as (world, _, client):
         world.sessions = [session("s-desk", "desk"), playing("s-moto", "moto", "song")]
         station = {"Id": "st1", "Name": "Flash FM", "Frequency": "97.9"}
-        await client.post("/backend/v1/devices/command", headers=auth("desk"),
-                          json={"device_id": "moto", "action": "play", "item_ids": ["a"]})
+        for body in ({"action": "tune", "station_id": "st1"}, {"action": "play", "item_ids": ["a"]}):
+            await client.post("/backend/v1/devices/command", headers=auth("desk"),
+                              json={"device_id": "moto", **body})
         await client.post("/Sessions/Playing", json={"ItemId": "song", "MeduFm": station},
                           headers=auth("moto"))
         moved = (await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
@@ -1335,3 +1336,46 @@ async def test_the_studios_request_is_marked_and_never_replaces_the_listeners(tm
         assert not asked.get("reread")
         assert app.state.devices.retune("st1") == 0
         assert (await tune())["request"] == asked["request"]
+
+
+async def test_a_song_started_on_the_device_itself_ends_a_move_to_it(tmp_path):
+    # 2026-12-18 01:09:21: the PC picked, then another song played there 0.2 s later: it played
+    # that song, while the server kept showing (and then moved on) the one that had been coming.
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), playing("s-moto", "moto", "a")]
+        await client.post("/Sessions/Playing", json=queued("a", ["a"]), headers=auth("moto"))
+        await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                          json={"to": "desk", "from": "moto"})
+        world.sessions = [playing("s-desk", "desk", "b"), session("s-moto", "moto")]
+        await client.post("/Sessions/Playing", json=queued("b", ["b"]), headers=auth("desk"))
+        desk = next(d for d in (await listing(client))["devices"] if d["device_id"] == "desk")
+        assert desk["now_playing"]["track"]["id"] == "b" and not desk.get("switching")
+        moved = (await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                                   json={"to": "moto", "from": "desk"})).json()
+        assert moved["item_id"] == "b"
+
+
+async def test_a_late_start_of_the_song_before_does_not_end_the_next_ones_move(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), session("s-moto", "moto")]
+        for item in ("a", "b"):
+            await client.post("/backend/v1/devices/command", headers=auth("desk"),
+                              json={"device_id": "moto", "action": "play", "item_ids": [item]})
+        await client.post("/Sessions/Playing", json=queued("a", ["a"]), headers=auth("moto"))
+        moved = (await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                                   json={"to": "desk", "from": "moto"})).json()
+        assert moved["item_id"] == "b"
+
+
+async def test_a_station_tuned_in_to_on_the_device_itself_ends_a_move_to_it(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), playing("s-moto", "moto", "a")]
+        await client.post("/Sessions/Playing", json=queued("a", ["a"]), headers=auth("moto"))
+        await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                          json={"to": "desk", "from": "moto"})
+        world.sessions = [playing("s-desk", "desk", "song"), session("s-moto", "moto")]
+        await client.post("/Sessions/Playing", headers=auth("desk"), json={
+            "ItemId": "song", "MeduFm": {"Id": "st2", "Name": "Wave", "Frequency": "88.1"}})
+        moved = (await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                                   json={"to": "moto", "from": "desk"})).json()
+        assert moved["station_id"] == "st2"
