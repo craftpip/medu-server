@@ -1081,8 +1081,25 @@ class Devices:
                 self.untune(identity.user_id, device_id)
             if not 0 <= start_index < len(item_ids):
                 raise HTTPException(422, "start_index is outside item_ids")
-            await self.play(identity, session, item_ids, start_index, position or 0.0,
-                            PLAY[action])
+            user = key(identity.user_id)
+            if action == "play":
+                # Music on its way there, as a move is: until the device plays it, that is the
+                # music there (shown there, and what moves on from there: 2026-12-17 19:24:12
+                # picking another device 0.3 s later moved the song it played before).
+                self.moves[user] = {
+                    "to": device_id, "from": None, "item": item_ids[start_index],
+                    "position": position or 0.0, "at": time.time(), "arrived": False,
+                    "result": {"from": None, "to": device_id, "item_id": item_ids[start_index],
+                               "position_seconds": round(position or 0.0, 1),
+                               "queue_length": len(item_ids)},
+                    "station": None, "ids": list(item_ids), "index": start_index}
+            try:
+                await self.play(identity, session, item_ids, start_index, position or 0.0,
+                                PLAY[action])
+            except BaseException:
+                if action == "play" and self.moves.get(user, {}).get("to") == device_id:
+                    self.moves.pop(user, None)
+                raise
         else:
             raise HTTPException(422, "Unknown action")
         self.hub.changed(identity.user_id)

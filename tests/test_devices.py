@@ -1206,3 +1206,20 @@ async def test_music_played_on_the_device_a_station_just_left_plays_there(tmp_pa
         world.commands.clear()
         await client.post("/Sessions/Playing", json={"ItemId": "wav"}, headers=auth("moto"))
         assert "/Sessions/s-moto/Playing/Stop" not in [c[0] for c in world.commands], world.commands
+
+
+async def test_a_song_just_sent_to_a_device_is_what_moves_on_from_it(tmp_path):
+    # 2026-12-17 19:24:12: a song was played on the moto from the desk, and the desk was
+    # picked 0.3 s later, before the moto had started it: the moto's song before it came back.
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [playing("s-moto", "moto", "old"), session("s-desk", "desk")]
+        await client.post("/Sessions/Playing", json=queued("old", ["old"]), headers=auth("moto"))
+        await client.post("/backend/v1/devices/command", headers=auth("desk"),
+                          json={"device_id": "moto", "action": "play", "item_ids": ["new", "after"]})
+        data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
+        moto = next(d for d in data["devices"] if d["device_id"] == "moto")
+        assert moto["now_playing"]["track"]["id"] == "new"
+        world.commands.clear()
+        moved = (await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                                   json={"to": "desk", "from": "moto"})).json()
+        assert moved["item_id"] == "new", moved
