@@ -318,10 +318,16 @@ class Devices:
         for user, devices in self.memory.items():
             mine = [m for m in devices.values() if (m.get("fm") or {}).get("id") == station_id]
             for memory in mine:
+                now = time.time()
+                waiting = tune_request(memory, now)
+                if waiting and not waiting.get("reread") and (
+                        waiting["station_id"] != station_id or now - waiting["at"] < 5):
+                    continue   # The listener just asked for a station: that stands.
+                # `reread`: the schedule changed. A device paused on the station stays paused.
                 memory["tune"] = {"station_id": station_id, "request": uuid.uuid4().hex,
-                                  "at": time.time()}
+                                  "at": now, "reread": True}
+                asked += 1
             if mine:
-                asked += len(mine)
                 self.hub.changed(user)
         return asked
 

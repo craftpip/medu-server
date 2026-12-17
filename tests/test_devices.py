@@ -1314,3 +1314,24 @@ async def test_a_late_start_of_the_song_a_station_replaced_does_not_call_the_sta
         # Any other song started there is the listener's own, and the station gives way.
         await client.post("/Sessions/Playing", json={"ItemId": "b"}, headers=auth("moto"))
         assert await tune() is None
+
+
+async def test_the_studios_request_is_marked_and_never_replaces_the_listeners(tmp_path):
+    # 2026-12-17 23:30:04: a station paused on the moto, asked for again, stayed paused: the
+    # request looked the same as the studio's "read the schedule again".
+    async with world_client(tmp_path) as (world, app, client):
+        world.sessions = [session("s-desk", "desk"), session("s-moto", "moto")]
+        station = {"Id": "st1", "Name": "Flash FM", "Frequency": "97.9"}
+        await client.post("/Sessions/Playing", json={"ItemId": "song", "MeduFm": station},
+                          headers=auth("moto"))
+
+        async def tune():
+            return next(d for d in (await listing(client))["devices"] if d["device_id"] == "moto")["tune"]
+        assert app.state.devices.retune("st1") == 1
+        assert (await tune())["reread"] is True
+        await client.post("/backend/v1/devices/command", headers=auth("desk"),
+                          json={"device_id": "moto", "action": "tune", "station_id": "st1"})
+        asked = await tune()
+        assert not asked.get("reread")
+        assert app.state.devices.retune("st1") == 0
+        assert (await tune())["request"] == asked["request"]
