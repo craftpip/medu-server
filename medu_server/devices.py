@@ -47,6 +47,7 @@ LAST_STATE_SECONDS = 7 * 86400    # `last_state` and offline devices in the list
 # request to the same device joins this one, and neither device pauses the other meanwhile.
 # Jellyfin has taken ~10 s to pass a long queue on.
 MOVE_SECONDS = 25
+LATE_START_SECONDS = 8    # a device starting the music this soon after it moved away was late
 EXCLUSIVE_SETTLE_SECONDS = 0.6    # reports of devices starting together all arrive within this
 
 PLAYSTATE = {"play_pause": "PlayPause", "pause": "Pause", "resume": "Unpause",
@@ -340,9 +341,23 @@ class Devices:
             elif move and device["device_id"] == move["from"] and kind != "start":
                 # A report the device sent before it was stopped, arriving late: not a start.
                 started = False
+            left = self.moves.get(key(identity.user_id))
+            late = bool(left and left["from"] == device["device_id"]
+                        and left["to"] != device["device_id"] and not paused
+                        and now - left["at"] < LATE_START_SECONDS
+                        and (left["item"] is None or key(item_id) == key(left["item"])))
+            if late:
+                # The music moved on from here while this device was still starting it (picked
+                # and picked away again within a second, 2026-12-17 17:43:19): it plays where it
+                # went. This device is stopped again and never pauses the device it went to.
+                started = False
             memory = self.recall(identity.user_id, device["device_id"], previous)
             self.named(identity.user_id, device)
-            if not paused and (started or not memory["playing"] or not memory["started"]):
+            if late:
+                # Counts as started before the music moved, so the device it went to stays the
+                # one playing until this one has stopped.
+                memory["started"] = min(memory["started"] or left["at"], left["at"]) - 1
+            elif not paused and (started or not memory["playing"] or not memory["started"]):
                 memory["started"] = now
             if not paused or memory["playing"]:
                 memory["played"] = now
@@ -411,6 +426,11 @@ class Devices:
             )
         # Everyone hears of the report at once; pausing the others waits a moment (see there).
         self.hub.changed(identity.user_id)
+        if late:
+            party.info("transfer: %s started the music after it had moved to %s: stopping it",
+                       short(device["device_id"]), short(left["to"]))
+            await self.stop_late(identity, device["device_id"])
+            return
         if self.settings.exclusive_playback and not paused and started:
             await self.pause_others(identity, device["device_id"])
 
@@ -728,13 +748,26 @@ class Devices:
             raise HTTPException(409, "That device can't be controlled remotely")
         return session
 
-    async def stop_source(self, identity, session, to):
-        """Stop the device the music moved away from."""
+    async def stop_late(self, identity, device_id):
+        try:
+            sessions = await self.sessions(identity)
+        except HTTPException:
+            return
+        for session in sessions:
+            if session["DeviceId"] == device_id and session.get("SupportsRemoteControl"):
+                try:
+                    await self.send(identity, session, "Stop")
+                except HTTPException:
+                    party.warning("transfer: could not stop %s", described(session))
+
+    async def stop_source(self, identity, session, to, loading=False):
+        """Stop the device the music moved away from. `loading`: the music was on its way
+        there, so it may be starting it without having said so yet: it is stopped all the same."""
         if session and session["DeviceId"] != to and session.get("NowPlayingItem") and not session.get(
                 "SupportsRemoteControl"):
             party.warning("transfer: %s can't be controlled now, so it was not stopped",
                           described(session))
-        if session and session["DeviceId"] != to and session.get("NowPlayingItem") and session.get(
+        if session and session["DeviceId"] != to and (session.get("NowPlayingItem") or loading) and session.get(
                 "SupportsRemoteControl"):
             try:
                 await self.send(identity, session, "Stop")
@@ -795,6 +828,7 @@ class Devices:
                 source = max(rows, key=lambda r: r["updated"])["device_id"]
         state = self.source_state(by_device.get(source), stored.get(source))
         move = self.move(identity.user_id)
+        loading = bool(move and move["to"] == source)
         if move and move["to"] == source and move["item"]:
             # Moved there a moment ago and not playing it yet: it is still that music, from where
             # it has got to by now. The device's own state is what it had before, even when that
@@ -820,7 +854,7 @@ class Devices:
                                 "result": result, "station": station}
             self.recall(identity.user_id, to, stored.get(to))["tune"] = {
                 "station_id": station["id"], "request": uuid.uuid4().hex, "at": time.time()}
-            await self.stop_source(identity, by_device.get(source), to)
+            await self.stop_source(identity, by_device.get(source), to, loading)
             self.hub.changed(identity.user_id)
             return result
         start, window = window_of(ids, index)
@@ -864,7 +898,7 @@ class Devices:
                         party.warning("transfer: moved playback but could not set %s", name)
 
         # The old device stops as soon as the new one has the music, not after the modes too.
-        await asyncio.gather(self.stop_source(identity, by_device.get(source), to), set_modes())
+        await asyncio.gather(self.stop_source(identity, by_device.get(source), to, loading), set_modes())
         self.hub.changed(identity.user_id)
         return result
 

@@ -1097,3 +1097,29 @@ async def test_a_device_paused_on_the_same_song_is_not_where_the_music_is(tmp_pa
         body = (await client.post("/backend/v1/devices/transfer", json={"to": "desk", "from": "phone"},
                                   headers=auth("desk"))).json()
         assert body["item_id"] == "a" and body["position_seconds"] >= 44
+
+
+async def test_picked_and_picked_away_at_once_the_music_plays_where_it_was_picked_last(tmp_path):
+    # 2026-12-17 17:43:19: the desk moved the music to the moto and back 0.3 s later. The moto
+    # had not said it had the song yet, so it was not stopped; it started a moment later and
+    # paused the desk: the music ended up on the device that was picked away from.
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [playing("s-desk", "desk", "a"), session("s-moto", "moto")]
+        await client.post("/Sessions/Playing", json=queued("a", ["a"]), headers=auth("desk"))
+        await client.post("/backend/v1/devices/transfer", json={"to": "moto"}, headers=auth("desk"))
+        await client.post("/Sessions/Playing/Stopped", json={"ItemId": "a"}, headers=auth("desk"))
+        world.sessions = [session("s-desk", "desk"), session("s-moto", "moto")]
+        world.commands.clear()
+        await client.post("/backend/v1/devices/transfer", json={"to": "desk", "from": "moto"},
+                          headers=auth("desk"))
+        assert ("/Sessions/s-moto/Playing/Stop" in [c[0] for c in world.commands]), world.commands
+        await client.post("/Sessions/Playing", json=queued("a", ["a"]), headers=auth("desk"))
+        world.sessions = [playing("s-desk", "desk", "a"), playing("s-moto", "moto", "a")]
+        world.commands.clear()
+        # The moto's start, from the first move, comes in after the music went back.
+        await client.post("/Sessions/Playing", json=queued("a", ["a"]), headers=auth("moto"))
+        paths = [c[0] for c in world.commands]
+        assert "/Sessions/s-desk/Playing/Pause" not in paths, paths
+        assert "/Sessions/s-moto/Playing/Stop" in paths, paths
+        data = await listing(client)
+        assert data["active_device_id"] == "desk"
