@@ -1172,3 +1172,37 @@ async def test_a_song_started_on_a_device_after_a_station_moved_there_calls_the_
         data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
         desk = next(d for d in data["devices"] if d["device_id"] == "desk")
         assert desk["tune"] is None
+
+
+async def test_a_station_asked_of_a_device_that_has_not_tuned_in_yet_is_what_moves_on(tmp_path):
+    # 2026-12-17 19:06:23: music moved to the moto, a station was put on there 0.3 s later,
+    # and the music moved back 1.2 s after that, before the moto had tuned in: the song came back.
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [playing("s-moto", "moto", "song"), session("s-desk", "desk")]
+        await client.post("/Sessions/Playing", json={"ItemId": "song"}, headers=auth("moto"))
+        await client.post("/backend/v1/devices/command", headers=auth("desk"),
+                          json={"device_id": "moto", "action": "tune", "station_id": "st1"})
+        world.commands.clear()
+        moved = (await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                                   json={"to": "desk", "from": "moto"})).json()
+        assert moved["station_id"] == "st1", moved
+        assert not any(c[0] == "/Sessions/s-desk/Playing" for c in world.commands)
+        data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
+        tunes = {d["device_id"]: (d["tune"] or {}).get("station_id") for d in data["devices"]}
+        assert tunes == {"desk": "st1", "moto": None}, tunes
+
+
+async def test_music_played_on_the_device_a_station_just_left_plays_there(tmp_path):
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-moto", "moto", item="song"), session("s-desk", "desk")]
+        station = {"Id": "st1", "Name": "Flash FM", "Frequency": "97.9"}
+        await client.post("/Sessions/Playing", json={"ItemId": "song", "MeduFm": station},
+                          headers=auth("moto"))
+        await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                          json={"to": "desk", "from": "moto"})
+        await client.post("/backend/v1/devices/command", headers=auth("desk"),
+                          json={"device_id": "moto", "action": "play", "item_ids": ["wav"]})
+        world.sessions = [playing("s-moto", "moto", "wav"), session("s-desk", "desk")]
+        world.commands.clear()
+        await client.post("/Sessions/Playing", json={"ItemId": "wav"}, headers=auth("moto"))
+        assert "/Sessions/s-moto/Playing/Stop" not in [c[0] for c in world.commands], world.commands

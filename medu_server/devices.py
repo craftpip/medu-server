@@ -842,11 +842,21 @@ class Devices:
             # it has got to by now. The device's own state is what it had before, even when that
             # was the same song (paused at an older place: 2026-12-17 13:32:54 went back 11 s).
             state = (move["ids"], move["index"], move["position"] + time.time() - move["at"])
+        modes = self.recall(identity.user_id, source, stored.get(source))
+        asked = tune_request(modes, time.time())
+        if asked and not (modes.get("fm") and modes["fm"]["id"] == asked["station_id"]):
+            # A station was asked of that device and it hasn't tuned in yet: the station is what
+            # the listener last put on there, so it is what moves (2026-12-17 19:06:24 the song
+            # it was still playing moved instead).
+            modes["tune"] = None
+            state = state or ([asked["station_id"]], 0, 0.0)
+        else:
+            asked = None
         if state is None:
             raise HTTPException(409, "Nothing is playing on that device")
         ids, index, position = state
-        modes = self.recall(identity.user_id, source, stored.get(source))
-        station = modes.get("fm") or kept_station(stored.get(source), ids[index])
+        station = ({"id": asked["station_id"], "name": "", "frequency": ""} if asked
+                   else modes.get("fm") or kept_station(stored.get(source), ids[index]))
         user = key(identity.user_id)
         if station:
             # A station moves as a station: the device it goes to tunes in itself (it sees the
@@ -1016,6 +1026,11 @@ class Devices:
         move = self.move(user_id)
         if move and move["to"] == device_id and move["station"]:
             self.moves.pop(key(user_id), None)
+        left = self.moves.get(key(user_id))
+        if left and left["from"] == device_id:
+            # Music is put on there now: what it starts next is that, never a late start of the
+            # music that left it (2026-12-17 19:06:56 a song played there was stopped as one).
+            left["from"] = None
 
     async def command(self, identity, device_id, action, *, position=None, volume=None,
                       item_ids=None, start_index=0, on=None, mode=None, index=None, station=None,
