@@ -1123,3 +1123,19 @@ async def test_picked_and_picked_away_at_once_the_music_plays_where_it_was_picke
         assert "/Sessions/s-moto/Playing/Stop" in paths, paths
         data = await listing(client)
         assert data["active_device_id"] == "desk"
+
+
+async def test_the_song_that_plays_moves_even_when_jellyfin_kept_an_older_queue(tmp_path):
+    # 2026-12-17 17:58:41: the desk played "Da Funk" (sent to it alone); Jellyfin still had the
+    # desk's earlier queue, whose first entry has the same entry id the desk now reported.
+    async with world_client(tmp_path) as (world, _, client):
+        desk = playing("s-desk", "desk", "funk")
+        desk["NowPlayingQueue"] = [{"Id": "party", "PlaylistItemId": "q0"},
+                                   {"Id": "good", "PlaylistItemId": "q1"}]
+        desk["PlaylistItemId"] = "q0"
+        world.sessions = [desk, session("s-moto", "moto")]
+        await client.post("/Sessions/Playing/Progress", json={"ItemId": "funk", "PlaylistItemId": "q0"},
+                          headers=auth("desk"))
+        body = (await client.post("/backend/v1/devices/transfer", json={"to": "moto", "from": "desk"},
+                                  headers=auth("desk"))).json()
+        assert body["item_id"] == "funk", body

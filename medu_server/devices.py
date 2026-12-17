@@ -113,7 +113,11 @@ def queue_ids(entries):
 def queue_index(entries, ids, item_id, playlist_item_id):
     if playlist_item_id and isinstance(entries, list):
         for index, entry in enumerate(entries[:len(ids)]):
-            if isinstance(entry, dict) and entry.get("PlaylistItemId") == playlist_item_id:
+            # Only where that entry is this song: Jellyfin keeps a queue reported earlier while
+            # newer reports leave it out, so the same entry id may name a song from the old
+            # queue (2026-12-17 17:58:41 moved "We Like to Party" while "Da Funk" played).
+            if (isinstance(entry, dict) and entry.get("PlaylistItemId") == playlist_item_id
+                    and key(ids[index]) == key(item_id)):
                 return index
     return next((i for i, value in enumerate(ids) if key(value) == key(item_id)), None)
 
