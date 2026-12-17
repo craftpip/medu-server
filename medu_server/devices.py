@@ -594,15 +594,12 @@ class Devices:
             # off, and the device as the active one. What the device played before (its own
             # paused song, or nothing) would say the move did nothing.
             if move["item"] and key(move["item"]) in items:
-                playing = heading["now_playing"]
-                if not playing or key(playing["track"]["id"]) != key(move["item"]):
-                    heading["now_playing"] = {
-                        "track": track(items[key(move["item"])]), "paused": False,
-                        "position_seconds": move["position"] + max(0.0, now - move["at"]),
-                        "fm": None, "queue_length": move["result"]["queue_length"] or None}
-                    heading["resume"] = None
-                elif playing["paused"]:
-                    playing["paused"] = False   # Still loading it.
+                # Even the same song, paused there before, is shown at the moved music's place.
+                heading["now_playing"] = {
+                    "track": track(items[key(move["item"])]), "paused": False,
+                    "position_seconds": move["position"] + max(0.0, now - move["at"]),
+                    "fm": None, "queue_length": move["result"]["queue_length"] or None}
+                heading["resume"] = None
             heading["switching"] = True
             active = move["to"]
         # A device that stopped a moment ago is most likely changing what it plays (another
@@ -798,10 +795,10 @@ class Devices:
                 source = max(rows, key=lambda r: r["updated"])["device_id"]
         state = self.source_state(by_device.get(source), stored.get(source))
         move = self.move(identity.user_id)
-        if move and move["to"] == source and move["item"] and (
-                state is None or key(state[0][state[1]]) != key(move["item"])):
-            # Moved there a moment ago and not playing yet: it is still that music, from where
-            # it has got to by now (the device's own old state would be what it played before).
+        if move and move["to"] == source and move["item"]:
+            # Moved there a moment ago and not playing it yet: it is still that music, from where
+            # it has got to by now. The device's own state is what it had before, even when that
+            # was the same song (paused at an older place: 2026-12-17 13:32:54 went back 11 s).
             state = (move["ids"], move["index"], move["position"] + time.time() - move["at"])
         if state is None:
             raise HTTPException(409, "Nothing is playing on that device")

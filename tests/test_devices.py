@@ -1078,3 +1078,22 @@ async def test_moving_back_before_the_device_has_started_moves_the_same_music(tm
         assert body["item_id"] == "t1" and body["position_seconds"] >= 50   # never "old"
         path, params, _ = world.commands[0]
         assert path == "/Sessions/s-phone/Playing" and params["itemIds"] == "t0,t1,t2"
+
+
+async def test_a_device_paused_on_the_same_song_is_not_where_the_music_is(tmp_path):
+    # 2026-12-17 13:32: the phone had the same song paused at 33 s; the music moved there at
+    # 44 s, the phone hadn't started yet, and moving back took 33 s: 11 s went missing.
+    async with world_client(tmp_path) as (world, _, client):
+        queue = ["a", "b"]
+        world.sessions = [playing("s-desk", "desk", "a"),
+                          session("s-phone", "phone", item="a", paused=True, position=33)]
+        await client.post("/Sessions/Playing/Stopped", json=queued("a", queue, PositionTicks=33 * TICKS),
+                          headers=auth("phone"))
+        await client.post("/Sessions/Playing", json=queued("a", queue, PositionTicks=44 * TICKS),
+                          headers=auth("desk"))
+        await client.post("/backend/v1/devices/transfer", json={"to": "phone"}, headers=auth("desk"))
+        phone = next(d for d in (await listing(client))["devices"] if d["device_id"] == "phone")
+        assert phone["now_playing"]["position_seconds"] >= 44 and not phone["now_playing"]["paused"]
+        body = (await client.post("/backend/v1/devices/transfer", json={"to": "desk", "from": "phone"},
+                                  headers=auth("desk"))).json()
+        assert body["item_id"] == "a" and body["position_seconds"] >= 44
