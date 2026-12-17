@@ -848,26 +848,31 @@ class Devices:
         state = self.source_state(by_device.get(source), stored.get(source))
         move = self.move(identity.user_id)
         loading = bool(move and move["to"] == source)
-        if move and move["to"] == source and move["item"]:
+        song = bool(move and move["to"] == source and move["item"])
+        if song:
             # Moved there a moment ago and not playing it yet: it is still that music, from where
             # it has got to by now. The device's own state is what it had before, even when that
             # was the same song (paused at an older place: 2026-12-17 13:32:54 went back 11 s).
             state = (move["ids"], move["index"], move_position(move, time.time()))
         modes = self.recall(identity.user_id, source, stored.get(source))
         asked = tune_request(modes, time.time())
-        if asked and not (modes.get("fm") and modes["fm"]["id"] == asked["station_id"]):
+        if asked:
             # A station was asked of that device and it hasn't tuned in yet: the station is what
             # the listener last put on there, so it is what moves (2026-12-17 19:06:24 the song
             # it was still playing moved instead).
             modes["tune"] = None
             state = state or ([asked["station_id"]], 0, 0.0)
-        else:
-            asked = None
         if state is None:
             raise HTTPException(409, "Nothing is playing on that device")
         ids, index, position = state
-        station = ({"id": asked["station_id"], "name": "", "frequency": ""} if asked
-                   else modes.get("fm") or kept_station(stored.get(source), ids[index]))
+        noted = modes.get("fm")
+        if asked:
+            station = (noted if noted and noted["id"] == asked["station_id"]
+                       else {"id": asked["station_id"], "name": "", "frequency": ""})
+        elif song:
+            station = None   # The station it was on is what that song replaces.
+        else:
+            station = noted or kept_station(stored.get(source), ids[index])
         user = key(identity.user_id)
         if station:
             # A station moves as a station: the device it goes to tunes in itself (it sees the
@@ -1104,6 +1109,9 @@ class Devices:
             if not station:
                 raise HTTPException(422, "tune needs a station_id")
             memory = self.recall(identity.user_id, device_id)
+            move = self.move(identity.user_id)
+            if move and move["to"] == device_id and move["item"]:
+                self.moves.pop(key(identity.user_id), None)   # The station replaces that song.
             memory["tune"] = {"station_id": station, "request": uuid.uuid4().hex, "at": time.time()}
         elif action in PLAY:
             if not item_ids:

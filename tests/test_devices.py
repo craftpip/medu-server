@@ -1263,3 +1263,35 @@ async def test_paused_on_its_way_the_song_is_shown_there_paused_where_it_left_of
         world.sessions = [session("s-desk", "desk"), session("s-moto", "moto", item="a", paused=True)]
         await client.post("/Sessions/Playing", json=queued("a", ["a"], IsPaused=True), headers=auth("moto"))
         assert not (await moto()).get("switching")
+
+
+async def test_a_station_moves_on_from_a_device_that_left_it_a_moment_ago(tmp_path):
+    # 2026-12-17 21:07:48, PC, moto, PC picked quickly: the moto had just been stopped, with the
+    # station still noted there, and the last pick was refused ("Nothing is playing").
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), session("s-moto", "moto")]
+        station = {"Id": "st1", "Name": "Flash FM", "Frequency": "97.9"}
+        await client.post("/Sessions/Playing", json={"ItemId": "song", "MeduFm": station},
+                          headers=auth("moto"))
+        await client.post("/Sessions/Playing/Stopped", json={"ItemId": "song"}, headers=auth("moto"))
+        for to, source in (("desk", "moto"), ("moto", "desk"), ("desk", "moto")):
+            moved = await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                                      json={"to": to, "from": source})
+            assert moved.status_code == 200, (to, moved.text)
+            assert moved.json()["station_id"] == "st1"
+        devices = {d["device_id"]: d for d in (await listing(client))["devices"]}
+        assert devices["desk"]["tune"] and not devices["moto"].get("tune")
+
+
+async def test_a_song_put_on_a_device_moves_on_not_the_station_it_is_leaving(tmp_path):
+    # 2026-12-17 21:14:35: a song played on the moto, then the PC picked: the radio came here.
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), playing("s-moto", "moto", "song")]
+        station = {"Id": "st1", "Name": "Flash FM", "Frequency": "97.9"}
+        await client.post("/backend/v1/devices/command", headers=auth("desk"),
+                          json={"device_id": "moto", "action": "play", "item_ids": ["a"]})
+        await client.post("/Sessions/Playing", json={"ItemId": "song", "MeduFm": station},
+                          headers=auth("moto"))
+        moved = (await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                                   json={"to": "desk", "from": "moto"})).json()
+        assert moved["item_id"] == "a" and not moved.get("station_id")
