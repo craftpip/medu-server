@@ -392,7 +392,8 @@ class Devices:
                 memory["repeat"] = repeat
             # A MĒDU app tuned to an FM station says which, so other devices show it as live.
             memory["fm"] = None if kind == "stop" else fm_station(payload.get("MeduFm"))
-            if kind == "start" and not paused and memory["fm"] is None and memory.get("tune"):
+            if (kind == "start" and not paused and memory["fm"] is None and memory.get("tune")
+                    and memory.get("tune_over") != key(item_id)):
                 # It started a song of its own after the station was asked of it: the song is
                 # what plays there, the station is not tuned in to after all.
                 memory["tune"] = None
@@ -883,6 +884,7 @@ class Devices:
                        short(station["id"]))
             result = {"from": source, "to": to, "item_id": ids[index],
                       "station_id": station["id"], "position_seconds": 0.0, "queue_length": 0}
+            self.tuned_over(identity.user_id, to)
             self.moves[user] = {"to": to, "from": source if source != to else None, "item": None,
                                 "position": 0.0, "at": time.time(), "arrived": False,
                                 "result": result, "station": station}
@@ -1034,6 +1036,16 @@ class Devices:
         self.memory.get(key(identity.user_id), {}).pop(device_id, None)
         self.hub.changed(identity.user_id)
 
+    def tuned_over(self, user_id, device_id):
+        """A station is asked of this device while a song may still be on its way there: the
+        station replaces that song, whose start may yet be reported (and is no choice of the
+        listener's after the station)."""
+        move = self.move(user_id)
+        song = move["item"] if move and move["to"] == device_id else None
+        self.recall(user_id, device_id)["tune_over"] = key(song) if song else None
+        if song:
+            self.moves.pop(key(user_id), None)
+
     def untune(self, user_id, device_id):
         """Something else was asked of this device: a station on its way there stays away."""
         memory = self.memory.get(key(user_id), {}).get(device_id)
@@ -1109,9 +1121,7 @@ class Devices:
             if not station:
                 raise HTTPException(422, "tune needs a station_id")
             memory = self.recall(identity.user_id, device_id)
-            move = self.move(identity.user_id)
-            if move and move["to"] == device_id and move["item"]:
-                self.moves.pop(key(identity.user_id), None)   # The station replaces that song.
+            self.tuned_over(identity.user_id, device_id)
             memory["tune"] = {"station_id": station, "request": uuid.uuid4().hex, "at": time.time()}
         elif action in PLAY:
             if not item_ids:

@@ -1295,3 +1295,22 @@ async def test_a_song_put_on_a_device_moves_on_not_the_station_it_is_leaving(tmp
         moved = (await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
                                    json={"to": "desk", "from": "moto"})).json()
         assert moved["item_id"] == "a" and not moved.get("station_id")
+
+
+async def test_a_late_start_of_the_song_a_station_replaced_does_not_call_the_station_off(tmp_path):
+    # 2026-12-17 21:51:49: a song, then 0.25 s later the radio, put on the moto. The song's start,
+    # reported after the station was asked for, cancelled the station.
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [session("s-desk", "desk"), session("s-moto", "moto")]
+        for body in ({"action": "play", "item_ids": ["a"]}, {"action": "tune", "station_id": "st1"}):
+            sent = await client.post("/backend/v1/devices/command", headers=auth("desk"),
+                                     json={"device_id": "moto", **body})
+            assert sent.status_code == 200, sent.text
+
+        async def tune():
+            return next(d for d in (await listing(client))["devices"] if d["device_id"] == "moto")["tune"]
+        await client.post("/Sessions/Playing", json={"ItemId": "a"}, headers=auth("moto"))
+        assert (await tune())["station_id"] == "st1"
+        # Any other song started there is the listener's own, and the station gives way.
+        await client.post("/Sessions/Playing", json={"ItemId": "b"}, headers=auth("moto"))
+        assert await tune() is None
