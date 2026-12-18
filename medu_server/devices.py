@@ -47,6 +47,7 @@ LAST_STATE_SECONDS = 7 * 86400    # `last_state` and offline devices in the list
 # request to the same device joins this one, and neither device pauses the other meanwhile.
 # Jellyfin has taken ~10 s to pass a long queue on.
 MOVE_SECONDS = 25
+UNANSWERED_SECONDS = 10   # music sent to a device that hasn't started it by then goes back
 LATE_START_SECONDS = 8    # a device starting the music this soon after it moved away was late
 EXCLUSIVE_SETTLE_SECONDS = 0.6    # reports of devices starting together all arrive within this
 
@@ -253,6 +254,7 @@ class Devices:
         self.active_seen = {}   # user -> active device id last computed, for the log
         self.moves = {}         # user -> the move under way (see MOVE_SECONDS)
         self.move_locks = {}    # user -> asyncio.Lock: one move at a time per account
+        self.watches = set()   # Moves waiting to be answered (see give_back).
         self.pause_locks = {}   # user -> asyncio.Lock: one round of exclusive playback at a time
         self.hub = DeviceHub(self)
         self.prune()
@@ -904,6 +906,7 @@ class Devices:
                 "station_id": station["id"], "request": uuid.uuid4().hex, "at": time.time()}
             await self.stop_source(identity, by_device.get(source), to, loading)
             self.hub.changed(identity.user_id)
+            self.watch(identity, self.moves.get(user), target)
             return result
         over = self.sent_before(identity.user_id, to)
         self.untune(identity.user_id, to)
@@ -950,7 +953,38 @@ class Devices:
         # The old device stops as soon as the new one has the music, not after the modes too.
         await asyncio.gather(self.stop_source(identity, by_device.get(source), to, loading), set_modes())
         self.hub.changed(identity.user_id)
+        self.watch(identity, self.moves.get(user), target)
         return result
+
+    def watch(self, identity, move, target):
+        if not move or not move["from"] or move.get("returned") or move["arrived"]:
+            return
+        task = asyncio.create_task(self.give_back(identity, move, described(target)))
+        self.watches.add(task)
+        task.add_done_callback(self.watches.discard)
+
+    async def give_back(self, identity, move, name):
+        """The device the music went to never started it (its connection is gone, though Jellyfin
+        still lists it): the music goes back to the device it came from, at the place it left,
+        instead of playing nowhere (2026-12-18 12:24:24). Once: not back and forth."""
+        await asyncio.sleep(UNANSWERED_SECONDS)
+        user = key(identity.user_id)
+        async with self.lock(self.move_locks, identity.user_id):
+            # Arrived, moved on, replaced, or paused on the way: nothing to bring back.
+            if (self.moves.get(user) is not move or self.move(identity.user_id) is not move
+                    or move.get("held") is not None or move.get("returned")):
+                return
+            party.warning("transfer: %s did not start the music in %ds: back to %s", name,
+                          UNANSWERED_SECONDS, short(move["from"]))
+            move["position"] -= time.time() - move["at"]   # Nobody heard it go on.
+            move["returned"] = True
+            try:
+                await self.transfer_now(identity, move["from"], move["to"], None)
+            except HTTPException as error:
+                party.warning("transfer: could not bring it back (%s)", error.detail)
+                return
+            if (back := self.moves.get(user)) is not None:
+                back["returned"] = True
 
     def source_state(self, session, row):
         item = (session or {}).get("NowPlayingItem")

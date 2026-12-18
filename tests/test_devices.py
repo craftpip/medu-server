@@ -1379,3 +1379,49 @@ async def test_a_station_tuned_in_to_on_the_device_itself_ends_a_move_to_it(tmp_
         moved = (await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
                                    json={"to": "moto", "from": "desk"})).json()
         assert moved["station_id"] == "st2"
+
+
+async def test_music_a_device_never_starts_goes_back_where_it_came_from(tmp_path, monkeypatch):
+    # 2026-12-18 12:24:24: the phone had just lost its network and Jellyfin still listed it. The
+    # music went there and played nowhere.
+    import medu_server.devices as devices_module
+    monkeypatch.setattr(devices_module, "UNANSWERED_SECONDS", 0.2)
+    async with world_client(tmp_path) as (world, _, client):
+        async def move():
+            await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                              json={"to": "moto", "from": "desk"})
+            world.commands.clear()
+
+        def sent_to_desk():
+            return [c for c in world.commands if c[0] == "/Sessions/s-desk/Playing"]
+
+        world.sessions = [playing("s-desk", "desk", "a"), session("s-moto", "moto")]
+        report = queued("a", ["a", "b"], PositionTicks=30 * 10_000_000)
+        await client.post("/Sessions/Playing", json=report, headers=auth("desk"))
+        await move()
+        await asyncio.sleep(0.5)
+        assert len(sent_to_desk()) == 1
+        assert 29 <= int(sent_to_desk()[0][1]["startPositionTicks"]) / 10_000_000 <= 30.5
+        await asyncio.sleep(0.4)
+        assert len(world.commands) <= 2 and len(sent_to_desk()) == 1   # Once.
+
+        # Started there in time, or paused on its way: it stays.
+        await client.post("/Sessions/Playing", json=report, headers=auth("desk"))
+        await move()
+        await client.post("/Sessions/Playing", json=report, headers=auth("moto"))
+        await asyncio.sleep(0.4)
+        assert sent_to_desk() == []
+
+
+async def test_a_station_a_device_never_tunes_in_to_goes_back(tmp_path, monkeypatch):
+    import medu_server.devices as devices_module
+    monkeypatch.setattr(devices_module, "UNANSWERED_SECONDS", 0.2)
+    async with world_client(tmp_path) as (world, _, client):
+        world.sessions = [playing("s-desk", "desk", "song"), session("s-moto", "moto")]
+        await client.post("/Sessions/Playing", headers=auth("desk"), json={
+            "ItemId": "song", "MeduFm": {"Id": "st1", "Name": "Wave", "Frequency": "88.1"}})
+        await client.post("/backend/v1/devices/transfer", headers=auth("desk"),
+                          json={"to": "moto", "from": "desk"})
+        await asyncio.sleep(0.5)
+        devices = {d["device_id"]: d for d in (await listing(client))["devices"]}
+        assert devices["desk"]["tune"]["station_id"] == "st1" and not devices["moto"].get("tune")
