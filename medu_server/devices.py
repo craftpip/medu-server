@@ -41,7 +41,6 @@ QUEUE_HISTORY = 10      # tracks before the current one in GET /devices/{id}/que
 REPEAT = {"RepeatNone": "off", "RepeatAll": "all", "RepeatOne": "one"}
 TRUST_REPORT_SECONDS = 30         # our report counts unless Jellyfin saw one this much newer
 ACTIVE_HOLD_SECONDS = 5           # the active device stays so this long after it stops
-LAST_STATE_SECONDS = 7 * 86400    # `last_state` and offline devices in the list: this recent
 # A move between devices, from the request until the device it went to reports playing it: the
 # device list shows the moved music there (never what the device played before), a second
 # request to the same device joins this one, and neither device pauses the other meanwhile.
@@ -511,12 +510,22 @@ class Devices:
     # ------------------------------------------------------------------ Jellyfin
 
     async def sessions(self, identity):
-        data = await self.jellyfin.request("GET", "/Sessions", identity,
-                                           params={"activeWithinSeconds": 960})
+        data = await self.jellyfin.request("GET", "/Sessions", identity)
+        # A device whose control socket is up is online however long it has sat paused: asked
+        # only for sessions active in the last 16 minutes, a computer paused on a station was
+        # listed offline while connected, and the phone pulled its station over instead of
+        # sending its own music there (2026-12-21 13:44:33). The socket closing (or Jellyfin's
+        # keep-alive dropping it) turns remote control off; then the 16 minutes apply.
+        now = time.time()
+
+        def live(s):
+            seen = jellyfin_time(s.get("LastActivityDate"))
+            return bool(s.get("SupportsRemoteControl")) or (seen is not None and seen >= now - 960)
+
         # Administrators see every user's sessions; Party is about your own devices.
         mine = [s for s in data if isinstance(s, dict) and isinstance(s.get("DeviceId"), str)
                 and s.get("Id") and key(s.get("UserId", "")) == key(identity.user_id)
-                and s["DeviceId"] not in HIDDEN_DEVICES] if isinstance(data, list) else []
+                and s["DeviceId"] not in HIDDEN_DEVICES and live(s)] if isinstance(data, list) else []
         return one_per_device(mine)
 
     async def send(self, identity, session, command, **params):
@@ -614,8 +623,6 @@ class Devices:
         for device_id, memory in self.memory.get(key(identity.user_id), {}).items():
             if device_id not in online:
                 memory["playing"] = False
-        offline = [row for device_id, row in stored.items() if device_id not in online]
-        wanted.update(row["item_id"] for row in offline)
         move = self.move(identity.user_id, now)
         if move and move["item"]:
             wanted.add(move["item"])
@@ -624,21 +631,8 @@ class Devices:
             row = stored.get(entry["device_id"])
             if entry["now_playing"] is None and row:
                 entry["resume"] = self.resume(row, items)
-        for row in offline:
-            resume = self.resume(row, items)
-            if resume is None or row["updated"] < now - LAST_STATE_SECONDS:
-                continue  # Nothing (recent) to offer: the device is gone for our purposes.
-            memory = self.recall(identity.user_id, row["device_id"], row)
-            devices.append({
-                "device_id": row["device_id"], "session_id": None,
-                "name": self.names.get((key(identity.user_id), row["device_id"]))
-                or row["name"] or row["device_id"],
-                "client": row["client"],
-                "online": False, "controllable": False, "current": False, "active": False,
-                "last_seen": row["updated"], "now_playing": None, "resume": resume,
-                "volume": None, "muted": False,
-                "shuffle": bool(memory["shuffle"]), "repeat": memory["repeat"] or "off",
-            })
+        # Devices that aren't connected are not listed: what one played before it went is not
+        # offered anywhere, so picking a device can never pull old music from it (2026-12-21).
         active = self.pick_active(devices, times, now)
         user = key(identity.user_id)
         heading = move and next((d for d in devices if d["device_id"] == move["to"]
@@ -684,28 +678,21 @@ class Devices:
 
     @staticmethod
     def last_state(devices, stored, active, now):
-        """The account's one player state: the active device's, else the most recently
-        updated state any device remembers (playing elsewhere, paused, stopped or offline)
-        within 7 days, else None. `POST /devices/transfer` without `from` resumes this."""
-        candidates = []
-        for entry in devices:
-            row = stored.get(entry["device_id"])
-            playing, resume = entry["now_playing"], entry["resume"]
-            if playing:
-                updated = row["updated"] if row else (entry["last_seen"] or now)
-                state = (playing, bool(playing["paused"]), updated)
-            elif resume:
-                state = (resume, True, resume["updated"])
-            else:
-                continue
-            if entry["device_id"] == active:
-                candidates = [(entry, state)]
-                break
-            if state[2] >= now - LAST_STATE_SECONDS:
-                candidates.append((entry, state))
-        if not candidates:
+        """The account's one player state: what the active device plays (or has paused) now,
+        else None. Never another device's older music: that is what made the phone take the
+        computer's station instead of sending its own song there (2026-12-21 13:44:33).
+        `POST /devices/transfer` without `from` moves this."""
+        entry = next((d for d in devices if d["device_id"] == active), None)
+        if entry is None:
             return None
-        entry, (data, paused, updated) = max(candidates, key=lambda c: c[1][2])
+        row = stored.get(entry["device_id"])
+        if entry["now_playing"]:
+            data, paused = entry["now_playing"], bool(entry["now_playing"]["paused"])
+            updated = row["updated"] if row else (entry["last_seen"] or now)
+        elif entry["resume"]:
+            data, paused, updated = entry["resume"], True, entry["resume"]["updated"]
+        else:
+            return None
         return {"device_id": entry["device_id"], "device_name": entry["name"],
                 "track": data["track"], "position_seconds": data["position_seconds"],
                 "paused": paused, "queue_length": data["queue_length"],
@@ -851,15 +838,8 @@ class Devices:
                 source = last["device_id"]   # May be `to` itself: it resumes its own state.
         stored = self.stored(identity.user_id)
         if source is None:
-            playing = [s for s in sessions if s.get("NowPlayingItem") and s["DeviceId"] != to]
-            playing.sort(key=lambda s: bool((s.get("PlayState") or {}).get("IsPaused")))
-            if playing:
-                source = playing[0]["DeviceId"]
-            else:
-                rows = [r for d, r in stored.items() if d != to]
-                if not rows:
-                    raise HTTPException(409, "Nothing is playing to move")
-                source = max(rows, key=lambda r: r["updated"])["device_id"]
+            # Nothing plays: nothing moves. A device's paused or older music is never dug up.
+            raise HTTPException(409, "Nothing is playing to move")
         state = self.source_state(by_device.get(source), stored.get(source))
         move = self.move(identity.user_id)
         loading = bool(move and move["to"] == source)

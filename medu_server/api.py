@@ -317,9 +317,9 @@ async def forget_device(request: Request, device_id: str = PathParam(pattern=DEV
 async def transfer(request: Request, body: Transfer):
     """Move the queue and position to another device and stop the old one.
 
-    Without `from`, moves the account's `last_state` (see GET /v1/devices): what is
-    playing; failing that, what played last, even from an offline or stopped device, or
-    from the target itself. Shuffle and repeat go along.
+    Without `from`, moves the account's `last_state` (see GET /v1/devices): what the active
+    device plays or has paused now. With nothing active, nothing moves (409): another
+    device's older music is never brought over. Shuffle and repeat go along.
     """
     return await request.app.state.devices.transfer(await who(request), body.to, body.source,
                                                     this_device(request))
