@@ -133,7 +133,7 @@ class Catalogue:
     def auth(token=None):
         # The current Jellyfin scheme; newer servers can reject X-Emby-Token.
         value = ('MediaBrowser Client="MEDU Server", Device="Indexer", '
-                 'DeviceId="medu-indexer", Version="0.2.0"')
+                 'DeviceId="medu-indexer", Version="0.3.0"')
         return {"Authorization": value + (f', Token="{token}"' if token else "")}
 
     def seconds_until_due(self, interval):

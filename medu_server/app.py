@@ -36,7 +36,7 @@ from .recommendations import Recommendations
 from .rj import AI
 from .taste import Taste
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 logger = logging.getLogger(__name__)
 MIX_ROUTE = re.compile(r"^/(?:Items|Songs|Albums|Artists)/([A-Za-z0-9_-]+)/InstantMix$", re.I)
 # Jellyfin routes are case-insensitive; match lower-cased paths.

@@ -5,7 +5,7 @@ let noticeTimer;
 // The dashboard's socket (see "The dashboard's socket" below).
 let dash = null, dashSent = "", dashSeen = {}, dashFallback = null, dashPolling = false;
 // Current Jellyfin scheme; newer servers reject the legacy X-Emby-Token header.
-const CLIENT = 'MediaBrowser Client="MEDU Server", Device="Browser", DeviceId="medu-server-dashboard", Version="0.2.0"';
+const CLIENT = 'MediaBrowser Client="MEDU Server", Device="Browser", DeviceId="medu-server-dashboard", Version="0.3.0"';
 function authorization() { return token ? `${CLIENT}, Token="${token}"` : CLIENT; }
 // The token survives a page refresh but not closing the tab. Never store the password.
 const SESSION_KEY = "medu-session";

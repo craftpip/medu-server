@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medu-server"
-version = "0.2.0"
+version = "0.3.0"
 description = "Jellyfin gateway and server-side music intelligence companion"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.11"

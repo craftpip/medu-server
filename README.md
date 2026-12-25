@@ -17,7 +17,7 @@ MĒDU Server ───────────────────→ Jellyf
 
 Releases are at [Releases](https://github.com/craftpip/medu-server/releases/latest). The Docker
 image is [`ghcr.io/craftpip/medu-server`](https://github.com/craftpip/medu-server/pkgs/container/medu-server)
-(`latest` or a version such as `0.2.0`); see [Docker](#docker). Making a release:
+(`latest` or a version such as `0.3.0`); see [Docker](#docker). Making a release:
 [RELEASING.md](RELEASING.md). The apps: [MĒDU desktop](https://github.com/craftpip/medu) (Linux,
 Windows, macOS) and [MĒDU for Android](https://github.com/craftpip/medu-android).
 
@@ -122,7 +122,7 @@ If AudioMuse is also configured, it has priority. Vibe search requires AudioMuse
 ## Docker
 
 Every release is published as a Docker image: **`ghcr.io/craftpip/medu-server`**, tagged with the
-version (`0.2.0`) and `latest`. It's public, so no login is needed.
+version (`0.3.0`) and `latest`. It's public, so no login is needed.
 
 ```bash
 curl -O https://raw.githubusercontent.com/craftpip/medu-server/main/.env.example
