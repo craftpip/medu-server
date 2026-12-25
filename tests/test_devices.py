@@ -27,6 +27,9 @@ def session(sid, device, user="alice", item=None, paused=False, remote=True, que
             position=0):
     data = {"Id": sid, "DeviceId": device, "DeviceName": device.title(), "Client": "MEDU",
             "UserId": user, "SupportsRemoteControl": remote,
+            # Jellyfin says when it last heard from a session; one it can't control is listed
+            # only while that is recent.
+            "LastActivityDate": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             "PlayState": {"IsPaused": paused, "PositionTicks": position * 10_000_000,
                           "VolumeLevel": 70}}
     if item:
@@ -99,8 +102,8 @@ def test_client_info_and_jellyfin_dates():
     assert jellyfin_time("garbage") is None
 
 
-async def test_reports_are_remembered_and_offline_devices_offer_resume(tmp_path):
-    async with world_client(tmp_path) as (world, _, client):
+async def test_reports_are_remembered_but_devices_that_are_not_connected_are_not_listed(tmp_path):
+    async with world_client(tmp_path) as (world, app, client):
         report = {"ItemId": "two", "PositionTicks": 42 * 10_000_000, "PlaySessionId": "s",
                   "PlaylistItemId": "p1",
                   "NowPlayingQueue": [{"Id": i, "PlaylistItemId": f"p{n}"}
@@ -116,15 +119,14 @@ async def test_reports_are_remembered_and_offline_devices_offer_resume(tmp_path)
             session("s-bob", "bobphone", user="bob", item="x"),   # someone else's
         ]
         data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
-        assert [d["device_id"] for d in data["devices"]] == ["desk", "laptop"]
-        desk, laptop = data["devices"]
+        # The laptop isn't connected: it is not listed, so its earlier music is offered nowhere.
+        assert [d["device_id"] for d in data["devices"]] == ["desk"]
+        desk, = data["devices"]
         assert desk["current"] and desk["online"] and desk["volume"] == 70
         assert desk["now_playing"]["track"]["name"] == "Song"
         assert desk["now_playing"]["queue_length"] == 2
-        assert not laptop["online"] and not laptop["controllable"]
-        assert laptop["resume"]["track"]["id"] == "two"
-        assert laptop["resume"]["position_seconds"] == 50
-        assert laptop["resume"]["queue_length"] == 3
+        # What it reported is kept for itself, should it come back.
+        assert app.state.devices.stored("alice")["laptop"]["item_id"] == "two"
 
 
 async def test_starting_on_one_device_pauses_the_others(tmp_path):
@@ -176,19 +178,18 @@ async def test_transfer_moves_queue_and_position_then_stops_the_source(tmp_path)
         assert params["playCommand"] == "PlayNow" and params["startPositionTicks"] == "900000000"
 
 
-async def test_transfer_resumes_an_offline_device_and_rejects_bad_targets(tmp_path):
+async def test_transfer_never_brings_over_an_offline_devices_music_and_rejects_bad_targets(tmp_path):
     async with world_client(tmp_path) as (world, _, client):
         report = {"ItemId": "b", "PositionTicks": 30 * 10_000_000, "PlaylistItemId": "p1",
                   "NowPlayingQueue": [{"Id": "a", "PlaylistItemId": "p0"},
                                       {"Id": "b", "PlaylistItemId": "p1"}]}
         await client.post("/Sessions/Playing/Stopped", json=report, headers=auth("laptop"))
         world.sessions = [session("s-desk", "desk"), session("s-web", "web", remote=False)]
-        body = (await client.post("/backend/v1/devices/transfer", json={"to": "desk"},
-                                  headers=auth("desk"))).json()
-        assert body["from"] == "laptop" and body["position_seconds"] == 30
-        path, params, _ = world.commands[0]
-        assert params["itemIds"] == "a,b" and params["startIndex"] == "1"
-        assert len(world.commands) == 1                      # nothing online to stop
+        # Nothing plays: nothing moves. What the laptop played before it went stays there.
+        response = await client.post("/backend/v1/devices/transfer", json={"to": "desk"},
+                                     headers=auth("desk"))
+        assert response.status_code == 409
+        assert world.commands == []
         for target, status in (("gone", 404), ("web", 409), ("laptop", 404)):
             response = await client.post("/backend/v1/devices/transfer",
                                          json={"to": target}, headers=auth("desk"))
@@ -313,8 +314,7 @@ async def test_offline_or_stopped_devices_are_not_active(tmp_path):
         await client.post("/Sessions/Playing/Stopped", json={"ItemId": "b"}, headers=auth("tv"))
         data = await listing(client)
         assert data["active_device_id"] is None
-        assert {d["device_id"]: d["online"] for d in data["devices"]} == {"desk": True,
-                                                                          "tv": False}
+        assert {d["device_id"]: d["online"] for d in data["devices"]} == {"desk": True}
         world.sessions.append(session("s-tv", "tv"))            # back, but idle
         assert (await listing(client))["active_device_id"] is None
         world.sessions = []
@@ -526,82 +526,52 @@ def queued(item, queue, **extra):
                                 for n, i in enumerate(queue)], **extra}
 
 
-async def test_last_state_is_the_active_device_else_the_latest_remembered(tmp_path):
+async def test_last_state_is_only_what_the_active_device_has_now(tmp_path):
     async with world_client(tmp_path) as (world, app, client):
         assert (await listing(client))["last_state"] is None
-        # The laptop played and went offline.
+        # The laptop played and went offline: its music is nobody's state.
         await client.post("/Sessions/Playing/Stopped",
                           json=queued("b", ["a", "b", "c"], PositionTicks=30 * 10_000_000,
                                       ShuffleMode="Shuffle", RepeatMode="RepeatAll"),
                           headers=auth("laptop", name="Laptop"))
         world.sessions = [session("s-desk", "desk")]
-        last = (await listing(client))["last_state"]
-        updated = last.pop("updated")
-        assert isinstance(updated, float)
-        assert last == {"device_id": "laptop", "device_name": "Laptop",
-                        "track": {"id": "b", "name": "B", "artists": ["Band"], "album": None,
-                                  "album_id": None, "image_id": "b", "image_tag": None,
-                                  "duration_seconds": None},
-                        "position_seconds": 30, "paused": True, "queue_length": 3,
-                        "fm": None, "shuffle": True, "repeat": "all"}
+        assert (await listing(client))["last_state"] is None
         # The tv plays: it is active, so it is the account's state.
         world.sessions.append(playing("s-tv", "tv", "x"))
         data = await listing(client)
         assert data["active_device_id"] == "tv"
         last = data["last_state"]
+        assert isinstance(last["updated"], float)
         assert (last["device_id"], last["track"]["id"], last["paused"]) == ("tv", "x", False)
         assert last["track"] == next(d for d in data["devices"]
                                      if d["device_id"] == "tv")["now_playing"]["track"]
-        # The desk then stops while online: its remembered state is now the latest.
+        # The desk then stops while online and the tv is idle: nothing is active, so there is
+        # no state, however recently the desk played.
         world.sessions = [session("s-desk", "desk"), session("s-tv", "tv")]
         await client.post("/Sessions/Playing/Stopped",
                           json=queued("q", ["p", "q"], PositionTicks=12 * 10_000_000),
                           headers=auth("desk"))
         data = await listing(client)
         assert data["active_device_id"] is None
-        last = data["last_state"]
-        assert (last["device_id"], last["track"]["id"], last["position_seconds"],
-                last["paused"], last["queue_length"]) == ("desk", "q", 12, True, 2)
-        # Older than 7 days: not the account's state, and offline ones leave the list.
-        with app.state.catalogue.db() as db:
-            db.execute("UPDATE devices SET updated = updated - 8 * 86400")
-        data = await listing(client)
         assert data["last_state"] is None
-        assert "laptop" not in [d["device_id"] for d in data["devices"]]
 
 
-async def test_transfer_without_from_resumes_last_state_even_from_a_stopped_device(tmp_path):
+async def test_transfer_without_from_moves_nothing_when_nothing_is_active(tmp_path):
     async with world_client(tmp_path) as (world, app, client):
         queue = [f"t{i}" for i in range(5)]
         await client.post("/Sessions/Playing/Stopped",
                           json=queued("t3", queue, PositionTicks=40 * 10_000_000),
                           headers=auth("desk"))
-        # An older offline state elsewhere must not win.
         await client.post("/Sessions/Playing/Stopped", json=queued("z", ["z"]),
                           headers=auth("laptop"))
-        await client.post("/Sessions/Playing/Stopped",
-                          json=queued("t3", queue, PositionTicks=40 * 10_000_000),
-                          headers=auth("desk"))
         world.sessions = [session("s-desk", "desk"), session("s-phone", "phone")]
-        last = (await listing(client, "phone"))["last_state"]
-        assert last["device_id"] == "desk" and last["track"]["id"] == "t3"
-        body = (await client.post("/backend/v1/devices/transfer", json={"to": "phone"},
-                                  headers=auth("phone"))).json()
-        assert (body["from"], body["item_id"], body["position_seconds"]) == ("desk", "t3", 40)
-        assert len(world.commands) == 1                      # the desk isn't playing: no Stop
-        path, params, _ = world.commands[0]
-        assert path == "/Sessions/s-phone/Playing"
-        assert params["itemIds"] == ",".join(queue) and params["startIndex"] == "3"
-        assert params["startPositionTicks"] == "400000000"
-        # Pressing play on the stopped device itself resumes its own state there (once the
-        # move to the phone is over: the phone never played it).
-        app.state.devices.moves.clear()
-        world.commands.clear()
-        body = (await client.post("/backend/v1/devices/transfer", json={"to": "desk"},
-                                  headers=auth("desk"))).json()
-        assert body["from"] == "desk" and body["item_id"] == "t3"
-        assert [c[0] for c in world.commands] == ["/Sessions/s-desk/Playing"]
-        # But not while it is the active device already (it reported playing it).
+        assert (await listing(client, "phone"))["last_state"] is None
+        # The desk stopped: its music is not dug up for the phone, nor the laptop's.
+        response = await client.post("/backend/v1/devices/transfer", json={"to": "phone"},
+                                     headers=auth("phone"))
+        assert response.status_code == 409
+        assert world.commands == []
+        # Nor is anything moved to the device that plays it already.
         world.sessions[0] = playing("s-desk", "desk", "t3")
         await client.post("/Sessions/Playing", json=queued("t3", queue), headers=auth("desk"))
         response = await client.post("/backend/v1/devices/transfer", json={"to": "desk"},
@@ -720,7 +690,7 @@ async def test_forgetting_one_device(tmp_path):
                                     headers=auth("desk"))).status_code == 404
         assert (await client.delete("/backend/v1/devices/laptop",
                                     headers=auth("bobphone", "bob-token"))).status_code == 404
-        assert "laptop" in [d["device_id"] for d in (await listing(client))["devices"]]
+        assert "laptop" in app.state.devices.stored("alice")
         assert (await client.delete("/backend/v1/devices/laptop",
                                     headers=auth("desk"))).status_code == 204
         assert "laptop" not in app.state.devices.stored("alice")
@@ -729,7 +699,7 @@ async def test_forgetting_one_device(tmp_path):
                                     headers=auth("desk"))).status_code == 404
 
 
-def test_socket_pushes_last_state_and_its_change_when_the_device_stops(tmp_path):
+def test_socket_pushes_last_state_and_its_end_when_the_device_stops(tmp_path):
     with socket_world(tmp_path) as (world, _, client):
         world.sessions = [session("s-desk", "desk"), session("s-phone", "phone")]
         with client.websocket_connect("/backend/v1/devices/socket",
@@ -744,16 +714,14 @@ def test_socket_pushes_last_state_and_its_change_when_the_device_stops(tmp_path)
             client.post("/Sessions/Playing/Progress",
                         json={"ItemId": "a", "PositionTicks": 20_000_000}, headers=auth("desk"))
             assert ws.receive_json() == {"type": "ping"}
-            # The last device stops: nothing is active, but the account state remains.
+            # The last device stops: nothing is active, so there is no account state.
             world.sessions[0] = session("s-desk", "desk")
             client.post("/Sessions/Playing/Stopped",
                         json={"ItemId": "a", "PositionTicks": 70 * 10_000_000},
                         headers=auth("desk"))
             push = ws.receive_json()
             assert push["active_device_id"] is None
-            last = push["last_state"]
-            assert (last["device_id"], last["track"]["id"], last["paused"],
-                    last["position_seconds"], last["queue_length"]) == ("desk", "a", True, 70, 2)
+            assert push["last_state"] is None
 
 
 def checked_in(data, seconds_ago):
@@ -907,25 +875,16 @@ async def test_a_station_stays_a_station_while_its_device_is_away(tmp_path):
         # Its connection goes: what it has to come back to is the station, not the song.
         world.sessions = [session("s-desk", "desk")]
         data = (await client.get("/backend/v1/devices", headers=auth("desk"))).json()
-        phone = next(d for d in data["devices"] if d["device_id"] == "phone")
-        assert phone["resume"]["fm"] == tuned
-        assert data["last_state"]["fm"] == tuned
+        # Not connected, it is not listed, and its station is nobody's state meanwhile.
+        assert [d["device_id"] for d in data["devices"]] == ["desk"]
+        assert data["last_state"] is None
         # Back, with nothing on its player (the app was closed meanwhile, say): still the station.
         await client.post("/Sessions/Playing/Stopped", json={"ItemId": "song"},
                           headers=auth("phone"))
         world.sessions = [session("s-desk", "desk"), session("s-phone", "phone")]
         data = (await client.get("/backend/v1/devices", headers=auth("phone"))).json()
         phone = next(d for d in data["devices"] if d["device_id"] == "phone")
-        assert phone["resume"]["fm"] == tuned and data["last_state"]["fm"] == tuned
-        # Taking it up again there tunes in; the song is never sent as a song.
-        world.commands.clear()
-        moved = await client.post("/backend/v1/devices/transfer", headers=auth("phone"),
-                                  json={"to": "phone"})
-        assert moved.status_code == 200 and moved.json()["station_id"] == "st1"
-        assert not any("/Playing" in c[0] for c in world.commands)
-        data = (await client.get("/backend/v1/devices", headers=auth("phone"))).json()
-        phone = next(d for d in data["devices"] if d["device_id"] == "phone")
-        assert phone["tune"]["station_id"] == "st1"
+        assert phone["resume"]["fm"] == tuned and data["last_state"] is None
         # Something else played there: no longer a station.
         await client.post("/Sessions/Playing", json={"ItemId": "other"}, headers=auth("phone"))
         world.sessions = [session("s-desk", "desk"), session("s-phone", "phone")]
